@@ -28,7 +28,7 @@ async function init() {
 function banner(c) {
   const warn = [];
   if (!c.ffmpeg) warn.push('Không tìm thấy ffmpeg. Hãy cài lại ứng dụng.');
-  if (!c.ai_key) warn.push('Chưa có khóa API Anthropic nên chưa dịch được. <button class="ghost" data-act="settings">Mở Cài đặt</button>');
+  if (!c.ai_key) warn.push('Chưa có khóa API dịch (' + (c.provider || 'anthropic') + ') nên chưa dịch được. <button class="ghost" data-act="settings">Mở Cài đặt</button>');
   $('#banner').innerHTML = warn.join('<br>');
   $('#banner').hidden = !warn.length;
 }
@@ -138,29 +138,54 @@ async function poll() {
 
 /* ---------- Cài đặt ---------- */
 const desktopApi = () => window.pywebview && window.pywebview.api;
+const PROVIDERS = ['gemini', 'openai', 'deepseek', 'openrouter', 'custom'];
+function syncProvider() {
+  const cur = $('#provider').value;
+  document.querySelectorAll('.providerFields').forEach(el => { el.hidden = el.dataset.provider !== cur; });
+}
 async function openSettings() {
   const s = await api('/api/settings');
   $('#apiKey').value = '';
-  $('#keyState').textContent = s.has_key ? `Đã lưu khóa (${s.key_hint}). Để trống nếu không muốn đổi.` : 'Chưa có khóa. Lấy khóa tại console.anthropic.com.';
+  PROVIDERS.forEach(k => { $('#' + k + 'ApiKey').value = ''; });
+  $('#provider').value = s.provider || 'anthropic';
+  $('#keyState').textContent = s.has_anthropic_key ? `Đã lưu khóa Anthropic (${s.anthropic_key_hint}). Để trống nếu không muốn đổi.` : 'Chưa có khóa Anthropic. Lấy khóa tại console.anthropic.com.';
+  PROVIDERS.forEach(k => {
+    const has = s['has_' + k + '_key'], hint = s[k + '_key_hint'];
+    $('#' + k + 'KeyState').textContent = has ? `Đã lưu khóa (${hint}). Để trống nếu không muốn đổi.` : 'Chưa có khóa cho nhà cung cấp này.';
+    $('#' + k + 'Model').value = s[k + '_model'] || '';
+  });
+  $('#customBaseUrl').value = s.custom_base_url || '';
   $('#wm').value = s.whisper_model; $('#cm').value = s.claude_model; $('#outDir').value = s.output_dir;
   $('#ver').textContent = `Phiên bản ${s.version}. Dữ liệu và nhật ký: ${s.data_dir}`;
   $('#testMsg').textContent = ''; $('#setMsg').textContent = '';
-  $('#pick').hidden = !desktopApi();
+  $('#pick').hidden = !desktopApi(); syncProvider();
   if (!$('#settings').open) $('#settings').showModal();
 }
+$('#provider').addEventListener('change', syncProvider);
 $('#openSettings').addEventListener('click', openSettings);
 $('#closeSet').addEventListener('click', () => $('#settings').close());
 $('#pick').addEventListener('click', async () => { const d = await desktopApi().choose_folder(); if (d) $('#outDir').value = d; });
 $('#openOut').addEventListener('click', () => api('/api/open', post({ target: 'output' })).catch(e => alert(e.message)));
 $('#openData').addEventListener('click', () => api('/api/open', post({ target: 'data' })).catch(e => alert(e.message)));
 async function saveSettings() {
-  const body = { whisper_model: $('#wm').value, claude_model: $('#cm').value, output_dir: $('#outDir').value };
+  const body = { provider: $('#provider').value, whisper_model: $('#wm').value,
+    claude_model: $('#cm').value, custom_base_url: $('#customBaseUrl').value.trim(),
+    output_dir: $('#outDir').value };
+  PROVIDERS.forEach(k => { body[k + '_model'] = $('#' + k + 'Model').value.trim(); });
   if ($('#apiKey').value.trim()) body.api_key = $('#apiKey').value.trim();
+  PROVIDERS.forEach(k => {
+    const v = $('#' + k + 'ApiKey').value.trim();
+    if (v) body[k + '_api_key'] = v;
+  });
   await api('/api/settings', post(body));
-  $('#apiKey').value = '';
+  $('#apiKey').value = ''; PROVIDERS.forEach(k => { $('#' + k + 'ApiKey').value = ''; });
   await refreshBanner();
   const s = await api('/api/settings');
-  $('#keyState').textContent = s.has_key ? `Đã lưu khóa (${s.key_hint}). Để trống nếu không muốn đổi.` : 'Chưa có khóa.';
+  $('#keyState').textContent = s.has_anthropic_key ? `Đã lưu khóa Anthropic (${s.anthropic_key_hint}). Để trống nếu không muốn đổi.` : 'Chưa có khóa Anthropic.';
+  PROVIDERS.forEach(k => {
+    $('#' + k + 'KeyState').textContent = s['has_' + k + '_key']
+      ? `Đã lưu khóa (${s[k + '_key_hint']}). Để trống nếu không muốn đổi.` : 'Chưa có khóa cho nhà cung cấp này.';
+  });
 }
 $('#saveSet').addEventListener('click', async () => {
   const m = $('#setMsg'); m.className = 'small';
