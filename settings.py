@@ -6,9 +6,16 @@ from . import paths
 
 FILE = paths.DATA_DIR / 'config.json'
 WHISPER_MODELS = ['tiny', 'base', 'small', 'medium', 'large-v3']
-DEFAULTS = {'api_key': '', 'whisper_model': 'small', 'claude_model': 'claude-sonnet-5-5', 'output_dir': ''}
+PROVIDERS = ('anthropic', 'gemini', 'openai', 'deepseek', 'openrouter', 'custom')
+DEFAULTS = {'provider': 'anthropic', 'api_key': '', 'gemini_api_key': '', 'openai_api_key': '',
+            'deepseek_api_key': '', 'openrouter_api_key': '', 'custom_api_key': '',
+            'whisper_model': 'small', 'claude_model': 'claude-sonnet-5-5',
+            'gemini_model': 'gemini-2.5-flash', 'openai_model': 'gpt-4o-mini',
+            'deepseek_model': 'deepseek-chat', 'openrouter_model': 'openai/gpt-4o-mini',
+            'custom_model': '', 'custom_base_url': '', 'output_dir': ''}
 _cfg = {}
 _key_from_config = False
+_keys_from_config = set()
 
 
 def load():
@@ -17,6 +24,14 @@ def load():
         _cfg = json.loads(FILE.read_text('utf-8'))
     except Exception:
         _cfg = {}
+    # Di trú cấu hình cũ: khóa Gemini (AIza...) hoặc tên model Gemini nhập nhầm ở ô Claude.
+    if str(_cfg.get('api_key', '')).startswith('AIza') and not _cfg.get('gemini_api_key'):
+        _cfg['gemini_api_key'] = _cfg.pop('api_key'); _cfg.setdefault('provider', 'gemini')
+    if 'gemini' in str(_cfg.get('claude_model', '')).lower():
+        _cfg.setdefault('provider', 'gemini'); _cfg.setdefault('gemini_model', 'gemini-2.5-flash')
+        _cfg['claude_model'] = DEFAULTS['claude_model']
+    if _cfg.get('provider') not in PROVIDERS:
+        _cfg['provider'] = 'anthropic'
     apply_env()
 
 
@@ -37,13 +52,22 @@ def save(**changes):
 
 
 def apply_env():
-    global _key_from_config
+    global _keys_from_config
     c = get()
-    if c['api_key']:
-        os.environ['ANTHROPIC_API_KEY'] = c['api_key']
-        _key_from_config = True
-    elif _key_from_config:
-        os.environ.pop('ANTHROPIC_API_KEY', None)
-        _key_from_config = False
-    os.environ['WHISPER_MODEL'] = c['whisper_model']
+    mapping = {'ANTHROPIC_API_KEY': c['api_key'], 'GEMINI_API_KEY': c['gemini_api_key'],
+               'OPENAI_API_KEY': c['openai_api_key'], 'DEEPSEEK_API_KEY': c['deepseek_api_key'],
+               'OPENROUTER_API_KEY': c['openrouter_api_key'], 'CUSTOM_API_KEY': c['custom_api_key']}
+    for env, val in mapping.items():
+        if val:
+            os.environ[env] = val; _keys_from_config.add(env)
+        elif env in _keys_from_config:
+            os.environ.pop(env, None); _keys_from_config.discard(env)
+    os.environ['TRANSLATE_PROVIDER'] = c['provider']
     os.environ['CLAUDE_MODEL'] = c['claude_model']
+    os.environ['GEMINI_MODEL'] = c['gemini_model']
+    os.environ['OPENAI_MODEL'] = c['openai_model']
+    os.environ['DEEPSEEK_MODEL'] = c['deepseek_model']
+    os.environ['OPENROUTER_MODEL'] = c['openrouter_model']
+    os.environ['CUSTOM_MODEL'] = c['custom_model']
+    os.environ['CUSTOM_BASE_URL'] = c['custom_base_url']
+    os.environ['WHISPER_MODEL'] = c['whisper_model']
