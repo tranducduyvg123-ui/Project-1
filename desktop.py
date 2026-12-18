@@ -68,8 +68,19 @@ def selftest():
     _safe_utf8_stdio()
     import glob, os, tempfile
     from pathlib import Path
-    from app import pipeline as P
-    lines, state = [], {'ok': True}
+    lines, state = ['SELFTEST START'], {'ok': True}
+    def _write_report():
+        try:
+            paths.DATA_DIR.mkdir(parents=True, exist_ok=True)
+            (paths.DATA_DIR / 'selftest.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        except Exception:
+            state['ok'] = False
+    _write_report()
+    try:
+        from app import pipeline as P
+    except BaseException:
+        lines.append('FAIL import app.pipeline:\n' + traceback.format_exc())
+        _write_report(); return 1
 
     def check(name, fn):
         try:
@@ -77,6 +88,7 @@ def selftest():
         except Exception as e:  # noqa: BLE001
             state['ok'] = False
             lines.append(f'FAIL {name}: {e!r}')
+        _write_report()
 
     def run_text(*cmd):
         return P.run(list(cmd)).decode('utf-8', 'replace')
@@ -87,7 +99,7 @@ def selftest():
     check('ffmpeg có bộ mã hóa libx264', lambda: 'libx264' in run_text('ffmpeg', '-hide_banner', '-encoders') or 1 / 0)
     check('giao diện', lambda: str(paths.BASE / 'app' / 'static' / 'index.html') if (paths.BASE / 'app' / 'static' / 'index.html').is_file() else 1 / 0)
     for mod in ['faster_whisper', 'ctranslate2', 'av', 'onnxruntime', 'tokenizers', 'huggingface_hub',
-                'yt_dlp', 'edge_tts', 'anthropic', 'numpy', 'uvicorn', 'fastapi', 'multipart']:
+                'yt_dlp', 'edge_tts', 'gtts', 'anthropic', 'numpy', 'uvicorn', 'fastapi', 'multipart']:
         check('thư viện ' + mod, lambda m=mod: getattr(__import__(m), '__version__', 'đã nạp'))
 
     if sys.platform == 'win32':
@@ -124,11 +136,9 @@ def selftest():
     check('kiểm tra cài đặt Options', options_validation)
     check('dựng thử video có phụ đề', render_demo)
 
+    lines.append('SELFTEST ' + ('OK' if state['ok'] else 'FAILED'))
     report = '\n'.join(lines) + '\n'
-    try:
-        (paths.DATA_DIR / 'selftest.txt').write_text(report, encoding='utf-8')
-    except Exception:
-        state['ok'] = False
+    _write_report()
     try:
         print(report, end='', flush=True)
     except Exception:
