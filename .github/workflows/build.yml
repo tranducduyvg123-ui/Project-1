@@ -13,12 +13,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Restore expected project layout
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path app/static, assets, scripts, installer | Out-Null
+          Copy-Item __init__.py, main.py, paths.py, jobs.py, pipeline.py, settings.py -Destination app/ -Force
+          Copy-Item index.html, app.js, style.css -Destination app/static/ -Force
+          Copy-Item icon.ico, icon.png -Destination assets/ -Force
+          Copy-Item fetch_ffmpeg.ps1, fetch_webview2.ps1 -Destination scripts/ -Force
+          Copy-Item VideoDubTool.iss -Destination installer/ -Force
       - name: Install Python dependencies
         run: pip install -r requirements.txt -r requirements-build.txt
       - name: Fetch ffmpeg and WebView2 bootstrapper
         run: |
-          powershell -ExecutionPolicy Bypass -File fetch_ffmpeg.ps1
-          powershell -ExecutionPolicy Bypass -File fetch_webview2.ps1
+          powershell -ExecutionPolicy Bypass -File scripts/fetch_ffmpeg.ps1
+          powershell -ExecutionPolicy Bypass -File scripts/fetch_webview2.ps1
       - name: Build app with PyInstaller
         run: pyinstaller VideoDubTool.spec --noconfirm
       - name: Self-test the packaged app
@@ -40,19 +49,19 @@ jobs:
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress
       - name: Build installer
-        run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" VideoDubTool.iss'
+        run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\VideoDubTool.iss'
       - name: Zip portable build
         run: Compress-Archive -Path dist\VideoDubTool -DestinationPath VideoDubTool-portable.zip
       - uses: actions/upload-artifact@v4
         with:
           name: VideoDubTool-windows
           path: |
-            Output/*.exe
+            installer/Output/*.exe
             VideoDubTool-portable.zip
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            Output/*.exe
+            installer/Output/*.exe
             VideoDubTool-portable.zip
