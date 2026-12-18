@@ -18,14 +18,16 @@ async function init() {
   const c = await api('/api/config');
   c.langs.forEach(l => { langNames[l.code] = l.name; });
   $('#langs').innerHTML = c.langs.map(l =>
-    `<label><input type="checkbox" value="${l.code}"${l.code === 'vi' ? ' checked' : ''}><span>${esc(l.name)}</span></label>`).join('');
-  banner(c);
+    `<label><input type="checkbox" value="${l.code}"${l.code === 'vi' ? ' checked' : ''}><span>${esc(l.name)}<b>${esc(l.code.toUpperCase())}</b></span></label>`).join('');
+  banner(c); updateCounts();
   poll();
   setInterval(poll, 2000);
   if (!c.ai_key) openSettings();
 }
 
-function banner(c) {
+const PROVIDER_NAMES={gemini:'Google Gemini',anthropic:'Anthropic Claude',openai:'OpenAI',deepseek:'DeepSeek',openrouter:'OpenRouter',custom:'Custom'};
+function providerLine(c){const el=$('#providerLine');if(!el)return;const m=c.model||c.provider_model||'';el.innerHTML=`Dịch phụ đề bằng ${esc(PROVIDER_NAMES[c.provider]||c.provider||'')} ${m?'· '+esc(m):''} — <button type="button" class="link" data-act="settings">đổi nhà cung cấp trong Cài đặt</button>.`;}
+function banner(c) { providerLine(c);
   const warn = [];
   if (!c.ffmpeg) warn.push('Không tìm thấy ffmpeg. Hãy cài lại ứng dụng.');
   if (!c.ai_key) warn.push('Chưa có khóa API dịch (' + (c.provider || 'anthropic') + ') nên chưa dịch được. <button class="ghost" data-act="settings">Mở Cài đặt</button>');
@@ -53,17 +55,31 @@ function options() {
 }
 
 $('#bg').addEventListener('input', () => { $('#bgOut').textContent = $('#bg').value + '%'; });
-$('#files').addEventListener('change', () => {
-  const n = $('#files').files.length;
-  $('#fileNames').textContent = n ? `Đã chọn ${n} file` : '';
-});
+let selectedFiles=[];
+const fmtSize=b=>b<1024?b+' B':b<1048576?(b/1024).toFixed(1)+' KB':b<1073741824?(b/1048576).toFixed(1)+' MB':(b/1073741824).toFixed(2)+' GB';
+function renderFiles(){$('#fileNames').innerHTML=selectedFiles.map((f,i)=>`<span class="filechip"><span>${esc(f.name)}</span><small>${fmtSize(f.size)}</small><button type="button" data-rmfile="${i}" aria-label="Bỏ file">✕</button></span>`).join('');updateCounts();}
+function addFiles(list){[...list].filter(f=>f.type.startsWith('video/')).forEach(f=>{if(!selectedFiles.some(x=>x.name===f.name&&x.size===f.size))selectedFiles.push(f);});renderFiles();}
+$('#files').addEventListener('change',()=>{addFiles($('#files').files);$('#files').value='';});
+document.addEventListener('click',e=>{const b=e.target.closest('[data-rmfile]');if(b){selectedFiles.splice(Number(b.dataset.rmfile),1);renderFiles();}});
+const dz=$('#dropzone');
+['dragenter','dragover'].forEach(ev=>dz.addEventListener(ev,e=>{e.preventDefault();dz.classList.add('drag');}));
+['dragleave','drop'].forEach(ev=>dz.addEventListener(ev,e=>{e.preventDefault();dz.classList.remove('drag');}));
+dz.addEventListener('drop',e=>addFiles(e.dataTransfer.files));
+function updateCounts(){const n=$('#links').value.split('\n').map(s=>s.trim()).filter(Boolean).length;
+ $('#linkCount').textContent=n?`Đã nhận ${n} link.`:'Chưa có link nào.';
+ const langs=document.querySelectorAll('#langs input:checked').length,src=n+selectedFiles.length;
+ $('#taskSummary').textContent=src&&langs?`Sẽ tạo ${src*langs} tác vụ (${src} video × ${langs} ngôn ngữ).`:'';}
+$('#links').addEventListener('input',updateCounts);
+document.addEventListener('change',e=>{if(e.target.closest('#langs'))updateCounts();});
 
 $('#go').addEventListener('click', async () => {
   const btn = $('#go'), msg = $('#msg');
   const urls = $('#links').value.split('\n').map(s => s.trim()).filter(Boolean);
-  const files = [...$('#files').files];
+  const files = selectedFiles;
   msg.className = 'small'; msg.textContent = '';
-  if (!urls.length && !files.length) { msg.className = 'small bad'; msg.textContent = 'Hãy dán link hoặc chọn file video.'; return; }
+  if (!urls.length && !files.length) { msg.className = 'small bad'; msg.textContent = 'Chưa có video nào. Hãy dán ít nhất một link (mỗi dòng một link) hoặc chọn file video từ máy.'; return; }
+  if (!options().langs.length) { msg.className='small bad'; msg.textContent='Hãy chọn ít nhất một ngôn ngữ đầu ra.'; return; }
+  if (!$('#dub').checked && !$('#subs').checked) { msg.className='small bad'; msg.textContent='Hãy bật ít nhất một trong hai: Lồng tiếng AI hoặc Gắn phụ đề.'; return; }
   btn.disabled = true;
   try {
     let n = 0;
@@ -72,7 +88,7 @@ $('#go').addEventListener('click', async () => {
       const fd = new FormData(); files.forEach(f => fd.append('files', f)); fd.append('options', JSON.stringify(options()));
       n += (await api('/api/upload', { method: 'POST', body: fd })).ids.length;
     }
-    $('#links').value = ''; $('#files').value = ''; $('#fileNames').textContent = '';
+    $('#links').value = ''; selectedFiles=[]; renderFiles();
     msg.className = 'small ok'; msg.textContent = `Đã thêm ${n} video vào hàng đợi.`;
     poll();
   } catch (e) { msg.className = 'small bad'; msg.textContent = e.message; }
@@ -104,17 +120,17 @@ function track(j) {
 }
 
 function card(j) {
-  const status = { queued: 'Đang chờ', running: `Đang chạy, ${j.progress}%`, done: 'Hoàn thành', error: 'Lỗi' }[j.status];
+  const status = { queued: 'Đang chờ', running: 'Đang xử lý', done: 'Hoàn thành', error: 'Lỗi' }[j.status];
   const stCls = j.status === 'error' ? 'bad' : j.status === 'done' ? 'ok' : 'muted';
   const outs = j.outputs.map(o => `<span class="o">${esc(langNames[o.lang] || o.lang)}
       <span class="muted small">${(o.size / 1048576).toFixed(1)} MB</span>
       <button class="ghost" data-act="open" data-id="${j.id}" data-name="${esc(o.name)}">Mở video</button>
       <button class="ghost" data-act="reveal" data-id="${j.id}" data-name="${esc(o.name)}">Hiện trong thư mục</button></span>`).join('');
   return `<article class="job">
-    <div class="top"><div><div class="title">${esc(j.title)}</div><div class="small ${stCls}">${status}</div></div>
+    <div class="top"><div><div class="title">${esc(j.title)}</div><span class="badge st-${j.status}">${status}</span> <span class="small muted">${j.progress||0}%</span></div>
       <div class="acts">${j.status === 'error' || j.status === 'done' ? `<button class="ghost" data-act="retry" data-id="${j.id}">${j.status === 'done' ? 'Chạy lại' : 'Thử lại'}</button>` : ''}
         ${j.status !== 'running' ? `<button class="ghost danger" data-act="del" data-id="${j.id}">Xóa</button>` : ''}</div></div>
-    ${j.steps.length ? track(j) : ''}
+    ${j.steps.length ? track(j) : ''}<div class="pbar"><div class="pfill ${j.status}" style="width:${j.progress||0}%"></div></div>
     ${j.error ? `<p class="small bad">${esc(j.error)}</p>` : ''}
     ${outs ? `<div class="outs">${outs}</div>` : ''}
     <details data-id="${j.id}"${open.has(j.id) ? ' open' : ''}><summary>Nhật ký</summary><pre>${esc(j.log.join('\n'))}</pre></details>
@@ -123,7 +139,7 @@ function card(j) {
 
 async function poll() {
   let jobs;
-  try { jobs = await api('/api/jobs'); } catch { return; }
+  try { jobs = await api('/api/jobs'); lastJobs=jobs; } catch { return; }
   const key = JSON.stringify(jobs);
   if (key === lastKey) return;
   lastKey = key;
@@ -133,7 +149,8 @@ async function poll() {
     : '';
   const keepScroll = document.activeElement && document.activeElement.closest('pre');
   if (keepScroll) return;
-  $('#jobs').innerHTML = jobs.length ? jobs.map(card).join('') : '<p class="empty">Chưa có video nào. Dán link hoặc chọn file ở trên để bắt đầu.</p>';
+  $('#queuePills').innerHTML=`<span class="pill">Tổng ${jobs.length}</span><span class="pill">Đang chạy ${c('running')}</span><span class="pill">Đang chờ ${c('queued')}</span><span class="pill">Xong ${c('done')}</span>${c('error')?`<span class="pill bad">Lỗi ${c('error')}</span>`:''}`;
+  $('#jobs').innerHTML = jobs.length ? jobs.map(card).join('') : '<div class="empty"><div class="emptyicon">▷</div><strong>Hàng đợi đang trống</strong><p>Dán link hoặc chọn file ở cột trái, chọn ngôn ngữ rồi thêm vào hàng đợi.</p></div>';
 }
 
 /* ---------- Cài đặt ---------- */
@@ -164,6 +181,11 @@ async function openSettings() {
 $('#provider').addEventListener('change', syncProvider);
 $('#openSettings').addEventListener('click', openSettings);
 $('#closeSet').addEventListener('click', () => $('#settings').close());
+$('#closeSetX').addEventListener('click', () => $('#settings').close());
+$('#providerCards').innerHTML=Object.entries(PROVIDER_NAMES).map(([k,v])=>`<button type="button" data-providercard="${k}"><strong>${v}</strong></button>`).join('');
+document.addEventListener('click',e=>{const b=e.target.closest('[data-providercard]');if(b){$('#provider').value=b.dataset.providercard;syncProvider();}});
+const _sync=syncProvider; syncProvider=function(){_sync();document.querySelectorAll('[data-providercard]').forEach(b=>b.classList.toggle('sel',b.dataset.providercard===$('#provider').value));};
+document.querySelectorAll('dialog input[type=password]').forEach(inp=>{const b=document.createElement('button');b.type='button';b.className='ghost showkey';b.textContent='Hiện';b.addEventListener('click',()=>{inp.type=inp.type==='password'?'text':'password';b.textContent=inp.type==='password'?'Hiện':'Ẩn';});inp.after(b);});
 $('#pick').addEventListener('click', async () => { const d = await desktopApi().choose_folder(); if (d) $('#outDir').value = d; });
 $('#openOut').addEventListener('click', () => api('/api/open', post({ target: 'output' })).catch(e => alert(e.message)));
 $('#openData').addEventListener('click', () => api('/api/open', post({ target: 'data' })).catch(e => alert(e.message)));
@@ -229,12 +251,35 @@ function updatePreview() {
   cov.style.border = o.cover_mode === 'ocr_bbox' ? '2px dashed #ffe600' : 'none';
   cov.style.backdropFilter = (o.cover_mode === 'blur' || o.cover_mode === 'noise_inpaint' || o.cover_mode === 'ocr_bbox')
     ? `blur(${Math.min(o.cover_mode === 'blur' ? o.cover_blur : o.cover_strength / 4, 24)}px)` : 'none';
+  $('#ocrBoxes').hidden=o.cover_mode!=='ocr_bbox';
+  const names={none:'không che',blur:'làm mờ',black:'hộp đen',noise_inpaint:'che nhiễu / inpaint',ocr_bbox:'OCR tự dò bbox'};
+  $('#previewState').textContent='Đang xem: che text gốc = '+names[o.cover_mode];
+  $('#configSummary').textContent=`Phụ đề: ${o.sub_font} ${o.sub_size}px${o.sub_bold?' đậm':''}, chữ ${o.sub_color.toUpperCase()}, viền ${o.sub_outline_color.toUpperCase()} ${o.sub_outline}px, ${o.sub_box?'có hộp nền':'không hộp nền'}, ${o.sub_position==='top'?'trên':'dưới'}. Che text gốc: ${names[o.cover_mode]}${o.cover_mode==='ocr_bbox'?' (độ nhạy '+o.cover_sensitivity+'%)':''}.`;
 }
 document.querySelectorAll('.stylebox input, .stylebox select').forEach(el => el.addEventListener('input', updatePreview));
 updatePreview();
 
+let lastJobs=[];
+const _poll=poll;
+$('#clearDone').addEventListener('click',async()=>{for(const jb of lastJobs.filter(x=>x.status==='done'||x.status==='error'))await api(`/api/jobs/${jb.id}`,{method:'DELETE'}).catch(()=>{});lastKey='';poll();});
+$('#clearAll').addEventListener('click',async()=>{if(!confirm('Xóa tất cả mục không đang chạy khỏi hàng đợi?'))return;for(const jb of lastJobs.filter(x=>x.status!=='running'))await api(`/api/jobs/${jb.id}`,{method:'DELETE'}).catch(()=>{});lastKey='';poll();});
 init();
 
+function syncCoverCards(){document.querySelectorAll('[data-cover]').forEach(b=>b.classList.toggle('sel',b.dataset.cover===$('#coverMode').value));}
+document.addEventListener('click',e=>{const b=e.target.closest('[data-cover]');if(b){$('#coverMode').value=b.dataset.cover;syncCoverCards();updatePreview();}});
+$('#coverMode').addEventListener('change',syncCoverCards); syncCoverCards();
+$('#sampleText').addEventListener('input',()=>{$('#subPreviewText').textContent=$('#sampleText').value||' ';});
+const PRESETS={old:{subSize:16,subColor:'#ffffff',subOutline:1.5,subBold:false,subBox:false,coverMode:'none'},
+yellow:{subSize:26,subColor:'#ffe600',subOutline:2.5,subBold:true,subBox:false,coverMode:'none'},
+box:{subSize:24,subColor:'#ffffff',subOutline:0,subBold:true,subBox:true,subBoxOpacity:65,coverMode:'none'},
+blur:{subSize:24,subBold:true,coverMode:'blur',coverRegion:'bottom',coverHeight:18},
+noise:{subSize:24,subBold:true,coverMode:'noise_inpaint',coverRegion:'bottom',coverHeight:18,coverStrength:75},
+ocr:{subSize:24,subBold:true,coverMode:'ocr_bbox',coverSensitivity:70}};
+document.addEventListener('click',e=>{const b=e.target.closest('[data-preset]');if(!b)return;const pr=PRESETS[b.dataset.preset];
+ Object.entries(pr).forEach(([k,v])=>{const el=$('#'+k);if(!el)return;if(el.type==='checkbox')el.checked=v;else el.value=v;});
+ syncCoverCards();updatePreview();
+ const tab=pr.coverMode==='none'?'sub':'cover';
+ document.querySelector(`.tab[data-tab="${tab}"]`).click();});
 /* Tabs gọn cho hộp Phụ đề & che text gốc */
 document.querySelectorAll('.tab[data-tab]').forEach(btn => btn.addEventListener('click', () => {
   document.querySelectorAll('.tab[data-tab]').forEach(b => {

@@ -8,29 +8,34 @@
 </head>
 <body>
   <header>
-    <h1>Video Dub Tool</h1>
+    <div class="brand"><div class="logo" aria-hidden="true">▶</div>
+      <div><h1>Video Dub Tool</h1><p class="tagline">Lồng tiếng &amp; phụ đề AI cho video</p></div></div>
     <p id="summary" class="muted" aria-live="polite"></p>
-    <button id="openSettings" class="ghost" type="button">Cài đặt</button>
+    <button id="openSettings" class="settingsbtn" type="button">⚙ Cài đặt</button>
   </header>
   <main>
     <div id="banner" hidden></div>
+    <div class="layout"><div class="leftcol">
 
     <section class="add" aria-labelledby="addTitle">
       <h2 id="addTitle">Thêm video</h2>
-      <label for="links">Dán link, mỗi dòng một video</label>
-      <textarea id="links" rows="4" placeholder="https://www.youtube.com/watch?v=...&#10;https://www.tiktok.com/@.../video/..."></textarea>
-      <div class="or">
-        <label class="filebtn" for="files">Hoặc chọn file trên máy</label>
+      <label for="links">Link video (mỗi dòng một link)</label>
+      <textarea id="links" rows="4" placeholder="https://www.youtube.com/watch?v=...&#10;https://www.tiktok.com/@.../video/...&#10;https://www.facebook.com/.../videos/..."></textarea><p id="linkCount" class="small muted">Chưa có link nào.</p>
+      <label>Hoặc chọn file video từ máy</label>
+      <div class="or dropzone" id="dropzone">
+        <span aria-hidden="true">⬆</span><span>Kéo &amp; thả file video vào đây, hoặc</span>
+        <label class="filebtn" for="files">Chọn file video…</label>
         <input id="files" type="file" accept="video/*" multiple>
-        <span id="fileNames" class="muted small"></span>
       </div>
+      <div id="fileNames" class="filechips"></div>
 
       <fieldset>
         <legend>Ngôn ngữ đầu ra</legend>
         <div id="langs" class="langs"></div>
+        <p class="small muted">Mỗi video × mỗi ngôn ngữ sẽ thành một tác vụ riêng trong hàng đợi.</p>
       </fieldset>
 
-      <div class="opts">
+      <p class="grouplabel">Chế độ xử lý</p><div class="opts modecards">
         <label class="check"><input id="dub" type="checkbox" checked> Lồng tiếng AI</label>
         <label class="check"><input id="subs" type="checkbox" checked> Gắn phụ đề</label>
         <div class="seg" role="group" aria-label="Giọng đọc">
@@ -38,21 +43,40 @@
           <label><input type="radio" name="gender" value="male"><span>Giọng nam</span></label>
         </div>
       </div>
-      <label for="bg">Âm lượng tiếng gốc: <output id="bgOut">12%</output></label>
-      <input id="bg" type="range" min="0" max="40" value="12">
+      <label for="bg">Âm lượng tiếng gốc khi lồng tiếng: <output id="bgOut">12%</output></label>
+      <input id="bg" type="range" min="0" max="100" value="12"><div class="scale small muted"><span>0% — tắt hẳn tiếng gốc</span><span>100% — giữ nguyên</span></div><p class="small muted">12% giúp vẫn nghe được cảm xúc gốc mà giọng AI vẫn rõ.</p>
+
+
+
+      <div class="submit">
+        <button id="go" class="primary big">+ Thêm vào hàng đợi</button>
+        <span id="msg" class="small" role="status"></span>
+      </div>
+      <p id="taskSummary" class="small center muted"></p>
+      <p id="providerLine" class="small center muted"></p>
+    </section>
 
 
       <fieldset class="stylebox combined">
-        <legend>Phụ đề &amp; che text gốc</legend>
+        <legend>Style phụ đề &amp; che text gốc</legend>
+        <div class="previewwrap"><div id="subPreview" class="preview" aria-label="Xem trước phụ đề">
+          <div class="orig origtop">TEXT GỐC Ở TRÊN · ORIGINAL TITLE</div>
+          <div class="orig origbot">原始字幕<br><span>Phụ đề gốc cháy sẵn trong video</span></div>
+          <div id="coverPreview"></div>
+          <div id="ocrBoxes" hidden><span class="bbox" style="top:6%">OCR · tiêu đề gốc · 82%</span><span class="bbox" style="top:62%">OCR · phụ đề gốc · 97%</span><span class="bbox" style="top:80%">OCR · dòng nhỏ · 74%</span></div>
+          <span id="subPreviewText">Đây là phụ đề mới sau khi dịch</span></div>
+          <p class="small muted center">Khung mẫu 16:9 — chỉnh ở các tab dưới, xem trước đổi ngay.</p>
+          <p id="previewState" class="small previewstate" role="status"></p></div>
         <div class="tabs" role="tablist" aria-label="Phụ đề và che text gốc">
           <button type="button" class="tab active" data-tab="sub" role="tab" aria-selected="true">Phụ đề</button>
           <button type="button" class="tab" data-tab="cover" role="tab" aria-selected="false">Che text gốc</button>
           <button type="button" class="tab" data-tab="preview" role="tab" aria-selected="false">Xem trước</button>
         </div>
         <div class="tabpanel" data-panel="sub">
+          <label>Câu phụ đề mẫu <input id="sampleText" type="text" maxlength="90" value="Đây là phụ đề mới sau khi dịch"></label>
           <div class="grid">
             <label>Font chữ <select id="subFont"><option>Arial</option><option>DejaVu Sans</option><option>Tahoma</option><option>Verdana</option></select></label>
-            <label>Cỡ chữ <span><input id="subSize" type="range" min="10" max="48" value="16"> <output id="subSizeOut">16</output></span></label>
+            <label>Cỡ chữ <span><input id="subSize" type="range" min="12" max="48" value="24"> <output id="subSizeOut">24</output></span></label>
             <label>Màu chữ <input id="subColor" type="color" value="#ffffff"></label>
             <label>Vị trí <select id="subPosition"><option value="bottom">Dưới</option><option value="top">Trên</option></select></label>
           </div>
@@ -60,47 +84,60 @@
             <label>Màu viền <input id="subOutlineColor" type="color" value="#000000"></label>
             <label>Độ dày viền <span><input id="subOutline" type="range" min="0" max="6" value="2"> <output id="subOutlineOut">2</output></span></label>
             <label>Khoảng cách mép <span><input id="subMarginV" type="range" min="0" max="200" value="30"> <output id="subMarginVOut">30</output></span></label>
-            <label class="check"><input id="subBold" type="checkbox"> Chữ đậm</label>
+            <label class="check"><input id="subBold" type="checkbox" checked> Chữ đậm</label>
             <label class="check"><input id="subBox" type="checkbox"> Nền hộp sau chữ</label>
             <label>Độ đục nền <span><input id="subBoxOpacity" type="range" min="0" max="100" value="60"> <output id="subBoxOpacityOut">60%</output></span></label>
           </div></details>
         </div>
         <div class="tabpanel" data-panel="cover" hidden>
+          <p class="small muted">Kiểu che — chọn 1 để xem trên khung xem trước</p>
+          <div class="covercards" role="radiogroup" aria-label="Kiểu che">
+            <button type="button" data-cover="none"><strong>Không che</strong><span>Giữ nguyên text gốc.</span></button>
+            <button type="button" data-cover="blur"><strong>Làm mờ (blur)</strong><span>Mờ cả dải đã chọn, vẫn thấy vệt mờ.</span></button>
+            <button type="button" data-cover="black"><strong>Hộp đen</strong><span>Phủ hộp tối cả dải, kém tự nhiên nhất.</span></button>
+            <button type="button" data-cover="noise_inpaint"><strong>Che nhiễu / inpaint <em>MỚI</em></strong><span>Lấp nền xung quanh + hạt nhiễu, mềm mép — như không che.</span></button>
+            <button type="button" data-cover="ocr_bbox" class="wide"><strong>OCR tự dò chữ gốc — che đúng bbox <em>MỚI</em></strong><span>Tự dò từng dòng chữ gốc, chỉ che đúng khung chữ đó — không che cả dải.</span></button>
+          </div>
           <div class="grid">
-            <label>Cách che <select id="coverMode"><option value="none">Không che</option><option value="noise_inpaint">Che nhiễu / inpaint tự nhiên</option><option value="ocr_bbox">OCR tự dò chữ (chỉ che chỗ chữ)</option><option value="blur">Làm mờ (blur)</option><option value="black">Hộp đen</option></select></label>
+            <label class="sr">Cách che <select id="coverMode"><option value="none">Không che</option><option value="noise_inpaint">Che nhiễu / inpaint tự nhiên</option><option value="ocr_bbox">OCR tự dò chữ (chỉ che chỗ chữ)</option><option value="blur" selected>Làm mờ (blur)</option><option value="black">Hộp đen</option></select></label>
             <label>Vùng che <select id="coverRegion"><option value="bottom">Dưới cùng</option><option value="top">Trên cùng</option><option value="custom">Tùy chỉnh</option></select></label>
             <label>Độ mạnh che nhiễu <span><input id="coverStrength" type="range" min="0" max="100" value="60"> <output id="coverStrengthOut">60%</output></span></label>
-            <label>Độ nhạy OCR <span><input id="coverSensitivity" type="range" min="0" max="100" value="50"> <output id="coverSensitivityOut">50%</output></span></label>
+            <label>Độ nhạy OCR <span><input id="coverSensitivity" type="range" min="0" max="100" value="70"> <output id="coverSensitivityOut">70%</output></span></label>
           </div>
           <details class="advanced"><summary>Nâng cao</summary><div class="grid">
             <label>Vị trí Y tùy chỉnh (%) <span><input id="coverY" type="range" min="0" max="95" value="82"> <output id="coverYOut">82%</output></span></label>
-            <label>Chiều cao vùng (%) <span><input id="coverHeight" type="range" min="5" max="60" value="15"> <output id="coverHeightOut">15%</output></span></label>
+            <label>Chiều cao vùng (%) <span><input id="coverHeight" type="range" min="4" max="50" value="18"> <output id="coverHeightOut">18%</output></span></label>
             <label>Độ đục hộp đen <span><input id="coverOpacity" type="range" min="0" max="100" value="85"> <output id="coverOpacityOut">85%</output></span></label>
             <label>Độ mạnh blur <span><input id="coverBlur" type="range" min="1" max="50" value="20"> <output id="coverBlurOut">20</output></span></label>
           </div></details>
           <p class="small muted">Che nhiễu tự nhiên hơn hộp đen; OCR chỉ che đúng hộp chữ, không dò thấy sẽ lùi về che nhiễu theo vùng.</p>
         </div>
         <div class="tabpanel" data-panel="preview" hidden>
-          <div id="subPreview" class="preview" aria-label="Xem trước phụ đề"><span id="subPreviewText">Đây là phụ đề mẫu — Xin chào!</span><div id="coverPreview"></div></div>
-          <p class="small muted">Xem trước minh họa; kết quả thật do FFmpeg/OCR xử lý khi xuất.</p>
+          <p class="small muted">Preset nhanh (áp dụng rồi tự mở tab tương ứng)</p>
+          <div class="presets">
+            <button type="button" class="ghost" data-preset="old">Mặc định cũ (Arial 16)</button>
+            <button type="button" class="ghost" data-preset="yellow">Chữ vàng viền đen</button>
+            <button type="button" class="ghost" data-preset="box">Hộp nền đen</button>
+            <button type="button" class="ghost" data-preset="blur">Che mờ đáy + phụ đề</button>
+            <button type="button" class="ghost" data-preset="noise">Che nhiễu tự nhiên</button>
+            <button type="button" class="ghost" data-preset="ocr">OCR tự dò bbox</button>
+          </div>
+          <div class="summarybox"><strong>Cấu hình sẽ áp dụng cho tác vụ mới</strong><p id="configSummary" class="small"></p></div>
         </div>
       </fieldset>
-
-      <div class="submit">
-        <button id="go" class="primary">Thêm vào hàng đợi</button>
-        <span id="msg" class="small" role="status"></span>
-      </div>
-    </section>
-
-    <section aria-labelledby="qTitle">
-      <h2 id="qTitle">Hàng đợi</h2>
+    </div>
+    <section class="queuepanel" aria-labelledby="qTitle">
+      <div class="qhead"><h2 id="qTitle">Hàng đợi</h2><div id="queuePills" class="pills"></div></div>
+      <div class="qtools"><button type="button" class="ghost" id="clearDone">Xóa mục đã xong</button><button type="button" class="ghost" id="clearAll">Xóa tất cả</button></div>
       <div id="jobs"></div>
-    </section>
+    </section></div>
   </main>
   <dialog id="settings">
     <form id="setForm" onsubmit="return false">
-      <h2>Cài đặt</h2>
+      <div class="dlghead"><h2>Cài đặt</h2><button type="button" class="ghost" id="closeSetX" aria-label="Đóng">✕</button></div>
       <label for="provider">Nhà cung cấp dịch phụ đề</label>
+      <div class="providercards" id="providerCards"></div>
+      <p class="small muted">Khóa và model phải thuộc cùng một nhà cung cấp.</p>
       <select id="provider">
         <option value="gemini">Google Gemini</option>
         <option value="anthropic">Anthropic Claude</option>
@@ -114,28 +151,32 @@
         <input id="geminiApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="AIza...">
         <p id="geminiKeyState" class="small muted"></p>
         <label for="geminiModel">Mô hình dịch (Google Gemini)</label>
-        <input id="geminiModel" type="text" spellcheck="false" placeholder="gemini-2.5-flash">
+        <input id="geminiModel" type="text" spellcheck="false" placeholder="gemini-2.5-flash" list="geminiModelList">
+        <datalist id="geminiModelList"><option value="gemini-2.5-flash"></option><option value="gemini-2.5-pro"></option><option value="gemini-2.5-flash-lite"></option></datalist>
       </div>
       <div class="providerFields" data-provider="openai" hidden>
         <label for="openaiApiKey">Khóa API OpenAI (lấy tại platform.openai.com/api-keys)</label>
         <input id="openaiApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-...">
         <p id="openaiKeyState" class="small muted"></p>
         <label for="openaiModel">Mô hình dịch (OpenAI)</label>
-        <input id="openaiModel" type="text" spellcheck="false" placeholder="gpt-4o-mini">
+        <input id="openaiModel" type="text" spellcheck="false" placeholder="gpt-4o-mini" list="openaiModelList">
+        <datalist id="openaiModelList"><option value="gpt-4o-mini"></option><option value="gpt-4o"></option></datalist>
       </div>
       <div class="providerFields" data-provider="deepseek" hidden>
         <label for="deepseekApiKey">Khóa API DeepSeek (lấy tại platform.deepseek.com)</label>
         <input id="deepseekApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-...">
         <p id="deepseekKeyState" class="small muted"></p>
         <label for="deepseekModel">Mô hình dịch (DeepSeek)</label>
-        <input id="deepseekModel" type="text" spellcheck="false" placeholder="deepseek-chat">
+        <input id="deepseekModel" type="text" spellcheck="false" placeholder="deepseek-chat" list="deepseekModelList">
+        <datalist id="deepseekModelList"><option value="deepseek-chat"></option><option value="deepseek-reasoner"></option></datalist>
       </div>
       <div class="providerFields" data-provider="openrouter" hidden>
         <label for="openrouterApiKey">Khóa API OpenRouter (lấy tại openrouter.ai/keys)</label>
         <input id="openrouterApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-or-...">
         <p id="openrouterKeyState" class="small muted"></p>
         <label for="openrouterModel">Mô hình dịch (OpenRouter)</label>
-        <input id="openrouterModel" type="text" spellcheck="false" placeholder="openai/gpt-4o-mini">
+        <input id="openrouterModel" type="text" spellcheck="false" placeholder="openai/gpt-4o-mini" list="openrouterModelList">
+        <datalist id="openrouterModelList"><option value="openai/gpt-4o-mini"></option></datalist>
       </div>
       <div class="providerFields" data-provider="custom" hidden>
         <label for="customApiKey">Khóa API Custom (OpenAI-compatible)</label>
@@ -165,7 +206,8 @@
 
       <div class="providerFields" data-provider="anthropic" hidden>
         <label for="cm">Mô hình dịch (Claude)</label>
-        <input id="cm" type="text" spellcheck="false">
+        <input id="cm" type="text" spellcheck="false" list="cmList">
+        <datalist id="cmList"><option value="claude-sonnet-4-5"></option><option value="claude-haiku-4-5"></option><option value="claude-opus-4-5"></option></datalist>
       </div>
 
       <label for="outDir">Thư mục lưu video đã xuất</label>
@@ -175,7 +217,7 @@
 
       <p id="ver" class="small muted"></p>
       <p id="setMsg" class="small" role="status"></p>
-      <div class="dlgactions"><button type="button" class="ghost" id="closeSet">Đóng</button><button type="button" class="primary" id="saveSet">Lưu</button></div>
+      <div class="dlgactions"><button type="button" class="ghost" id="closeSet">Hủy</button><button type="button" class="primary" id="saveSet">Lưu cài đặt</button></div>
     </form>
   </dialog>
   <script src="app.js"></script>
