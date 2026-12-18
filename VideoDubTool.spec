@@ -1,68 +1,34 @@
 # -*- mode: python ; coding: utf-8 -*-
-# Đóng gói bằng: pyinstaller VideoDubTool.spec --noconfirm
+import os, shutil, sys
 from PyInstaller.utils.hooks import collect_all, collect_submodules
-
-# Chỉ đóng gói app/static làm datas, đích là 'static' (KHÔNG phải 'app/static'):
-# thư mục _internal/app/ thật trên đĩa sẽ che (shadow) package app đóng băng trong PYZ,
-# khiến import app.pipeline thất bại. Không bao giờ đưa app/*.py hay app/__init__.py vào datas.
-datas, binaries, hidden = [('app/static', 'static')], [], ['multipart', 'python_multipart']
-hidden += ['app', 'app.paths', 'app.settings', 'app.pipeline', 'app.jobs', 'app.main']
-try:
-    hidden += collect_submodules('app')
-except Exception:
-    pass
-hidden = sorted(set(hidden))
-for pkg in ['faster_whisper', 'ctranslate2', 'av', 'onnxruntime', 'tokenizers', 'huggingface_hub',
-            'yt_dlp', 'edge_tts', 'gtts', 'anthropic', 'certifi', 'webview', 'uvicorn', 'numpy',
-            'pythonnet', 'clr_loader', 'rapidocr_onnxruntime', 'cv2', 'PIL']:
-    d, b, h = collect_all(pkg)
-    datas += d; binaries += b; hidden += h
-
-def _norm(p):
-    return str(p).replace('\\', '/').strip('/').lower()
-
-def _is_app_package_file(src, dest):
-    """True for any data entry that would create _internal/app/* on disk.
-
-    Covers both destination app/* and source .../app/*.py (incl. __init__.py),
-    which collect_all/hooks may add even when our own datas are clean.
-    Static assets are kept only via ('app/static', 'static') above.
-    """
-    s, d = _norm(src), _norm(dest)
-    if d == 'app' or d.startswith('app/'):
-        return True
-    # source path ending in /app/<file>.py or exactly app/<file>.py
-    if s.endswith('.py') and ('/app/' in '/' + s):
-        # allow third-party packages that merely contain an app subdir? Their
-        # dest would not be app/*; only drop when dest is top-level-ish or
-        # the file is our package __init__/modules.
-        base = s.rsplit('/', 1)[-1]
-        if base in ('__init__.py', 'main.py', 'paths.py', 'jobs.py', 'pipeline.py', 'settings.py'):
-            return True
-    return False
-
-datas = [(s, d) for s, d in datas if not _is_app_package_file(s, d)]
-binaries = [(s, d) for s, d in binaries if not _is_app_package_file(s, d)]
-
-import sys
-_x = '.exe' if sys.platform == 'win32' else ''
-binaries += [(f'build/bin/ffmpeg{_x}', 'bin'), (f'build/bin/ffprobe{_x}', 'bin')]
-
-a = Analysis(['desktop.py'], pathex=['.'], binaries=binaries, datas=datas, hiddenimports=hidden,
-             excludes=['tkinter', 'matplotlib', 'scipy', 'pandas', 'IPython', 'pytest',
-                       'PyQt5', 'PyQt6', 'PySide2', 'PySide6'])
-
-# Final guard: Analysis/hooks may inject datas after our filter (this is how
-# _internal/app/__init__.py kept reappearing). Strip them from a.datas/a.binaries
-# before PYZ/COLLECT so no real app/ directory is written to _internal.
-# a.datas entries are (dest, src, typecode).
-_before = len(a.datas)
-a.datas = [e for e in a.datas if not _is_app_package_file(e[1], e[0])]
-a.binaries = [e for e in a.binaries if not _is_app_package_file(e[1], e[0])]
-print(f'[spec] removed {_before - len(a.datas)} app-package data entries; '
-      f'app datas remaining: {[e[0] for e in a.datas if _norm(e[0]).startswith("app")]}')
-
-pyz = PYZ(a.pure)
-exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name='VideoDubTool', console=False,
-          icon='assets/icon.ico', upx=False)
-coll = COLLECT(exe, a.binaries, a.datas, name='VideoDubTool', upx=False)
+ROOT = os.path.abspath(SPECPATH)
+if ROOT not in sys.path: sys.path.insert(0, ROOT)
+PKG = os.path.join(ROOT, 'vdt_app'); os.makedirs(PKG, exist_ok=True)
+for _name in ('__init__.py','paths.py','settings.py','pipeline.py','jobs.py','main.py'):
+    _src = os.path.join(ROOT, 'app', _name)
+    if not os.path.isfile(_src): _src = os.path.join(ROOT, _name)
+    if not os.path.isfile(_src): raise SystemExit(f'[spec] thieu file nguon {_name}')
+    shutil.copyfile(_src, os.path.join(PKG, _name))
+print('[spec] vdt_app:', sorted(os.listdir(PKG)))
+datas, binaries = [('app/static','static')], []
+hidden = ['multipart','python_multipart','vdt_app','vdt_app.paths','vdt_app.settings','vdt_app.pipeline','vdt_app.jobs','vdt_app.main']
+_sub = collect_submodules('vdt_app'); print('[spec] collect_submodules(vdt_app):', _sub); hidden += _sub
+for pkg in ['faster_whisper','ctranslate2','av','onnxruntime','tokenizers','huggingface_hub','yt_dlp','edge_tts','gtts','anthropic','certifi','webview','uvicorn','numpy','pythonnet','clr_loader','rapidocr_onnxruntime','cv2','PIL']:
+    d,b,h = collect_all(pkg); datas+=d; binaries+=b; hidden+=h
+hidden = sorted(set(hidden)); print('[spec] hiddenimports vdt_app:', [h for h in hidden if h.startswith('vdt_app')])
+def _norm(p): return str(p).replace('\\','/').strip('/').lower()
+def _is_pkg_file(src,dest):
+    s,d=_norm(src),_norm(dest)
+    return d.split('/')[0] in ('app','vdt_app') or (s.endswith('.py') and ('/app/' in '/'+s or '/vdt_app/' in '/'+s))
+datas=[(s,d) for s,d in datas if not _is_pkg_file(s,d)]; binaries=[(s,d) for s,d in binaries if not _is_pkg_file(s,d)]
+_x='.exe' if sys.platform=='win32' else ''
+binaries += [(f'build/bin/ffmpeg{_x}','bin'),(f'build/bin/ffprobe{_x}','bin')]
+a=Analysis([os.path.join(ROOT,'desktop.py')],pathex=[ROOT],binaries=binaries,datas=datas,hiddenimports=hidden,excludes=['tkinter','matplotlib','scipy','pandas','IPython','pytest','PyQt5','PyQt6','PySide2','PySide6'])
+_before=len(a.datas); a.datas=[e for e in a.datas if not _is_pkg_file(e[1],e[0])]; a.binaries=[e for e in a.binaries if not _is_pkg_file(e[1],e[0])]
+print(f'[spec] removed {_before-len(a.datas)} package data entries')
+_pure=sorted({e[0] for e in a.pure if e[0].startswith('vdt_app')}); print('[spec] vdt_app in PYZ:',_pure)
+_missing=[m for m in ('vdt_app.pipeline','vdt_app.jobs','vdt_app.main','vdt_app.paths','vdt_app.settings') if m not in _pure]
+if _missing: raise SystemExit(f'[spec] THIEU module trong PYZ: {_missing}')
+pyz=PYZ(a.pure)
+exe=EXE(pyz,a.scripts,[],exclude_binaries=True,name='VideoDubTool',console=False,icon='assets/icon.ico',upx=False)
+coll=COLLECT(exe,a.binaries,a.datas,name='VideoDubTool',upx=False)
