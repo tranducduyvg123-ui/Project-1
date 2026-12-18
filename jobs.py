@@ -40,7 +40,7 @@ class Store:
         jid = uuid.uuid4().hex[:10]
         job = {'id': jid, 'created': time.time(), 'source': source, 'url': url, 'file': filename,
                'title': source if url else Path(source).stem, 'options': options, 'status': 'queued', 'step': None,
-               'steps': [], 'progress': 0, 'log': [], 'outputs': [], 'error': None}
+               'steps': [], 'progress': 0, 'stage_progress': 0, 'detail': None, 'eta_seconds': None, 'started_at': None, 'log': [], 'outputs': [], 'error': None}
         with self.lock:
             self.jobs[jid] = job
             self._save()
@@ -71,7 +71,7 @@ class Store:
     def retry(self, jid):
         with self.lock:
             j = self.jobs[jid]
-            j.update(status='queued', step=None, progress=0, error=None, outputs=[], log=[])
+            j.update(status='queued', step=None, progress=0, stage_progress=0, detail=None, eta_seconds=None, started_at=None, error=None, outputs=[], log=[])
             self._save()
         self.q.put(jid)
 
@@ -133,13 +133,21 @@ def process(jid):
     langs = o['langs']
     steps = (['download'] if job['url'] else []) + ['transcribe'] + ['translate'] + (['dub'] if o['dub'] else []) + ['render']
     per_lang = ['translate'] + (['dub'] if o['dub'] else []) + ['render']
-    total = (1 if job['url'] else 0) + 1 + len(langs) * len(per_lang)
-    done = 0
-
-    def step(name):
-        store.update(jid, step=name, progress=int(100 * done / total))
-
-    store.update(jid, status='running', error=None, steps=steps, step=None, progress=0, outputs=[])
+    weights={'download':10,'transcribe':25,'translate':15,'dub':30,'render':20}
+    units=([('download',None)] if job['url'] else [])+[('transcribe',None)]+[(n,l) for l in langs for n in per_lang]
+    total=sum(weights[n] for n,_ in units); done_weight=0.0; started=time.time(); cur=[None,None]
+    def report(frac=0,current=None,total_count=None,label=None):
+        frac=max(0,min(1,float(frac or 0))); overall=100*(done_weight+weights.get(cur[0],0)*frac)/max(1,total)
+        eta=int((time.time()-started)*(100-overall)/overall) if overall>=2 else None
+        detail={'current':current,'total':total_count,'label':label,'lang':cur[1]} if label else None
+        store.update(jid,step=cur[0],progress=round(min(99,overall),1),stage_progress=round(frac*100,1),detail=detail,eta_seconds=eta,started_at=started)
+    def step(name,lang=None):
+        cur[0],cur[1]=name,lang; report(0)
+    def finish(name):
+        nonlocal done_weight; done_weight+=weights[name]; report(1)
+    def cb(name,lang=None):
+        return lambda frac,current=None,total_count=None,label=None: (cur.__setitem__(0,name),cur.__setitem__(1,lang),report(frac,current,total_count,label))[2]
+    store.update(jid, status='running', error=None, steps=steps, step=None, progress=0, stage_progress=0, detail=None, eta_seconds=None, started_at=started, outputs=[])
     try:
         if job['url']:
             step('download')
@@ -149,9 +157,9 @@ def process(jid):
                 log('Dùng lại video đã tải từ lần chạy trước.')
             else:
                 log('Đang tải video...')
-                name, title = P.download(job['url'], d)
+                name, title = P.download(job['url'], d, progress=cb('download'))
                 store.update(jid, title=title, file=name)
-            done += 1
+            finish('download')
         else:
             name = job['file']
         source = d / name
@@ -175,14 +183,14 @@ def process(jid):
             log(f'Dùng lại kết quả nhận lời đã lưu: {len(segs)} câu, ngôn ngữ gốc: {src_lang}')
         else:
             log('Đang nhận dạng lời nói (lần đầu có thể mất thời gian tải mô hình)...')
-            segs, src_lang = P.transcribe(source)
+            segs, src_lang = P.transcribe(source, progress=cb('transcribe'))
             _cache_save(d / 'transcript-cache.json', tkey, {'segs': segs, 'lang': src_lang})
             log(f'Nhận được {len(segs)} câu, ngôn ngữ gốc: {src_lang}')
-        done += 1
+        finish('transcribe')
 
         outputs = []
         for lang in langs:
-            step('translate')
+            step('translate',lang)
             if lang == src_lang:
                 tr = segs
                 log(f'Ngôn ngữ gốc đã là {P.LANG_NAMES[lang]}, bỏ qua bước dịch.')
@@ -199,25 +207,25 @@ def process(jid):
                     log(f'Dùng lại bản dịch {P.LANG_NAMES[lang]} đã lưu từ lần chạy trước.')
                 else:
                     log(f'Đang dịch sang {P.LANG_NAMES[lang]}...')
-                    tr = P.translate(segs, lang, log)
+                    tr = P.translate(segs, lang, log, progress=cb('translate',lang))
                     _cache_save(d / f'translation-cache-{lang}.json', trkey, tr)
-            done += 1
+            finish('translate')
 
             wav = None
             if o['dub']:
-                step('dub'); log(f'Đang tạo giọng đọc {P.LANG_NAMES[lang]}...')
+                step('dub',lang); log(f'Đang tạo giọng đọc {P.LANG_NAMES[lang]}...')
                 wav = f'dub_{lang}.wav'
-                P.build_dub(source, tr, lang, o['gender'], o['bg_volume'], d, d / wav, log, voice_profile=o.get('voice_profile','natural'), voice_rate=o.get('voice_rate',0), voice_pitch=o.get('voice_pitch',0), voice_volume=o.get('voice_volume',0))
-                done += 1
+                P.build_dub(source, tr, lang, o['gender'], o['bg_volume'], d, d / wav, log, voice_profile=o.get('voice_profile','natural'), voice_rate=o.get('voice_rate',0), voice_pitch=o.get('voice_pitch',0), voice_volume=o.get('voice_volume',0), tick=lambda c,t: cb('dub',lang)(c/max(1,t),c,t,'câu đã lồng tiếng'))
+                finish('dub')
 
-            step('render'); log('Đang xuất video...')
+            step('render',lang); log('Đang xuất video...')
             srt = None
             if o['subs']:
                 srt = f'subs_{lang}.srt'
                 P.write_srt(tr, d / srt)
             out = f'out_{lang}.mp4'
-            P.render(d, name, wav, srt, out, options=o)
-            done += 1
+            P.render(d, name, wav, srt, out, options=o, progress=cb('render',lang))
+            finish('render')
             title = store.get(jid)['title']
             final = export_copy(d / out, title, lang)
             if wav:
@@ -225,7 +233,7 @@ def process(jid):
             outputs.append({'lang': lang, 'name': out, 'size': final.stat().st_size, 'path': str(final)})
             store.update(jid, outputs=list(outputs))
             log(f'Đã lưu: {final}')
-        store.update(jid, status='done', step=None, progress=100)
+        store.update(jid, status='done', step=None, progress=100, stage_progress=100, detail=None, eta_seconds=0)
         log('Hoàn thành.')
     except Exception as e:
         store.update(jid, status='error', error=str(e)[:700])
