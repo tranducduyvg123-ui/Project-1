@@ -41,7 +41,7 @@ function options() {
     langs: [...document.querySelectorAll('#langs input:checked')].map(i => i.value),
     dub: $('#dub').checked, subs: $('#subs').checked,
     gender: document.querySelector('input[name=gender]:checked').value,
-    bg_volume: Number($('#bg').value) / 100,
+    bg_volume: Number($('#bg').value) / 100, voice_profile: $('#voiceProfile').value, voice_rate: Number($('#voiceRate').value), voice_pitch: Number($('#voicePitch').value), voice_volume: Number($('#voiceVolume').value),
     sub_font: $('#subFont').value, sub_size: Number($('#subSize').value),
     sub_color: $('#subColor').value, sub_outline_color: $('#subOutlineColor').value,
     sub_outline: Number($('#subOutline').value), sub_bold: $('#subBold').checked,
@@ -314,3 +314,14 @@ document.querySelectorAll('.tab[data-tab]').forEach(btn => btn.addEventListener(
 document.addEventListener('click',e=>{const b=e.target.closest('[data-qfilter]');if(!b)return;queueFilter=b.dataset.qfilter;document.querySelectorAll('[data-qfilter]').forEach(x=>x.classList.toggle('sel',x===b));lastKey='';poll();});
 $('#retryFailed').addEventListener('click',async()=>{for(const jb of lastJobs.filter(x=>x.status==='error'))await api(`/api/jobs/${jb.id}/retry`,{method:'POST'}).catch(()=>{});lastKey='';poll();});
 $('#safeZoneToggle').addEventListener('change',e=>{$('#safeZone').hidden=!e.target.checked;});
+
+const VOICE_PRESETS={natural:[0,0,0],warm:[-5,-5,5],energetic:[12,8,10],calm:[-12,-8,0],cinematic:[-8,-12,8],news:[5,-3,8],youthful:[8,15,5],mature:[-6,-15,8]};
+function syncVoiceOut(){$('#voiceRateOut').textContent=$('#voiceRate').value+'%';$('#voicePitchOut').textContent=$('#voicePitch').value+' Hz';$('#voiceVolumeOut').textContent=$('#voiceVolume').value+'%';}
+$('#voiceProfile').addEventListener('change',()=>{const v=VOICE_PRESETS[$('#voiceProfile').value];[$('#voiceRate'),$('#voicePitch'),$('#voiceVolume')].forEach((el,i)=>el.value=v[i]);syncVoiceOut();});
+['voiceRate','voicePitch','voiceVolume'].forEach(id=>$('#'+id).addEventListener('input',syncVoiceOut));syncVoiceOut();
+$('#voicePreviewBtn').addEventListener('click',async()=>{const m=$('#voicePreviewMsg');m.textContent='Đang tạo giọng mẫu...';
+ try{const lang=document.querySelector('#langs input:checked')?.value||'vi';
+ const r=await fetch('/api/voice-preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lang,gender:document.querySelector('input[name=gender]:checked').value,voice_profile:$('#voiceProfile').value,voice_rate:Number($('#voiceRate').value),voice_pitch:Number($('#voicePitch').value),voice_volume:Number($('#voiceVolume').value)})});
+ if(!r.ok)throw new Error((await r.json().catch(()=>({}))).detail||'Không tạo được giọng mẫu.');
+ const a=$('#voicePreviewAudio');a.src=URL.createObjectURL(await r.blob());a.hidden=false;await a.play();m.textContent='Đang phát giọng mẫu.';}
+ catch(e){m.textContent=e.message;}});

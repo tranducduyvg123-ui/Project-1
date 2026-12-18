@@ -43,6 +43,18 @@
           <label><input type="radio" name="gender" value="male"><span>Giọng nam</span></label>
         </div>
       </div>
+      <details class="accordion" open><summary>Giọng đọc &amp; phong cách <span class="scope">Áp dụng cho tác vụ mới</span></summary>
+        <label for="voiceProfile">Phong cách giọng</label>
+        <select id="voiceProfile"><option value="natural">Tự nhiên</option><option value="warm">Ấm áp</option><option value="energetic">Năng lượng</option><option value="calm">Nhẹ nhàng</option><option value="cinematic">Điện ảnh</option><option value="news">Tin tức</option><option value="youthful">Trẻ trung</option><option value="mature">Trưởng thành</option></select>
+        <div class="grid">
+          <label>Tốc độ đọc <span><input id="voiceRate" type="range" min="-50" max="50" value="0"> <output id="voiceRateOut">0%</output></span></label>
+          <label>Cao độ <span><input id="voicePitch" type="range" min="-50" max="50" value="0"> <output id="voicePitchOut">0 Hz</output></span></label>
+          <label>Âm lượng giọng <span><input id="voiceVolume" type="range" min="-50" max="50" value="0"> <output id="voiceVolumeOut">0%</output></span></label>
+        </div>
+        <div class="inline"><button type="button" class="ghost" id="voicePreviewBtn">▶ Nghe thử giọng</button><span id="voicePreviewMsg" class="small muted"></span></div>
+        <audio id="voicePreviewAudio" controls hidden></audio>
+        <p class="small muted">Phong cách tự đặt tốc độ/cao độ/âm lượng; bạn vẫn chỉnh tay được. Ngôn ngữ ít giọng sẽ khác nhau chủ yếu bằng các thông số này.</p>
+      </details>
       <details class="accordion"><summary>Âm thanh &amp; nhạc nền <span class="scope">Tùy chọn</span></summary>
       <label for="bg">Âm lượng tiếng gốc khi lồng tiếng: <output id="bgOut">12%</output></label>
       <input id="bg" type="range" min="0" max="100" value="12"><div class="scale small muted"><span>0% — tắt hẳn tiếng gốc</span><span>100% — giữ nguyên</span></div><p class="small muted">12% giúp vẫn nghe được cảm xúc gốc mà giọng AI vẫn rõ.</p>

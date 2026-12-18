@@ -38,6 +38,21 @@ TTS_MAX_DELAY = 40.0
 TTS_PAUSE = 0.35       # nghỉ giữa hai lần gọi dịch vụ thành công
 # Dự phòng khi Edge TTS đóng kết nối bền bỉ (vd giọng ro-RO): gTTS (Google
 # Translate TTS, nhẹ, không cần khóa) hỗ trợ mọi ngôn ngữ trong VOICES.
+VOICE_PROFILES = {
+ 'natural': {'rate':0,'pitch':0,'volume':0}, 'warm': {'rate':-5,'pitch':-5,'volume':5},
+ 'energetic': {'rate':12,'pitch':8,'volume':10}, 'calm': {'rate':-12,'pitch':-8,'volume':0},
+ 'cinematic': {'rate':-8,'pitch':-12,'volume':8}, 'news': {'rate':5,'pitch':-3,'volume':8},
+ 'youthful': {'rate':8,'pitch':15,'volume':5}, 'mature': {'rate':-6,'pitch':-15,'volume':8}}
+# Giọng Edge bổ sung theo phong cách khi ngôn ngữ có nhiều giọng (hiện tiếng Anh);
+# ngôn ngữ khác giữ giọng mặc định và khác nhau bằng rate/pitch/volume.
+VOICE_PROFILE_VOICES = {'en': {
+ 'female': {'natural':'en-US-JennyNeural','warm':'en-US-AriaNeural','energetic':'en-US-AriaNeural','calm':'en-US-MichelleNeural','cinematic':'en-US-MichelleNeural','news':'en-US-JennyNeural','youthful':'en-US-AriaNeural','mature':'en-US-MichelleNeural'},
+ 'male': {'natural':'en-US-GuyNeural','warm':'en-US-ChristopherNeural','energetic':'en-US-EricNeural','calm':'en-US-ChristopherNeural','cinematic':'en-US-ChristopherNeural','news':'en-US-GuyNeural','youthful':'en-US-EricNeural','mature':'en-US-ChristopherNeural'}}}
+def voice_tuning(profile='natural', rate=None, pitch=None, volume=None):
+    base=dict(VOICE_PROFILES.get(profile,VOICE_PROFILES['natural']))
+    for k,v in [('rate',rate),('pitch',pitch),('volume',volume)]:
+        if v is not None: base[k]=max(-50,min(50,int(v)))
+    return base
 GTTS_LANGS = {'vi','en','es','pt','de','fr','ja','ko','id','th','ro'}
 LANG_NAMES = {
     'vi': 'tiếng Việt', 'en': 'English', 'es': 'Español', 'pt': 'Português', 'de': 'Deutsch',
@@ -235,7 +250,7 @@ def write_srt(segs, path):
 
 
 # ---------- 5. Lồng tiếng ----------
-def _voice_candidates(lang, gender, preferred=None):
+def _voice_candidates(lang, gender, preferred=None, profile='natural'):
     """Danh sách giọng thử lần lượt: giọng đã chọn trước, rồi giọng dự phòng."""
     gender = 'male' if gender == 'male' else 'female'
     if lang in VOICE_FALLBACKS:
@@ -243,6 +258,9 @@ def _voice_candidates(lang, gender, preferred=None):
     else:
         female, male = VOICES[lang]
         cand = [male, female] if gender == 'male' else [female, male]
+    pv=(VOICE_PROFILE_VOICES.get(lang,{}).get(gender,{}).get(profile))
+    if pv:
+        cand=[pv]+[v for v in cand if v!=pv]
     if preferred in cand:  # giọng vừa thành công được ưu tiên cho câu tiếp theo
         cand = cand[cand.index(preferred):] + cand[:cand.index(preferred)]
     return cand
@@ -316,7 +334,7 @@ def _tts_pause():
         time.sleep(pause * random.uniform(0.8, 1.3))
 
 
-def _synth_once(text, voice, out):
+def _synth_once(text, voice, out, tuning=None):
     """Một lần gọi Edge TTS, ghi ra file tạm rồi mới thay file đích khi hợp lệ."""
     import edge_tts, inspect
     kwargs = {}
@@ -330,6 +348,10 @@ def _synth_once(text, voice, out):
         kwargs['max_retries'] = 0
     if 'retry_delay' in params:
         kwargs['retry_delay'] = 0
+    t=voice_tuning(**(tuning or {})) if tuning else voice_tuning()
+    # Edge TTS nhận rate/volume dạng +0%, pitch dạng +0Hz.
+    for k,fmt in [('rate','{:+d}%'),('pitch','{:+d}Hz'),('volume','{:+d}%')]:
+        if k in params: kwargs[k]=fmt.format(t[k])
     tmp = out.with_name(out.name + '.part.mp3')
     tmp.unlink(missing_ok=True)
     timeout = _env_float('EDGE_TTS_TIMEOUT', 90.0, 30.0, 180.0)
@@ -405,7 +427,7 @@ def _gtts_chunk(text, lang, out, log, label):
     return None
 
 
-def _synth_chunk(text, voices, out, tries, log, label, lang=None, prefer_gtts=False):
+def _synth_chunk(text, voices, out, tries, log, label, lang=None, prefer_gtts=False, tuning=None):
     """Thử lần lượt các giọng với thời gian chờ nhân đôi + nhiễu ngẫu nhiên."""
     attempts = int(_env_float('EDGE_TTS_MAX_ATTEMPTS', tries, 1, 8))
     base = _env_float('EDGE_TTS_BASE_DELAY', TTS_BASE_DELAY, 0.5, 15.0)
@@ -419,7 +441,7 @@ def _synth_chunk(text, voices, out, tries, log, label, lang=None, prefer_gtts=Fa
         voice = voices[(attempt - 1) % len(voices)]
         tried.append(voice)
         try:
-            _synth_once(text, voice, out)
+            _synth_once(text, voice, out, tuning=tuning)
             return voice
         except Exception as e:  # đóng kết nối 1006, quá tải giọng, giới hạn IP...
             last = e
@@ -464,7 +486,7 @@ def _concat_mp3(parts, out):
         tmp.unlink(missing_ok=True)
 
 
-def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọc', lang=None, prefer_gtts=False):
+def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọc', lang=None, prefer_gtts=False, tuning=None):
     """Tạo giọng đọc cho một câu; dùng lại cache, chia đoạn dài, đổi giọng khi lỗi.
 
     Trả về giọng đã tạo thành công để câu sau ưu tiên giọng đó (tránh quay lại
@@ -480,7 +502,7 @@ def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọ
     if not chunks or not re.search(r'[^\W_]', text, re.UNICODE):
         raise RuntimeError(f'{label} không có nội dung đọc được (chỉ có dấu câu/ký tự đặc biệt).')
     if len(chunks) == 1:
-        used = _synth_chunk(chunks[0], cand, out, tries, log, label, lang=lang, prefer_gtts=prefer_gtts)
+        used = _synth_chunk(chunks[0], cand, out, tries, log, label, lang=lang, prefer_gtts=prefer_gtts, tuning=tuning)
         _tts_pause()
         return used
     parts, used = [], cand[0]
@@ -491,7 +513,7 @@ def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọ
             rotated = cand[cand.index(used):] + cand[:cand.index(used)] if used in cand else cand
             used = _synth_chunk(chunk, rotated, part, tries, log,
                                  f'{label} (đoạn {idx + 1}/{len(chunks)})',
-                                 lang=lang, prefer_gtts=prefer_gtts or str(used).startswith('gtts-'))
+                                 lang=lang, prefer_gtts=prefer_gtts or str(used).startswith('gtts-'), tuning=tuning)
             _tts_pause()
         parts.append(part)
     _concat_mp3(parts, out)
@@ -511,7 +533,7 @@ def duration(path):
     return float(out.decode().strip())
 
 
-def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=lambda: None):
+def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=lambda: None, voice_profile='natural', voice_rate=None, voice_pitch=None, voice_volume=None):
     """Tạo một file wav: tiếng gốc nhỏ lại + giọng đọc đặt đúng mốc thời gian từng câu."""
     work = Path(work)
     total = duration(source)
@@ -524,7 +546,8 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
     # Gọi TTS tuần tự từng câu (không song song) để tránh bị giới hạn tần suất.
     # Mỗi câu cache theo hash nội dung trong thư mục job và không bị xóa sau khi
     # trộn, nên Thử lại chỉ tạo tiếp các câu chưa xong.
-    candidates = _voice_candidates(lang, gender)
+    tuning=voice_tuning(voice_profile,voice_rate,voice_pitch,voice_volume)
+    candidates = _voice_candidates(lang, gender, profile=voice_profile)
     prefer_gtts = False  # bật khi Edge hỏng bền bỉ, tránh chờ 5 lần thử mỗi câu
     cache_dir = work / 'tts_cache'
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -534,7 +557,7 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         if not re.search(r'[^\W_]', text, re.UNICODE):
             log(f'Lồng tiếng {i + 1}/{len(segs)} câu: bỏ qua câu chỉ có dấu câu.')
             continue
-        digest = hashlib.sha256(f'tts-v2|{lang}|{gender}|{text}'.encode('utf-8')).hexdigest()[:16]
+        digest = hashlib.sha256(f"tts-v3|{lang}|{gender}|{voice_profile}|{tuning}|{text}".encode('utf-8')).hexdigest()[:16]
         clip = cache_dir / f'tts_{lang}_{i:04d}_{digest}.mp3'
         was_cached = _valid_audio(clip)
         voice_file = clip.with_name(clip.name + '.voice')
@@ -548,7 +571,7 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
                 candidates = candidates[candidates.index(saved_voice):] + candidates[:candidates.index(saved_voice)]
         used = synth(text, candidates[0], clip, voices=candidates, log=log,
                      label=f'Lồng tiếng câu {i + 1}/{len(segs)}', lang=lang,
-                     prefer_gtts=prefer_gtts)
+                     prefer_gtts=prefer_gtts, tuning=tuning)
         if str(used).startswith('gtts-'):
             prefer_gtts = True
         try:

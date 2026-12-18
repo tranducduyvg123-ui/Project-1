@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import List, Literal, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -20,6 +21,10 @@ class Options(BaseModel):
     subs: bool = True
     gender: Literal['female', 'male'] = 'female'
     bg_volume: float = Field(0.12, ge=0, le=1)
+    voice_profile: Literal['natural','warm','energetic','calm','cinematic','news','youthful','mature'] = 'natural'
+    voice_rate: int = Field(0, ge=-50, le=50)
+    voice_pitch: int = Field(0, ge=-50, le=50)
+    voice_volume: int = Field(0, ge=-50, le=50)
     # Style phụ đề (mặc định = hành vi cũ Arial 16 trắng viền đen)
     sub_font: Literal['Arial', 'DejaVu Sans', 'Tahoma', 'Verdana'] = 'Arial'
     sub_size: int = Field(16, ge=10, le=48)
@@ -206,6 +211,23 @@ def upload_music(file: UploadFile = File(...)):
         raise HTTPException(400, 'Không đọc được file nhạc. Hãy thử file khác.')
     return {'music_id': mid, 'name': Path(file.filename or '').name, 'size': size}
 
+
+class VoicePreview(BaseModel):
+    lang: str = 'vi'; gender: Literal['female','male'] = 'female'
+    voice_profile: Literal['natural','warm','energetic','calm','cinematic','news','youthful','mature'] = 'natural'
+    voice_rate: int = Field(0, ge=-50, le=50); voice_pitch: int = Field(0, ge=-50, le=50); voice_volume: int = Field(0, ge=-50, le=50)
+
+@app.post('/api/voice-preview')
+def voice_preview(body: VoicePreview):
+    if body.lang not in P.VOICES: raise HTTPException(400,'Ngôn ngữ không hợp lệ.')
+    samples={'vi':'Xin chào, đây là giọng đọc mẫu.','en':'Hello, this is a voice preview.','ro':'Bună ziua, aceasta este o mostră de voce.'}
+    out=paths.DATA_DIR/'voice-preview.mp3'; out.unlink(missing_ok=True)
+    cand=P._voice_candidates(body.lang,body.gender,profile=body.voice_profile)
+    try:
+        P.synth(samples.get(body.lang,samples['en']),cand[0],out,voices=cand,lang=body.lang,
+                tuning=P.voice_tuning(body.voice_profile,body.voice_rate,body.voice_pitch,body.voice_volume))
+    except Exception as e: raise HTTPException(502,f'Không tạo được giọng mẫu: {str(e)[:200]}')
+    return FileResponse(out,media_type='audio/mpeg',filename='voice-preview.mp3')
 
 # ---------- công việc ----------
 @app.get('/api/jobs')

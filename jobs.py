@@ -127,7 +127,7 @@ def process(jid):
     if not job:
         return
     o = {**P.RENDER_DEFAULTS, 'langs': ['vi'], 'dub': True, 'subs': True,
-         'gender': 'female', 'bg_volume': 0.12, **(job.get('options') or {})}
+         'gender': 'female', 'bg_volume': 0.12, 'voice_profile':'natural','voice_rate':0,'voice_pitch':0,'voice_volume':0, **(job.get('options') or {})}
     d = store.dir(jid)
     log = lambda m: store.log(jid, m)
     langs = o['langs']
@@ -207,7 +207,7 @@ def process(jid):
             if o['dub']:
                 step('dub'); log(f'Đang tạo giọng đọc {P.LANG_NAMES[lang]}...')
                 wav = f'dub_{lang}.wav'
-                P.build_dub(source, tr, lang, o['gender'], o['bg_volume'], d, d / wav, log)
+                P.build_dub(source, tr, lang, o['gender'], o['bg_volume'], d, d / wav, log, voice_profile=o.get('voice_profile','natural'), voice_rate=o.get('voice_rate',0), voice_pitch=o.get('voice_pitch',0), voice_volume=o.get('voice_volume',0))
                 done += 1
 
             step('render'); log('Đang xuất video...')
