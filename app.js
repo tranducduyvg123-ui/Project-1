@@ -47,7 +47,8 @@ function options() {
     sub_position: $('#subPosition').value, sub_margin_v: Number($('#subMarginV').value),
     cover_mode: $('#coverMode').value, cover_region: $('#coverRegion').value,
     cover_y: Number($('#coverY').value), cover_height: Number($('#coverHeight').value),
-    cover_opacity: Number($('#coverOpacity').value) / 100, cover_blur: Number($('#coverBlur').value)
+    cover_opacity: Number($('#coverOpacity').value) / 100, cover_blur: Number($('#coverBlur').value),
+    cover_strength: Number($('#coverStrength').value), cover_sensitivity: Number($('#coverSensitivity').value)
   };
 }
 
@@ -179,7 +180,8 @@ $('#testKey').addEventListener('click', async () => {
 function updatePreview() {
   const pairs = [['subSize','subSizeOut',''],['subOutline','subOutlineOut',''],['subMarginV','subMarginVOut',''],
     ['subBoxOpacity','subBoxOpacityOut','%'],['coverY','coverYOut','%'],['coverHeight','coverHeightOut','%'],
-    ['coverOpacity','coverOpacityOut','%'],['coverBlur','coverBlurOut','']];
+    ['coverOpacity','coverOpacityOut','%'],['coverBlur','coverBlurOut',''],
+    ['coverStrength','coverStrengthOut','%'],['coverSensitivity','coverSensitivityOut','%']];
   pairs.forEach(([i,o,s]) => { $('#'+o).textContent = $('#'+i).value + s; });
   const txt = $('#subPreviewText'), o = options();
   txt.style.fontFamily = o.sub_font; txt.style.fontSize = (o.sub_size * 1.4) + 'px';
@@ -196,8 +198,12 @@ function updatePreview() {
   if (o.cover_region === 'top') { y = 0; h = 15; }
   cov.style.display = o.cover_mode === 'none' ? 'none' : 'block';
   cov.style.top = y + '%'; cov.style.height = Math.min(h, 100 - y) + '%';
-  cov.style.background = o.cover_mode === 'black' ? `rgba(0,0,0,${o.cover_opacity})` : 'rgba(255,255,255,.25)';
-  cov.style.backdropFilter = o.cover_mode === 'blur' ? `blur(${Math.min(o.cover_blur, 24)}px)` : 'none';
+  cov.style.background = o.cover_mode === 'black' ? `rgba(0,0,0,${o.cover_opacity})`
+    : o.cover_mode === 'noise_inpaint' ? 'repeating-conic-gradient(rgba(255,255,255,.35) 0 .0001turn, rgba(0,0,0,.18) .0002turn)'
+    : o.cover_mode === 'ocr_bbox' ? 'rgba(255,230,0,.18)' : 'rgba(255,255,255,.25)';
+  cov.style.border = o.cover_mode === 'ocr_bbox' ? '2px dashed #ffe600' : 'none';
+  cov.style.backdropFilter = (o.cover_mode === 'blur' || o.cover_mode === 'noise_inpaint' || o.cover_mode === 'ocr_bbox')
+    ? `blur(${Math.min(o.cover_mode === 'blur' ? o.cover_blur : o.cover_strength / 4, 24)}px)` : 'none';
 }
 document.querySelectorAll('.stylebox input, .stylebox select').forEach(el => el.addEventListener('input', updatePreview));
 updatePreview();
