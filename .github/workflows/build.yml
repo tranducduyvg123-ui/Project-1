@@ -34,21 +34,29 @@ jobs:
         timeout-minutes: 5
         shell: pwsh
         run: |
-          $p = Start-Process dist\VideoDubTool\VideoDubTool.exe -ArgumentList '--selftest' -PassThru
           $report = Join-Path $env:LOCALAPPDATA 'VideoDubTool\selftest.txt'
           $log = Join-Path $env:LOCALAPPDATA 'VideoDubTool\app.log'
+          function Show-SelftestLogs {
+            if (Test-Path $report) { Write-Host '--- selftest.txt (tail) ---'; Get-Content $report -Tail 100 }
+            else { Write-Host "selftest.txt not found: $report" }
+            if (Test-Path $log) { Write-Host '--- app.log (tail) ---'; Get-Content $log -Tail 100 }
+            else { Write-Host "app.log not found: $log" }
+          }
+          $p = Start-Process dist\VideoDubTool\VideoDubTool.exe -ArgumentList '--selftest' -PassThru
           try {
             Wait-Process -Id $p.Id -Timeout 240 -ErrorAction Stop
           } catch {
             Write-Host "Selftest timed out after 240 seconds; killing process tree $($p.Id)"
             taskkill /PID $p.Id /T /F
-            if (Test-Path $report) { Write-Host '--- selftest.txt (tail) ---'; Get-Content $report -Tail 50 }
-            if (Test-Path $log) { Write-Host '--- app.log (tail) ---'; Get-Content $log -Tail 50 }
+            Show-SelftestLogs
             throw "Selftest timed out after 240 seconds"
           }
           $p.WaitForExit()
+          if ($p.ExitCode -ne 0) {
+            Show-SelftestLogs
+            throw "Selftest failed with exit code $($p.ExitCode)"
+          }
           if (Test-Path $report) { Get-Content $report }
-          if ($p.ExitCode -ne 0) { throw "Selftest failed with exit code $($p.ExitCode)" }
       - name: Smoke test - app window starts and stays running
         timeout-minutes: 3
         shell: pwsh
