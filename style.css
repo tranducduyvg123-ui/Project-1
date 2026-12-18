@@ -198,3 +198,10 @@ details.accordion summary{cursor:pointer;font-weight:700}.ctabar{position:sticky
 /* High-contrast log */
 .logpanel,#activityLog{background:#070b12!important;color:#e6edf3!important;border:1px solid #334155;border-radius:12px;padding:10px;font-family:Consolas,'Cascadia Mono',monospace;font-size:12.5px;line-height:1.55;max-height:220px;overflow:auto}
 .logline{display:block;white-space:pre-wrap;word-break:break-word;color:#dbeafe}.logline.ok{color:#6ee7b7}.logline.warn{color:#fcd34d}.logline.err{color:#fda4af;font-weight:700}
+
+.filechips{display:grid;gap:8px;margin-top:10px}.vtools{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.vtools span{flex:1;font-size:13px;color:var(--muted)}
+.videocard{display:flex;gap:10px;align-items:center;background:var(--sel);border:1px solid var(--line,#2a3040);border-radius:10px;padding:8px}.videocard.off{opacity:.45}
+.vthumb{width:112px;height:64px;object-fit:cover;border-radius:7px;background:#0b0e14;flex:none}.vplaceholder{display:grid;place-items:center;font-size:24px;color:var(--muted)}
+.vmeta{flex:1;min-width:0;display:grid;gap:3px}.vmeta b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}.vmeta small{color:var(--muted)}
+.vcheck{display:grid;justify-items:center;gap:2px;font-size:11px}.vcheck input{width:18px;height:18px;accent-color:#2dd4bf}.vpreview{text-decoration:none}
+@media(max-width:640px){.vthumb{width:84px;height:48px}}
