@@ -194,6 +194,7 @@ RENDER_DEFAULTS = {
     'sub_position': 'bottom', 'sub_margin_v': 30,
     'cover_mode': 'none', 'cover_region': 'bottom',
     'cover_y': 82, 'cover_height': 15, 'cover_opacity': 0.85, 'cover_blur': 20,
+    'cover_strength': 60, 'cover_sensitivity': 50,
 }
 
 
@@ -221,12 +222,14 @@ def normalize_render_options(opts=None):
     o['sub_box_opacity'] = _clamp(o['sub_box_opacity'], 0.0, 1.0, 0.6)
     o['sub_position'] = o['sub_position'] if o['sub_position'] in ('bottom', 'top') else 'bottom'
     o['sub_margin_v'] = _clamp(o['sub_margin_v'], 0, 200, 30)
-    o['cover_mode'] = o['cover_mode'] if o['cover_mode'] in ('none', 'blur', 'black') else 'none'
+    o['cover_mode'] = o['cover_mode'] if o['cover_mode'] in ('none', 'blur', 'black', 'noise_inpaint', 'ocr_bbox') else 'none'
     o['cover_region'] = o['cover_region'] if o['cover_region'] in ('bottom', 'top', 'custom') else 'bottom'
     o['cover_y'] = _clamp(o['cover_y'], 0, 95, 82)
     o['cover_height'] = _clamp(o['cover_height'], 5, 60, 15)
     o['cover_opacity'] = _clamp(o['cover_opacity'], 0.0, 1.0, 0.85)
     o['cover_blur'] = _clamp(o['cover_blur'], 1, 50, 20)
+    o['cover_strength'] = _clamp(o['cover_strength'], 0, 100, 60)
+    o['cover_sensitivity'] = _clamp(o['cover_sensitivity'], 0, 100, 50)
     if o['cover_region'] == 'bottom':
         o['cover_y'], o['cover_height'] = 82, 18
     elif o['cover_region'] == 'top':
@@ -257,6 +260,81 @@ def subtitle_style(opts=None):
 STYLE = subtitle_style()
 
 
+def _noise_chain(src, dst, x, y, w, h, o, tag, enable=None):
+    """Che nhiễu/inpaint-like: thu nhỏ-phóng to vùng (lấp chi tiết chữ), blur nhẹ
+    rồi thêm hạt nhiễu để hòa với nền, tự nhiên hơn hộp đen/blur cả dải."""
+    s = o['cover_strength'] / 100
+    radius = max(2, round(4 + s * 26))
+    grain = max(2, round(3 + s * 22))
+    shrink = max(4, round(6 + s * 26))
+    en = f":enable='between(t,{enable[0]:.2f},{enable[1]:.2f})'" if enable else ''
+    return (f"[{src}]split[a{tag}][b{tag}];"
+            f"[b{tag}]crop=w=iw*{w:.4f}:h=ih*{h:.4f}:x=iw*{x:.4f}:y=ih*{y:.4f},"
+            f"scale=iw/{shrink}:ih/{shrink}:flags=bilinear,scale=iw*{shrink}:ih*{shrink}:flags=bicubic,"
+            f"boxblur=luma_radius={radius}:luma_power=2,noise=alls={grain}:allf=t+u[c{tag}];"
+            f"[a{tag}][c{tag}]overlay=x=W*{x:.4f}:y=H*{y:.4f}{en}[{dst}]")
+
+
+def _ocr_segments(job_dir, source_name, o):
+    """Dò chữ gốc bằng RapidOCR trên khung hình mẫu; trả [(start,end,x,y,w,h)] theo tỉ lệ.
+    Trả [] nếu thiếu thư viện/không thấy chữ để render tự lùi về che vùng."""
+    import glob, os, shutil
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+    except Exception:
+        return []
+    work = Path(job_dir) / 'ocr_frames'
+    shutil.rmtree(work, ignore_errors=True); work.mkdir(exist_ok=True)
+    try:
+        dur = max(1.0, duration(Path(job_dir) / source_name))
+        interval = max(1.0, dur / 240)  # tối đa ~240 khung mẫu
+        run(['ffmpeg', '-y', '-v', 'error', '-i', source_name,
+             '-vf', f'fps=1/{interval:.3f},scale=960:-2', '-q:v', '4',
+             str(work / '%05d.jpg')], cwd=job_dir)
+        engine = RapidOCR()
+        threshold = 0.90 - o['cover_sensitivity'] * 0.005
+        raw = []
+        for i, frame in enumerate(sorted(glob.glob(str(work / '*.jpg')))):
+            try:
+                from PIL import Image
+                fw, fh = Image.open(frame).size
+                result, _ = engine(frame)
+            except Exception:
+                continue
+            if not result:
+                continue
+            t0 = i * interval
+            for box, _text, score in result:
+                if float(score) < threshold:
+                    continue
+                xs = [float(pt[0]) for pt in box]; ys = [float(pt[1]) for pt in box]
+                x = max(0.0, min(xs) / fw - 0.01); y = max(0.0, min(ys) / fh - 0.008)
+                w = min(1 - x, (max(xs) - min(xs)) / fw + 0.02)
+                h = min(1 - y, (max(ys) - min(ys)) / fh + 0.016)
+                if w >= 0.02 and h >= 0.012:
+                    raw.append([t0, t0 + interval, x, y, w, h])
+        # Gộp hộp gần giống nhau ở các khung liên tiếp thành một đoạn thời gian.
+        merged = []
+        for seg in sorted(raw, key=lambda s: (s[2], s[3], s[0])):
+            hit = None
+            for m in merged:
+                if (abs(m[2]-seg[2]) < 0.03 and abs(m[3]-seg[3]) < 0.03
+                        and abs(m[4]-seg[4]) < 0.05 and seg[0] <= m[1] + interval * 1.5):
+                    hit = m; break
+            if hit:
+                hit[1] = max(hit[1], seg[1])
+                hit[2] = min(hit[2], seg[2]); hit[3] = min(hit[3], seg[3])
+                hit[4] = max(hit[4], seg[4]); hit[5] = max(hit[5], seg[5])
+            else:
+                merged.append(list(seg))
+        merged.sort(key=lambda s: s[0])
+        return [tuple(m) for m in merged[:60]]  # giới hạn độ dài filter
+    except Exception:
+        return []
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def render(job_dir, source_name, wav_name, srt_name, out_name, options=None):
     """Chạy ffmpeg trong thư mục job; options=None giữ nguyên hành vi cũ."""
     import re
@@ -275,6 +353,20 @@ def render(job_dir, source_name, wav_name, srt_name, out_name, options=None):
             chain = (f"[0:v]split[a][b];[b]crop=w=iw:h=ih*{h:.4f}:x=0:y=ih*{y:.4f},"
                      f"boxblur=luma_radius={o['cover_blur']}:luma_power=2[blurred];"
                      f"[a][blurred]overlay=x=0:y=H*{y:.4f}[v0]")
+        elif o['cover_mode'] == 'noise_inpaint':
+            chain = _noise_chain('0:v', 'v0', 0, y, 1, h, o, 'r')
+        elif o['cover_mode'] == 'ocr_bbox':
+            segs = _ocr_segments(job_dir, source_name, o)
+            if segs:
+                parts, src = [], '0:v'
+                for i, (t0, t1, bx, by, bw, bh) in enumerate(segs):
+                    dst = f'v{i}' if i == len(segs) - 1 else f'm{i}'
+                    parts.append(_noise_chain(src, 'v0' if dst == f'v{len(segs)-1}' else dst,
+                                              bx, by, bw, bh, o, i, (t0, t1)))
+                    src = 'v0' if i == len(segs) - 1 else dst
+                chain = ';'.join(parts)
+            else:  # OCR không khả dụng/không thấy chữ: lùi về che nhiễu theo vùng
+                chain = _noise_chain('0:v', 'v0', 0, y, 1, h, o, 'r')
         else:
             chain = '[0:v]null[v0]'
         if srt_name:
