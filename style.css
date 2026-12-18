@@ -268,3 +268,15 @@ dialog{max-height:calc(100vh - 32px);overflow:auto}
  .sidenav button,.pfill,.track i{transition:none}
  html{scroll-behavior:auto}
 }
+
+/* ===== PC full-width fix: no narrow centered column, CTA in flow ===== */
+.shell{width:100%;grid-template-columns:208px minmax(0,1fr)}
+main{width:100%;max-width:none;margin:0;padding:16px 20px 32px;box-sizing:border-box}
+.layout{width:100%;grid-template-columns:minmax(0,1fr) 320px;gap:16px}
+.leftcol{grid-column:auto;min-width:0;width:100%}
+.add,.stylebox{width:100%;max-width:none;margin-inline:0;box-sizing:border-box}
+.topup{width:100%;box-sizing:border-box}
+.ctabar{position:static;width:100%;max-width:none;margin:12px 0 0;box-sizing:border-box}
+@media(max-width:1280px){.shell{grid-template-columns:184px minmax(0,1fr)}.layout{grid-template-columns:minmax(0,1fr) 288px}main{padding:14px 16px 28px}}
+@media(max-width:1024px){.shell{grid-template-columns:168px minmax(0,1fr)}.layout{grid-template-columns:minmax(0,1fr)}.topup,.queuepanel{position:static;max-height:none}.stylegrid{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:760px){.shell{grid-template-columns:92px minmax(0,1fr)}main{padding:10px 10px 24px}}
