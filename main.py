@@ -49,8 +49,13 @@ def check(o: Options):
         raise HTTPException(400, 'Hãy bật lồng tiếng hoặc phụ đề.')
     if not shutil.which('ffmpeg'):
         raise HTTPException(400, 'Không tìm thấy ffmpeg. Hãy cài lại ứng dụng.')
-    if not os.environ.get('ANTHROPIC_API_KEY'):
-        raise HTTPException(400, 'Chưa nhập khóa API Anthropic nên chưa dịch được. Mở Cài đặt để nhập khóa.')
+    _env = {'anthropic': 'ANTHROPIC_API_KEY', 'gemini': 'GEMINI_API_KEY', 'openai': 'OPENAI_API_KEY',
+            'deepseek': 'DEEPSEEK_API_KEY', 'openrouter': 'OPENROUTER_API_KEY', 'custom': 'CUSTOM_API_KEY'}
+    _prov = settings.get()['provider']
+    if not os.environ.get(_env.get(_prov, 'ANTHROPIC_API_KEY')):
+        raise HTTPException(400, f'Chưa nhập khóa API {_prov} nên chưa dịch được. Mở Cài đặt để nhập khóa.')
+    if _prov == 'custom' and not settings.get()['custom_base_url']:
+        raise HTTPException(400, 'Chưa nhập Base URL cho nhà cung cấp Custom trong Cài đặt.')
     return o.model_dump()
 
 
@@ -63,24 +68,50 @@ def start():
 # ---------- cấu hình và cài đặt ----------
 @app.get('/api/config')
 def config():
-    return {'ffmpeg': bool(shutil.which('ffmpeg')), 'ai_key': bool(os.environ.get('ANTHROPIC_API_KEY')),
+    c = settings.get()
+    _env = {'anthropic': 'ANTHROPIC_API_KEY', 'gemini': 'GEMINI_API_KEY', 'openai': 'OPENAI_API_KEY',
+            'deepseek': 'DEEPSEEK_API_KEY', 'openrouter': 'OPENROUTER_API_KEY', 'custom': 'CUSTOM_API_KEY'}
+    return {'ffmpeg': bool(shutil.which('ffmpeg')), 'provider': c['provider'],
+            'ai_key': bool(os.environ.get(_env.get(c['provider'], 'ANTHROPIC_API_KEY'))),
             'version': __version__, 'langs': [{'code': c, 'name': P.LANG_NAMES[c]} for c in P.VOICES]}
 
 
 @app.get('/api/settings')
 def get_settings():
     c = settings.get()
-    key = os.environ.get('ANTHROPIC_API_KEY', '')
-    return {'has_key': bool(key), 'key_hint': ('…' + key[-4:]) if len(key) > 8 else '',
-            'whisper_model': c['whisper_model'], 'whisper_models': settings.WHISPER_MODELS,
-            'claude_model': c['claude_model'], 'output_dir': str(settings.output_dir()),
-            'data_dir': str(paths.DATA_DIR), 'version': __version__}
+    def hint(env):
+        k = os.environ.get(env, '')
+        return bool(k), (('…' + k[-4:]) if len(k) > 8 else '')
+    out = {'provider': c['provider'], 'whisper_model': c['whisper_model'],
+           'whisper_models': settings.WHISPER_MODELS, 'output_dir': str(settings.output_dir()),
+           'data_dir': str(paths.DATA_DIR), 'version': __version__}
+    for name, env in [('anthropic', 'ANTHROPIC_API_KEY'), ('gemini', 'GEMINI_API_KEY'),
+                      ('openai', 'OPENAI_API_KEY'), ('deepseek', 'DEEPSEEK_API_KEY'),
+                      ('openrouter', 'OPENROUTER_API_KEY'), ('custom', 'CUSTOM_API_KEY')]:
+        out[f'has_{name}_key'], out[f'{name}_key_hint'] = hint(env)
+    out['has_key'], out['key_hint'] = out['has_anthropic_key'], out['anthropic_key_hint']
+    for f in ('claude_model', 'gemini_model', 'openai_model', 'deepseek_model',
+              'openrouter_model', 'custom_model', 'custom_base_url'):
+        out[f] = c[f]
+    return out
 
 
 class SettingsIn(BaseModel):
     api_key: Optional[str] = None  # None: giữ nguyên, chuỗi rỗng: xóa khóa
     whisper_model: Literal['tiny', 'base', 'small', 'medium', 'large-v3'] = 'small'
-    claude_model: str = Field('claude-sonnet-5-5', min_length=3, max_length=80)
+    provider: Literal['anthropic', 'gemini', 'openai', 'deepseek', 'openrouter', 'custom'] = 'anthropic'
+    gemini_api_key: Optional[str] = None
+    openai_api_key: Optional[str] = None
+    deepseek_api_key: Optional[str] = None
+    openrouter_api_key: Optional[str] = None
+    custom_api_key: Optional[str] = None
+    claude_model: str = Field('claude-sonnet-5-5', min_length=3, max_length=80, pattern=r'^[A-Za-z0-9._-]+$')
+    gemini_model: str = Field('gemini-2.5-flash', min_length=3, max_length=80, pattern=r'^[A-Za-z0-9._-]+$')
+    openai_model: str = Field('gpt-4o-mini', min_length=2, max_length=120, pattern=r'^[^\s]+$')
+    deepseek_model: str = Field('deepseek-chat', min_length=2, max_length=120, pattern=r'^[^\s]+$')
+    openrouter_model: str = Field('openai/gpt-4o-mini', min_length=2, max_length=160, pattern=r'^[^\s]+$')
+    custom_model: str = Field('', max_length=160, pattern=r'^[^\s]*$')
+    custom_base_url: str = Field('', max_length=300)
     output_dir: str = ''
 
 
@@ -94,29 +125,35 @@ def save_settings(s: SettingsIn):
             probe.write_text('x'); probe.unlink()
         except Exception:
             raise HTTPException(400, 'Không ghi được vào thư mục xuất. Hãy chọn thư mục khác.')
-    changes = {'whisper_model': s.whisper_model, 'claude_model': s.claude_model.strip(), 'output_dir': out}
-    if s.api_key is not None:
-        changes['api_key'] = s.api_key.strip()
+    if s.custom_base_url.strip() and not re.match(r'^https?://[^\s]+$', s.custom_base_url.strip()):
+        raise HTTPException(400, 'Base URL Custom phải bắt đầu bằng http:// hoặc https://')
+    changes = {'provider': s.provider, 'whisper_model': s.whisper_model, 'output_dir': out,
+               'claude_model': s.claude_model.strip(), 'gemini_model': s.gemini_model.strip(),
+               'openai_model': s.openai_model.strip(), 'deepseek_model': s.deepseek_model.strip(),
+               'openrouter_model': s.openrouter_model.strip(), 'custom_model': s.custom_model.strip(),
+               'custom_base_url': s.custom_base_url.strip().rstrip('/')}
+    for f in ('api_key', 'gemini_api_key', 'openai_api_key', 'deepseek_api_key',
+              'openrouter_api_key', 'custom_api_key'):
+        v = getattr(s, f)
+        if v is not None:
+            changes[f] = v.strip()
     settings.save(**changes)
     return {'ok': True}
 
 
 @app.post('/api/settings/test-key')
 def test_key():
-    if not os.environ.get('ANTHROPIC_API_KEY'):
-        return {'ok': False, 'message': 'Chưa có khóa. Nhập khóa rồi bấm Lưu trước.'}
+    provider = settings.get()['provider']
     try:
-        import anthropic
-        anthropic.Anthropic().messages.create(model=os.environ.get('CLAUDE_MODEL', 'claude-sonnet-5-5'),
-                                              max_tokens=8, messages=[{'role': 'user', 'content': 'ok'}])
-        return {'ok': True, 'message': 'Khóa hoạt động tốt.'}
+        P.provider_generate('Trả lời ngắn gọn.', 'ok', max_tokens=8)
+        return {'ok': True, 'message': f'Khóa {provider} hoạt động tốt.'}
     except Exception as e:
         name = type(e).__name__
         if 'Authentication' in name or 'PermissionDenied' in name:
-            return {'ok': False, 'message': 'Khóa không đúng hoặc không có quyền.'}
+            return {'ok': False, 'message': f'Khóa {provider} không đúng hoặc không có quyền.'}
         if 'NotFound' in name:
-            return {'ok': False, 'message': 'Không tìm thấy mô hình này. Kiểm tra lại tên mô hình dịch.'}
-        return {'ok': False, 'message': f'Không kiểm tra được: {str(e)[:160]}'}
+            return {'ok': False, 'message': f'Không tìm thấy mô hình {provider}. Kiểm tra lại tên mô hình.'}
+        return {'ok': False, 'message': str(e)[:220]}
 
 
 # ---------- công việc ----------
