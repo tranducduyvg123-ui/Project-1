@@ -12,7 +12,9 @@ from . import jobs, pipeline as P
 import json
 
 app = FastAPI(title='Video Dub Tool')
-STATIC = paths.BASE / 'app' / 'static'
+# Bản đóng gói: static nằm ở _MEIPASS/static (xem VideoDubTool.spec, tránh shadow package app).
+# Chạy từ mã nguồn: app/static cạnh thư mục gốc dự án.
+STATIC = paths.BASE / 'static' if (paths.BASE / 'static').is_dir() else paths.BASE / 'app' / 'static'
 
 
 class Options(BaseModel):
