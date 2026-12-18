@@ -102,7 +102,8 @@ def process(jid):
     job = store.get(jid)
     if not job:
         return
-    o = job['options']
+    o = {**P.RENDER_DEFAULTS, 'langs': ['vi'], 'dub': True, 'subs': True,
+         'gender': 'female', 'bg_volume': 0.12, **(job.get('options') or {})}
     d = store.dir(jid)
     log = lambda m: store.log(jid, m)
     langs = o['langs']
@@ -153,7 +154,7 @@ def process(jid):
                 srt = f'subs_{lang}.srt'
                 P.write_srt(tr, d / srt)
             out = f'out_{lang}.mp4'
-            P.render(d, name, wav, srt, out)
+            P.render(d, name, wav, srt, out, options=o)
             done += 1
             title = store.get(jid)['title']
             final = export_copy(d / out, title, lang)
