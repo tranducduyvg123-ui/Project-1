@@ -738,10 +738,10 @@ def _noise_chain(src, dst, x, y, w, h, o, tag, enable=None):
     shrink = max(4, round(6 + s * 26))
     en = f":enable='between(t,{enable[0]:.2f},{enable[1]:.2f})'" if enable else ''
     return (f"[{src}]split[a{tag}][b{tag}];"
-            f"[b{tag}]crop=w=iw*{w:.4f}:h=ih*{h:.4f}:x=iw*{x:.4f}:y=ih*{y:.4f},"
+            f"[b{tag}]crop=w='trunc(iw*{w:.4f}/2)*2':h='trunc(ih*{h:.4f}/2)*2':x='trunc(iw*{x:.4f}/2)*2':y='trunc(ih*{y:.4f}/2)*2',"
             f"scale=iw/{shrink}:ih/{shrink}:flags=bilinear,scale=iw*{shrink}:ih*{shrink}:flags=bicubic,"
-            f"boxblur=luma_radius={radius}:luma_power=2,noise=alls={grain}:allf=t+u[c{tag}];"
-            f"[a{tag}][c{tag}]overlay=x=W*{x:.4f}:y=H*{y:.4f}{en}[{dst}]")
+            f"boxblur=luma_radius=2:luma_power=1:chroma_radius=1:chroma_power=1,noise=alls={grain}:allf=t+u[c{tag}];"
+            f"[a{tag}][c{tag}]overlay=x='trunc(W*{x:.4f}/2)*2':y='trunc(H*{y:.4f}/2)*2'{en}[{dst}]")
 
 
 def _ocr_segments(job_dir, source_name, o):
@@ -846,9 +846,11 @@ def run_unit_checks():
     assert 'volume=0.150' in f and 'afade=t=in' in f and 'afade=t=out:st=7.000' in f and 'sidechaincompress' in f
     assert 'FontName=Arial' in subtitle_style({'sub_font':'Arial','sub_size':24})
     import inspect; assert all('progress' in inspect.signature(f).parameters for f in (download,transcribe,translate,render))
+    nc=_noise_chain('0:v','v0',0,.82,1,.15,normalize_render_options({'cover_strength':100}),'t')
+    assert 'chroma_radius=1' in nc and 'trunc(iw*' in nc and 'luma_radius=30' not in nc
     return f"{len(VOICES)} ngôn ngữ × 2 giới × {len(VOICE_PROFILES)} phong cách; nhạc/phụ đề/che chữ đạt"
 
-def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, progress=None):
+def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=None, progress=None):
     """Chạy ffmpeg trong thư mục job; options=None giữ nguyên hành vi cũ.
 
     Nhạc nền (music_enabled + music_file trong thư mục job): lặp tới hết video,
@@ -881,9 +883,12 @@ def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, pro
         if o['cover_mode'] == 'black':
             chain = f"[0:v]drawbox=x=0:y=ih*{y:.4f}:w=iw:h=ih*{h:.4f}:color=black@{o['cover_opacity']:.3f}:t=fill[v0]"
         elif o['cover_mode'] == 'blur':
-            chain = (f"[0:v]split[a][b];[b]crop=w=iw:h=ih*{h:.4f}:x=0:y=ih*{y:.4f},"
-                     f"boxblur=luma_radius={o['cover_blur']}:luma_power=2[blurred];"
-                     f"[a][blurred]overlay=x=0:y=H*{y:.4f}[v0]")
+            shrink=max(4,min(24,int(o['cover_blur'])))
+            chain = (f"[0:v]split[a][b];[b]crop=w=iw:h='trunc(ih*{h:.4f}/2)*2':x=0:y='trunc(ih*{y:.4f}/2)*2',"
+                     f"scale='trunc(iw/{shrink}/2)*2':'trunc(ih/{shrink}/2)*2':flags=bilinear,"
+                     f"scale='trunc(iw*{shrink}/2)*2':'trunc(ih*{shrink}/2)*2':flags=bicubic,"
+                     f"boxblur=luma_radius=2:luma_power=1:chroma_radius=1:chroma_power=1[blurred];"
+                     f"[a][blurred]overlay=x=0:y='trunc(H*{y:.4f}/2)*2'[v0]")
         elif o['cover_mode'] == 'noise_inpaint':
             chain = _noise_chain('0:v', 'v0', 0, y, 1, h, o, 'r')
         elif o['cover_mode'] == 'ocr_bbox':
@@ -900,7 +905,7 @@ def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, pro
                 chain = _noise_chain('0:v', 'v0', 0, y, 1, h, o, 'r')
         else:
             chain = '[0:v]null[v0]'
-        chain += f";[v0]subtitles={srt_name}:force_style='{subtitle_style(o)}'[vout]" if srt_name else ';[v0]null[vout]'
+        chain += ";[v0]scale='trunc(iw/2)*2':'trunc(ih/2)*2'[veven]" + (f";[veven]subtitles={srt_name}:force_style='{subtitle_style(o)}'[vout]" if srt_name else ';[veven]null[vout]')
         chains.append(chain)
         vmap, vcodec = '[vout]', ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p']
     else:
@@ -932,3 +937,18 @@ def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, pro
     proc.wait()
     if proc.returncode: raise RuntimeError((err[0] if err else '')[-700:] or 'Xuất video thất bại')
     progress(1,round(dur,1),round(dur,1),'giây video đã xuất')
+
+
+def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, progress=None, log=None):
+    try:
+        return _render_once(job_dir, source_name, wav_name, srt_name, out_name, options, progress)
+    except Exception as e:
+        o=normalize_render_options(options)
+        if o['cover_mode']=='none':
+            raise RuntimeError('Xuất video thất bại. Hãy thử lại; nếu vẫn lỗi, đổi kiểu che text gốc hoặc tắt che text.') from e
+        if log: log('Bộ lọc che text gốc không tương thích với kích thước video, tự xuất lại không che text gốc.')
+        o['cover_mode']='none'
+        try:
+            return _render_once(job_dir, source_name, wav_name, srt_name, out_name, o, progress)
+        except Exception as e2:
+            raise RuntimeError('Xuất video thất bại cả khi đã tắt che text gốc. Hãy thử lại hoặc chọn video khác.') from e2
