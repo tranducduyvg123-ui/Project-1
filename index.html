@@ -18,7 +18,7 @@
     <div class="layout"><div class="leftcol">
 
     <section class="add" aria-labelledby="addTitle">
-      <h2 id="addTitle">Thêm video</h2>
+      <h2 id="addTitle">Thêm video <span class="scope">Áp dụng cho mọi tác vụ mới</span></h2>
       <label for="links">Link video (mỗi dòng một link)</label>
       <textarea id="links" rows="4" placeholder="https://www.youtube.com/watch?v=...&#10;https://www.tiktok.com/@.../video/...&#10;https://www.facebook.com/.../videos/..."></textarea><p id="linkCount" class="small muted">Chưa có link nào.</p>
       <label>Hoặc chọn file video từ máy</label>
@@ -43,6 +43,7 @@
           <label><input type="radio" name="gender" value="male"><span>Giọng nam</span></label>
         </div>
       </div>
+      <details class="accordion"><summary>Âm thanh &amp; nhạc nền <span class="scope">Tùy chọn</span></summary>
       <label for="bg">Âm lượng tiếng gốc khi lồng tiếng: <output id="bgOut">12%</output></label>
       <input id="bg" type="range" min="0" max="100" value="12"><div class="scale small muted"><span>0% — tắt hẳn tiếng gốc</span><span>100% — giữ nguyên</span></div><p class="small muted">12% giúp vẫn nghe được cảm xúc gốc mà giọng AI vẫn rõ.</p>
       <fieldset class="musicbox"><legend>Nhạc nền</legend>
@@ -59,26 +60,16 @@
           </div>
           <label class="check"><input id="musicDucking" type="checkbox" checked> Tự giảm nhạc khi có giọng đọc (ducking)</label>
         </div>
-      </fieldset>
-
-
-
-      <div class="submit">
-        <button id="go" class="primary big">+ Thêm vào hàng đợi</button>
-        <span id="msg" class="small" role="status"></span>
-      </div>
-      <p id="taskSummary" class="small center muted"></p>
-      <p id="providerLine" class="small center muted"></p>
-    </section>
+      </fieldset></details></section>
 
 
       <fieldset class="stylebox combined">
-        <legend>Style phụ đề &amp; che text gốc</legend>
+        <legend>Style phụ đề &amp; che text gốc <span class="scope">Áp dụng khi thêm vào hàng đợi</span></legend>
         <div class="previewwrap"><div id="subPreview" class="preview" aria-label="Xem trước phụ đề">
           <div class="orig origtop">TEXT GỐC Ở TRÊN · ORIGINAL TITLE</div>
           <div class="orig origbot">原始字幕<br><span>Phụ đề gốc cháy sẵn trong video</span></div>
           <div id="coverPreview"></div>
-          <div id="ocrBoxes" hidden><span class="bbox" style="top:6%">OCR · tiêu đề gốc · 82%</span><span class="bbox" style="top:62%">OCR · phụ đề gốc · 97%</span><span class="bbox" style="top:80%">OCR · dòng nhỏ · 74%</span></div>
+          <div class="safezone" id="safeZone" hidden><span>Vùng an toàn Shorts/Reels/TikTok</span></div><div id="ocrBoxes" hidden><span class="bbox" style="top:6%">OCR · tiêu đề gốc · 82%</span><span class="bbox" style="top:62%">OCR · phụ đề gốc · 97%</span><span class="bbox" style="top:80%">OCR · dòng nhỏ · 74%</span></div>
           <span id="subPreviewText">Đây là phụ đề mới sau khi dịch</span></div>
           <p class="small muted center">Khung mẫu 16:9 — chỉnh ở các tab dưới, xem trước đổi ngay.</p>
           <p id="previewState" class="small previewstate" role="status"></p></div>
@@ -128,7 +119,7 @@
           <p class="small muted">Che nhiễu tự nhiên hơn hộp đen; OCR chỉ che đúng hộp chữ, không dò thấy sẽ lùi về che nhiễu theo vùng.</p>
         </div>
         <div class="tabpanel" data-panel="preview" hidden>
-          <p class="small muted">Preset nhanh (áp dụng rồi tự mở tab tương ứng)</p>
+          <label class="check"><input id="safeZoneToggle" type="checkbox"> Hiện khung vùng an toàn Shorts/Reels/TikTok</label><p class="small muted">Preset nhanh (áp dụng rồi tự mở tab tương ứng)</p>
           <div class="presets">
             <button type="button" class="ghost" data-preset="old">Mặc định cũ (Arial 16)</button>
             <button type="button" class="ghost" data-preset="yellow">Chữ vàng viền đen</button>
@@ -140,10 +131,23 @@
           <div class="summarybox"><strong>Cấu hình sẽ áp dụng cho tác vụ mới</strong><p id="configSummary" class="small"></p></div>
         </div>
       </fieldset>
+      <div class="ctabar"><div class="submit">
+        <button id="go" class="primary big">+ Thêm vào hàng đợi</button>
+        <span id="msg" class="small" role="status"></span>
+      </div>
+      <p id="taskSummary" class="small center muted"></p>
+      <p id="providerLine" class="small center muted"></p></div>
     </div>
     <section class="queuepanel" aria-labelledby="qTitle">
       <div class="qhead"><h2 id="qTitle">Hàng đợi</h2><div id="queuePills" class="pills"></div></div>
-      <div class="qtools"><button type="button" class="ghost" id="clearDone">Xóa mục đã xong</button><button type="button" class="ghost" id="clearAll">Xóa tất cả</button></div>
+      <div class="qfilters" role="group" aria-label="Lọc hàng đợi">
+        <button type="button" class="ghost sel" data-qfilter="all">Tất cả</button>
+        <button type="button" class="ghost" data-qfilter="running">Đang chạy</button>
+        <button type="button" class="ghost" data-qfilter="queued">Đang chờ</button>
+        <button type="button" class="ghost" data-qfilter="done">Hoàn thành</button>
+        <button type="button" class="ghost" data-qfilter="error">Lỗi</button>
+      </div>
+      <div class="qtools"><button type="button" class="ghost" id="retryFailed">Thử lại tất cả lỗi</button><button type="button" class="ghost" id="clearDone">Xóa mục đã xong</button><button type="button" class="ghost" id="clearAll">Xóa tất cả</button></div>
       <div id="jobs"></div>
     </section></div>
   </main>

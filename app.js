@@ -3,7 +3,7 @@ const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const STEP = { download: 'Tải', transcribe: 'Nhận lời', translate: 'Dịch', dub: 'Lồng tiếng', render: 'Xuất video' };
 const open = new Set();
-let langNames = {}, lastKey = '';
+let langNames = {}, lastKey = '', queueFilter = 'all';
 
 const post = body => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
@@ -170,7 +170,8 @@ async function poll() {
   const keepScroll = document.activeElement && document.activeElement.closest('pre');
   if (keepScroll) return;
   $('#queuePills').innerHTML=`<span class="pill">Tổng ${jobs.length}</span><span class="pill">Đang chạy ${c('running')}</span><span class="pill">Đang chờ ${c('queued')}</span><span class="pill">Xong ${c('done')}</span>${c('error')?`<span class="pill bad">Lỗi ${c('error')}</span>`:''}`;
-  $('#jobs').innerHTML = jobs.length ? jobs.map(card).join('') : '<div class="empty"><div class="emptyicon">▷</div><strong>Hàng đợi đang trống</strong><p>Dán link hoặc chọn file ở cột trái, chọn ngôn ngữ rồi thêm vào hàng đợi.</p></div>';
+  const shown = queueFilter==='all' ? jobs : jobs.filter(j=>j.status===queueFilter);
+  $('#jobs').innerHTML = shown.length ? shown.map(card).join('') : jobs.length ? '<div class="empty"><strong>Không có mục nào ở bộ lọc này</strong><p>Chọn Tất cả để xem toàn bộ hàng đợi.</p></div>' : '<div class="empty"><div class="emptyicon">▷</div><strong>Hàng đợi đang trống</strong><p>Dán link hoặc chọn file ở cột trái, chọn ngôn ngữ rồi thêm vào hàng đợi.</p></div>';
 }
 
 /* ---------- Cài đặt ---------- */
@@ -310,3 +311,6 @@ document.querySelectorAll('.tab[data-tab]').forEach(btn => btn.addEventListener(
   });
   if (typeof updatePreview === 'function') updatePreview();
 }));
+document.addEventListener('click',e=>{const b=e.target.closest('[data-qfilter]');if(!b)return;queueFilter=b.dataset.qfilter;document.querySelectorAll('[data-qfilter]').forEach(x=>x.classList.toggle('sel',x===b));lastKey='';poll();});
+$('#retryFailed').addEventListener('click',async()=>{for(const jb of lastJobs.filter(x=>x.status==='error'))await api(`/api/jobs/${jb.id}/retry`,{method:'POST'}).catch(()=>{});lastKey='';poll();});
+$('#safeZoneToggle').addEventListener('change',e=>{$('#safeZone').hidden=!e.target.checked;});
