@@ -1,6 +1,18 @@
 """Điểm khởi động của ứng dụng: chạy máy chủ nội bộ rồi mở cửa sổ riêng (WebView2)."""
 import multiprocessing, socket, sys, threading, time, traceback
 
+
+def _safe_utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None:
+                stream.reconfigure(encoding='utf-8', errors='replace')
+        except Exception:
+            pass
+
+
+_safe_utf8_stdio()
+
 from app import paths
 
 paths.setup_logging()
@@ -53,6 +65,7 @@ class DesktopApi:
 def selftest():
     """Tự kiểm tra bản đóng gói: nạp đủ thư viện, thấy ffmpeg, dựng thử một video có phụ đề.
     Kết quả ghi vào selftest.txt trong thư mục dữ liệu. Trả về 0 nếu đạt hết."""
+    _safe_utf8_stdio()
     import glob, os, tempfile
     from pathlib import Path
     from app import pipeline as P
@@ -101,8 +114,15 @@ def selftest():
         return f"{(d / 'o.mp4').stat().st_size} byte"
     check('dựng thử video có phụ đề', render_demo)
 
-    (paths.DATA_DIR / 'selftest.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8')
-    print('\n'.join(lines))
+    report = '\n'.join(lines) + '\n'
+    try:
+        (paths.DATA_DIR / 'selftest.txt').write_text(report, encoding='utf-8')
+    except Exception:
+        state['ok'] = False
+    try:
+        print(report, end='', flush=True)
+    except Exception:
+        pass
     return 0 if state['ok'] else 1
 
 
@@ -118,7 +138,17 @@ def serve_only():
 def main():
     multiprocessing.freeze_support()
     if '--selftest' in sys.argv:
-        sys.exit(selftest())
+        _safe_utf8_stdio()
+        try:
+            sys.exit(selftest())
+        except SystemExit:
+            raise
+        except BaseException:
+            try:
+                log.exception('Selftest failed')
+            except Exception:
+                pass
+            sys.exit(1)
     if '--serve' in sys.argv:
         return serve_only()
     lock = socket.socket()
@@ -155,8 +185,16 @@ def main():
 
 
 if __name__ == '__main__':
+    _safe_utf8_stdio()
     try:
         main()
-    except Exception:
-        log.exception('Lỗi nghiêm trọng')
+    except SystemExit:
+        raise
+    except BaseException:
+        try:
+            log.exception('Lỗi nghiêm trọng')
+        except Exception:
+            pass
+        if '--selftest' in sys.argv:
+            sys.exit(1)
         message('Ứng dụng gặp lỗi và phải đóng.\n\n' + traceback.format_exc()[-600:])
