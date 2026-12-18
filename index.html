@@ -62,11 +62,14 @@
       <fieldset class="stylebox">
         <legend>Che text / nội dung gốc</legend>
         <div class="grid">
-          <label>Cách che <select id="coverMode"><option value="none">Không che</option><option value="blur">Làm mờ (blur)</option><option value="black">Hộp đen</option></select></label>
+          <label>Cách che <select id="coverMode"><option value="none">Không che</option><option value="blur">Làm mờ (blur)</option><option value="black">Hộp đen</option><option value="noise_inpaint">Che nhiễu / inpaint tự nhiên (theo vùng)</option><option value="ocr_bbox">OCR tự dò chữ, chỉ che đúng chỗ chữ</option></select></label>
           <label>Vùng che <select id="coverRegion"><option value="bottom">Dưới cùng</option><option value="top">Trên cùng</option><option value="custom">Tùy chỉnh</option></select></label>
           <label>Vị trí Y tùy chỉnh (%) <span><input id="coverY" type="range" min="0" max="95" value="82"> <output id="coverYOut">82%</output></span></label>
           <label>Chiều cao vùng (%) <span><input id="coverHeight" type="range" min="5" max="60" value="15"> <output id="coverHeightOut">15%</output></span></label>
           <label>Độ đục hộp đen <span><input id="coverOpacity" type="range" min="0" max="100" value="85"> <output id="coverOpacityOut">85%</output></span></label>
+          <label>Độ mạnh che nhiễu/inpaint <span><input id="coverStrength" type="range" min="0" max="100" value="60"> <output id="coverStrengthOut">60%</output></span></label>
+          <label>Độ nhạy OCR dò chữ <span><input id="coverSensitivity" type="range" min="0" max="100" value="50"> <output id="coverSensitivityOut">50%</output></span></label>
+          <p class="small muted">Che nhiễu lấp chữ bằng nền xung quanh + hạt nhiễu nên tự nhiên hơn hộp đen. OCR chỉ che đúng hộp chữ theo thời gian; nếu không dò thấy chữ sẽ tự lùi về che nhiễu theo vùng đã chọn. Xem trước chỉ minh họa vùng, kết quả thật do FFmpeg/OCR xử lý khi xuất.</p>
           <label>Độ mạnh blur <span><input id="coverBlur" type="range" min="1" max="50" value="20"> <output id="coverBlurOut">20</output></span></label>
         </div>
         <p class="small muted">Vùng dưới/trên dùng sẵn; chọn Tùy chỉnh để chỉnh Y và chiều cao. Xem vùng che trong khung xem trước ở trên.</p>
