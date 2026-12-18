@@ -33,9 +33,10 @@ _x='.exe' if sys.platform=='win32' else ''
 binaries += [(f'build/bin/ffmpeg{_x}','bin'),(f'build/bin/ffprobe{_x}','bin')]
 _excludes=['tkinter','matplotlib','scipy','pandas','IPython','pytest','PyQt5','PyQt6','PySide2','PySide6']; print('[spec] Analysis excludes:',_excludes)
 assert not any(e=='vdt_app' or e.startswith('vdt_app.') for e in _excludes)
-a=Analysis([os.path.join(ROOT,'desktop.py')],pathex=[ROOT],binaries=binaries,datas=datas,hiddenimports=HIDDENIMPORTS,excludes=_excludes)
+a=Analysis([os.path.join(ROOT,'desktop.py'),os.path.join(PKG,'pipeline.py')],pathex=[ROOT],binaries=binaries,datas=datas,hiddenimports=HIDDENIMPORTS,excludes=_excludes)
 _before=len(a.datas); a.datas=[e for e in a.datas if not _is_pkg_file(e[1],e[0])]; a.binaries=[e for e in a.binaries if not _is_pkg_file(e[1],e[0])]
 print(f'[spec] removed {_before-len(a.datas)} package data entries')
+if 'vdt_app.pipeline' not in {e[0] for e in a.pure}: a.pure.append(('vdt_app.pipeline',os.path.join(PKG,'pipeline.py'),'PYMODULE')); print('[spec] forced vdt_app.pipeline into PYZ')
 _pure=sorted({e[0] for e in a.pure if e[0].startswith('vdt_app')}); print('[spec] vdt_app in PYZ:',_pure)
 _missing=[m for m in ('vdt_app.pipeline','vdt_app.jobs','vdt_app.main','vdt_app.paths','vdt_app.settings') if m not in _pure]
 if _missing: raise SystemExit(f'[spec] THIEU module trong PYZ: {_missing}')

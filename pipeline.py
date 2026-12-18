@@ -2,7 +2,7 @@
 import asyncio, hashlib, json, os, random, re, subprocess, sys, time, wave
 from pathlib import Path
 
-import numpy as np
+# numpy imported lazily inside audio mixing (heavy dep; keeps module import light)
 
 SR = 44100  # tần số lấy mẫu khi trộn âm thanh
 
@@ -558,6 +558,7 @@ def decode(path, tempo=1.0, cwd=None):
     if abs(tempo - 1) > 0.01:
         cmd += ['-filter:a', f'atempo={tempo:.3f}']
     cmd += ['-f', 's16le', '-ar', str(SR), '-ac', '1', '-']
+    import numpy as np
     return np.frombuffer(run(cmd, cwd), dtype=np.int16).astype(np.float32) / 32768.0
 
 
@@ -570,6 +571,7 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
     """Tạo một file wav: tiếng gốc nhỏ lại + giọng đọc đặt đúng mốc thời gian từng câu."""
     work = Path(work)
     total = duration(source)
+    import numpy as np
     mix = np.zeros(int(total * SR) + SR, dtype=np.float32)
     try:
         bg = decode(source) * bg_volume
