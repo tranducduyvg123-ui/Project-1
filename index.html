@@ -100,8 +100,56 @@
   <dialog id="settings">
     <form id="setForm" onsubmit="return false">
       <h2>Cài đặt</h2>
-      <label for="apiKey">Khóa API Anthropic (dùng để dịch phụ đề)</label>
-      <input id="apiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-ant-...">
+      <label for="provider">Nhà cung cấp dịch phụ đề</label>
+      <select id="provider">
+        <option value="gemini">Google Gemini</option>
+        <option value="anthropic">Anthropic Claude</option>
+        <option value="openai">OpenAI</option>
+        <option value="deepseek">DeepSeek</option>
+        <option value="openrouter">OpenRouter</option>
+        <option value="custom">Custom (OpenAI-compatible)</option>
+      </select>
+      <div class="providerFields" data-provider="gemini" hidden>
+        <label for="geminiApiKey">Khóa API Google Gemini (lấy tại aistudio.google.com/apikey)</label>
+        <input id="geminiApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="AIza...">
+        <p id="geminiKeyState" class="small muted"></p>
+        <label for="geminiModel">Mô hình dịch (Google Gemini)</label>
+        <input id="geminiModel" type="text" spellcheck="false" placeholder="gemini-2.5-flash">
+      </div>
+      <div class="providerFields" data-provider="openai" hidden>
+        <label for="openaiApiKey">Khóa API OpenAI (lấy tại platform.openai.com/api-keys)</label>
+        <input id="openaiApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-...">
+        <p id="openaiKeyState" class="small muted"></p>
+        <label for="openaiModel">Mô hình dịch (OpenAI)</label>
+        <input id="openaiModel" type="text" spellcheck="false" placeholder="gpt-4o-mini">
+      </div>
+      <div class="providerFields" data-provider="deepseek" hidden>
+        <label for="deepseekApiKey">Khóa API DeepSeek (lấy tại platform.deepseek.com)</label>
+        <input id="deepseekApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-...">
+        <p id="deepseekKeyState" class="small muted"></p>
+        <label for="deepseekModel">Mô hình dịch (DeepSeek)</label>
+        <input id="deepseekModel" type="text" spellcheck="false" placeholder="deepseek-chat">
+      </div>
+      <div class="providerFields" data-provider="openrouter" hidden>
+        <label for="openrouterApiKey">Khóa API OpenRouter (lấy tại openrouter.ai/keys)</label>
+        <input id="openrouterApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-or-...">
+        <p id="openrouterKeyState" class="small muted"></p>
+        <label for="openrouterModel">Mô hình dịch (OpenRouter)</label>
+        <input id="openrouterModel" type="text" spellcheck="false" placeholder="openai/gpt-4o-mini">
+      </div>
+      <div class="providerFields" data-provider="custom" hidden>
+        <label for="customApiKey">Khóa API Custom (OpenAI-compatible)</label>
+        <input id="customApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="khóa API">
+        <p id="customKeyState" class="small muted"></p>
+        <label for="customModel">Mô hình dịch (Custom (OpenAI-compatible))</label>
+        <input id="customModel" type="text" spellcheck="false" placeholder="tên mô hình">
+        <label for="customBaseUrl">Base URL (ví dụ https://api.example.com/v1)</label>
+        <input id="customBaseUrl" type="text" spellcheck="false" placeholder="https://.../v1">
+      </div>
+      <div class="providerFields" data-provider="anthropic" hidden>
+        <label for="apiKey">Khóa API Anthropic (dùng để dịch phụ đề)</label>
+        <input id="apiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-ant-...">
+      </div>
       <p id="keyState" class="small muted"></p>
       <div class="inline"><button type="button" class="ghost" id="testKey">Kiểm tra khóa</button><span id="testMsg" class="small" role="status"></span></div>
 
@@ -115,8 +163,10 @@
       </select>
       <p class="small muted">Mô hình được tải về một lần ở lần dùng đầu tiên, cần có mạng.</p>
 
-      <label for="cm">Mô hình dịch (Claude)</label>
-      <input id="cm" type="text" spellcheck="false">
+      <div class="providerFields" data-provider="anthropic" hidden>
+        <label for="cm">Mô hình dịch (Claude)</label>
+        <input id="cm" type="text" spellcheck="false">
+      </div>
 
       <label for="outDir">Thư mục lưu video đã xuất</label>
       <div class="inline"><input id="outDir" type="text" spellcheck="false"><button type="button" class="ghost" id="pick" hidden>Chọn...</button></div>
