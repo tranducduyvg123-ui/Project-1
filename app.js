@@ -68,27 +68,45 @@ $('#musicFile').addEventListener('change', () => {
   const f = $('#musicFile').files[0]; window._musicId = null;
   $('#musicName').textContent = f ? `Đã chọn: ${f.name} (${fmtSize(f.size)}). Nhạc sẽ lặp tới hết video.` : 'Chưa chọn file nhạc. Nhạc sẽ lặp tới hết video.';
 });
-let selectedFiles=[];
+let selectedFiles=[]; const linkState=new Map();
 const fmtSize=b=>b<1024?b+' B':b<1048576?(b/1024).toFixed(1)+' KB':b<1073741824?(b/1048576).toFixed(1)+' MB':(b/1073741824).toFixed(2)+' GB';
-function renderFiles(){$('#fileNames').innerHTML=selectedFiles.map((f,i)=>`<span class="filechip"><span>${esc(f.name)}</span><small>${fmtSize(f.size)}</small><button type="button" data-rmfile="${i}" aria-label="Bỏ file">✕</button></span>`).join('');updateCounts();}
-function addFiles(list){[...list].filter(f=>f.type.startsWith('video/')).forEach(f=>{if(!selectedFiles.some(x=>x.name===f.name&&x.size===f.size))selectedFiles.push(f);});renderFiles();}
+const fmtDur=d=>!isFinite(d)?'--:--':`${Math.floor(d/60)}:${String(Math.floor(d%60)).padStart(2,'0')}`;
+function linkThumb(u){try{const x=new URL(u);let id='';if(x.hostname.includes('youtu.be'))id=x.pathname.slice(1);else if(x.hostname.includes('youtube'))id=x.searchParams.get('v')||x.pathname.split('/').pop();return id?`https://i.ytimg.com/vi/${encodeURIComponent(id)}/hqdefault.jpg`:'';}catch{return '';}}
+function renderFiles(){
+ const links=$('#links').value.split('\n').map(x=>x.trim()).filter(Boolean);
+ const lc=links.map((u,i)=>{if(!linkState.has(u))linkState.set(u,true);const t=linkThumb(u);return `<article class="videocard ${linkState.get(u)?'':'off'}"><label class="vcheck"><input type="checkbox" data-linkcheck="${esc(u)}" ${linkState.get(u)?'checked':''}><span>Chọn</span></label>${t?`<img class="vthumb" src="${esc(t)}" alt="">`:'<div class="vthumb vplaceholder">▶</div>'}<div class="vmeta"><b title="${esc(u)}">${esc(u)}</b><small>Link video · thumbnail ${t?'YouTube':'chưa có'}</small></div><a class="ghost vpreview" href="${esc(u)}" target="_blank" rel="noopener">Xem</a></article>`;}).join('');
+ const fc=selectedFiles.map((x,i)=>`<article class="videocard ${x.selected?'':'off'}"><label class="vcheck"><input type="checkbox" data-filecheck="${i}" ${x.selected?'checked':''}><span>Chọn</span></label>${x.thumb?`<img class="vthumb" src="${x.thumb}" alt="">`:'<div class="vthumb vplaceholder">▶</div>'}<div class="vmeta"><b title="${esc(x.file.name)}">${esc(x.file.name)}</b><small>${fmtSize(x.file.size)} · ${fmtDur(x.duration)}${x.width?` · ${x.width}×${x.height}`:''}</small></div><button type="button" class="ghost vpreview" data-previewfile="${i}">Xem</button><button type="button" data-rmfile="${i}" aria-label="Bỏ file">✕</button></article>`).join('');
+ $('#fileNames').innerHTML=(links.length||selectedFiles.length)?`<div class="vtools"><span>${links.filter(u=>linkState.get(u)).length+selectedFiles.filter(x=>x.selected).length}/${links.length+selectedFiles.length} video đã chọn</span><button type="button" class="ghost" data-selectall="1">Chọn tất cả</button><button type="button" class="ghost" data-selectall="0">Bỏ chọn</button></div>`+lc+fc:'';
+ updateCounts();
+}
+async function probeFile(x){const v=document.createElement('video');v.muted=true;v.playsInline=true;v.preload='metadata';v.src=x.url;await new Promise(r=>{v.onloadedmetadata=r;v.onerror=r;setTimeout(r,4000);});x.duration=v.duration;x.width=v.videoWidth;x.height=v.videoHeight;try{v.currentTime=Math.min(1,(v.duration||2)/10);await new Promise(r=>{v.onseeked=r;v.onerror=r;setTimeout(r,3000);});const c=document.createElement('canvas');c.width=320;c.height=Math.max(90,Math.round(320*(v.videoHeight||9)/(v.videoWidth||16)));c.getContext('2d').drawImage(v,0,0,c.width,c.height);x.thumb=c.toDataURL('image/jpeg',.72);}catch{}renderFiles();}
+function addFiles(list){[...list].filter(f=>f.type.startsWith('video/')||/\.(mp4|mov|mkv|webm|avi)$/i.test(f.name)).forEach(f=>{if(!selectedFiles.some(x=>x.file.name===f.name&&x.file.size===f.size)){const x={file:f,selected:true,url:URL.createObjectURL(f),thumb:'',duration:NaN,width:0,height:0};selectedFiles.push(x);probeFile(x);}});renderFiles();}
 $('#files').addEventListener('change',()=>{addFiles($('#files').files);$('#files').value='';});
-document.addEventListener('click',e=>{const b=e.target.closest('[data-rmfile]');if(b){selectedFiles.splice(Number(b.dataset.rmfile),1);renderFiles();}});
+document.addEventListener('click',e=>{
+ const rm=e.target.closest('[data-rmfile]');if(rm){const x=selectedFiles.splice(Number(rm.dataset.rmfile),1)[0];if(x)URL.revokeObjectURL(x.url);renderFiles();return;}
+ const all=e.target.closest('[data-selectall]');if(all){const v=all.dataset.selectall==='1';selectedFiles.forEach(x=>x.selected=v);linkState.forEach((_,k)=>linkState.set(k,v));renderFiles();return;}
+ const pv=e.target.closest('[data-previewfile]');if(pv){const x=selectedFiles[Number(pv.dataset.previewfile)];if(x){let d=$('#videoPreview');if(!d){d=document.createElement('dialog');d.id='videoPreview';d.innerHTML='<button type="button" class="ghost" onclick="this.parentElement.close()">Đóng</button><video controls style="width:min(80vw,900px);max-height:75vh"></video>';document.body.append(d);}d.querySelector('video').src=x.url;d.showModal();}}
+});
+document.addEventListener('change',e=>{
+ const fc=e.target.closest('[data-filecheck]');if(fc){selectedFiles[Number(fc.dataset.filecheck)].selected=fc.checked;renderFiles();}
+ const lc=e.target.closest('[data-linkcheck]');if(lc){linkState.set(lc.dataset.linkcheck,lc.checked);renderFiles();}
+});
 const dz=$('#dropzone');
 ['dragenter','dragover'].forEach(ev=>dz.addEventListener(ev,e=>{e.preventDefault();dz.classList.add('drag');}));
 ['dragleave','drop'].forEach(ev=>dz.addEventListener(ev,e=>{e.preventDefault();dz.classList.remove('drag');}));
 dz.addEventListener('drop',e=>addFiles(e.dataTransfer.files));
-function updateCounts(){const n=$('#links').value.split('\n').map(s=>s.trim()).filter(Boolean).length;
- $('#linkCount').textContent=n?`Đã nhận ${n} link.`:'Chưa có link nào.';
- const langs=document.querySelectorAll('#langs input:checked').length,src=n+selectedFiles.length;
- $('#taskSummary').textContent=src&&langs?`Sẽ tạo ${src*langs} tác vụ (${src} video × ${langs} ngôn ngữ).`:'';}
-$('#links').addEventListener('input',updateCounts);
+function chosenLinks(){return $('#links').value.split('\n').map(s=>s.trim()).filter(Boolean).filter(u=>linkState.get(u)!==false);}
+function updateCounts(){const all=$('#links').value.split('\n').map(s=>s.trim()).filter(Boolean).length,n=chosenLinks().length;
+ $('#linkCount').textContent=all?`Đã chọn ${n}/${all} link.`:'Chưa có link nào.';
+ const langs=document.querySelectorAll('#langs input:checked').length,src=n+selectedFiles.filter(x=>x.selected).length;
+ const el=$('#taskSummary');if(el)el.textContent=src&&langs?`Sẽ tạo ${src*langs} tác vụ (${src} video × ${langs} ngôn ngữ).`:'';}
+$('#links').addEventListener('input',renderFiles);
 document.addEventListener('change',e=>{if(e.target.closest('#langs'))updateCounts();});
 
 $('#go').addEventListener('click', async () => {
   const btn = $('#go'), msg = $('#msg');
-  const urls = $('#links').value.split('\n').map(s => s.trim()).filter(Boolean);
-  const files = selectedFiles;
+  const urls = chosenLinks();
+  const files = selectedFiles.filter(x=>x.selected).map(x=>x.file);
   msg.className = 'small'; msg.textContent = '';
   fieldError('#linkError','');fieldError('#langError','');fieldError('#musicError',''); if (!urls.length && !files.length) { fieldError('#linkError','Hãy dán ít nhất một link hoặc chọn file video.'); $('#links').focus(); toast('Chưa có video nguồn.',true); return; }
   if (!options().langs.length) { fieldError('#langError','Hãy chọn ít nhất một ngôn ngữ đầu ra.'); toast('Chưa chọn ngôn ngữ đầu ra.',true); return; }
@@ -110,7 +128,7 @@ $('#go').addEventListener('click', async () => {
       const fd = new FormData(); files.forEach(f => fd.append('files', f)); fd.append('options', JSON.stringify(options()));
       n += (await api('/api/upload', { method: 'POST', body: fd })).ids.length;
     }
-    $('#links').value = ''; selectedFiles=[]; renderFiles();
+    $('#links').value = ''; linkState.clear(); selectedFiles.forEach(x=>URL.revokeObjectURL(x.url)); selectedFiles=[]; renderFiles();
     msg.className = 'small ok'; msg.textContent = `Đã thêm ${n} video vào hàng đợi.`; toast(`Đã thêm ${n} video vào hàng đợi.`);
     poll();
   } catch (e) { msg.className = 'small bad'; msg.textContent = e.message; }
