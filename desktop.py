@@ -15,8 +15,10 @@ _safe_utf8_stdio()
 
 import importlib
 _PKG = 'vdt_app' if getattr(sys, 'frozen', False) else 'app'
-if False:  # PyInstaller static-analysis anchors (dynamic imports below are invisible to it)
+try:  # Real static imports so PyInstaller bundles every app module.
     import vdt_app.jobs, vdt_app.main, vdt_app.paths, vdt_app.pipeline, vdt_app.settings  # noqa: F401
+except ImportError:  # Source checkout uses the app package name.
+    import app.jobs, app.main, app.paths, app.pipeline, app.settings  # noqa: F401
 paths = importlib.import_module(_PKG + '.paths')
 
 paths.setup_logging()
