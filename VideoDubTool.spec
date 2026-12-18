@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-import os, shutil, sys
+import importlib.util, os, shutil, sys
 from PyInstaller.utils.hooks import collect_all, collect_submodules
 ROOT = os.path.abspath(SPECPATH)
 if ROOT not in sys.path: sys.path.insert(0, ROOT)
@@ -15,7 +15,11 @@ hidden = ['multipart','python_multipart','vdt_app','vdt_app.paths','vdt_app.sett
 _sub = collect_submodules('vdt_app'); print('[spec] collect_submodules(vdt_app):', _sub); hidden += _sub
 for pkg in ['faster_whisper','ctranslate2','av','onnxruntime','tokenizers','huggingface_hub','yt_dlp','edge_tts','gtts','anthropic','certifi','webview','uvicorn','numpy','pythonnet','clr_loader','rapidocr_onnxruntime','cv2','PIL']:
     d,b,h = collect_all(pkg); datas+=d; binaries+=b; hidden+=h
-hidden = sorted(set(hidden)); print('[spec] hiddenimports vdt_app:', [h for h in hidden if h.startswith('vdt_app')])
+_explicit=['vdt_app','vdt_app.paths','vdt_app.settings','vdt_app.pipeline','vdt_app.jobs','vdt_app.main']
+for _m in _explicit:
+    _spec=importlib.util.find_spec(_m); print('[spec] find_spec',_m,'->',None if _spec is None else _spec.origin)
+    if _spec is None: raise SystemExit(f'[spec] khong tim thay {_m} tren sys.path={sys.path}')
+hidden = sorted(set(hidden)|set(_explicit)); print('[spec] Analysis hiddenimports vdt_app:', [h for h in hidden if h.startswith('vdt_app')])
 def _norm(p): return str(p).replace('\\','/').strip('/').lower()
 def _is_pkg_file(src,dest):
     s,d=_norm(src),_norm(dest)
@@ -23,7 +27,9 @@ def _is_pkg_file(src,dest):
 datas=[(s,d) for s,d in datas if not _is_pkg_file(s,d)]; binaries=[(s,d) for s,d in binaries if not _is_pkg_file(s,d)]
 _x='.exe' if sys.platform=='win32' else ''
 binaries += [(f'build/bin/ffmpeg{_x}','bin'),(f'build/bin/ffprobe{_x}','bin')]
-a=Analysis([os.path.join(ROOT,'desktop.py')],pathex=[ROOT],binaries=binaries,datas=datas,hiddenimports=hidden,excludes=['tkinter','matplotlib','scipy','pandas','IPython','pytest','PyQt5','PyQt6','PySide2','PySide6'])
+_excludes=['tkinter','matplotlib','scipy','pandas','IPython','pytest','PyQt5','PyQt6','PySide2','PySide6']; print('[spec] Analysis excludes:',_excludes)
+assert not any(e=='vdt_app' or e.startswith('vdt_app.') for e in _excludes)
+a=Analysis([os.path.join(ROOT,'desktop.py')],pathex=[ROOT],binaries=binaries,datas=datas,hiddenimports=list(hidden),excludes=_excludes)
 _before=len(a.datas); a.datas=[e for e in a.datas if not _is_pkg_file(e[1],e[0])]; a.binaries=[e for e in a.binaries if not _is_pkg_file(e[1],e[0])]
 print(f'[spec] removed {_before-len(a.datas)} package data entries')
 _pure=sorted({e[0] for e in a.pure if e[0].startswith('vdt_app')}); print('[spec] vdt_app in PYZ:',_pure)
