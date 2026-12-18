@@ -452,7 +452,8 @@ def _gtts_chunk(text, lang, out, log, label):
                     log(f'{label}: gTTS dự phòng lỗi (lần {attempt}/{attempts}), chờ {delay:.0f} giây rồi thử lại.')
                 time.sleep(delay)
     if log:
-        log(f'{label}: gTTS dự phòng cũng lỗi: {re.sub(r"\s+", " ", str(last)).strip()[:200]}')
+        _err = re.sub(r"\s+", " ", str(last)).strip()[:200]
+        log(f'{label}: gTTS dự phòng cũng lỗi: {_err}')
     return None
 
 

@@ -5,7 +5,7 @@ without downloading ffmpeg or building the 500MB bundle."""
 import ast, pathlib, sys
 ROOT=pathlib.Path(__file__).parent
 for name in ('desktop.py','pipeline.py','jobs.py','main.py','paths.py','settings.py','VideoDubTool.spec'):
-    ast.parse((ROOT/name).read_text(encoding='utf-8'),filename=name)
+    ast.parse((ROOT/name).read_text(encoding='utf-8'),filename=name,feature_version=(3,11))  # CI runs Python 3.11: catches f-string backslash etc.
 sys.path.insert(0,str(ROOT))
 import pipeline as P  # flat root module; stdlib-only at import time
 print(P.run_unit_checks())
