@@ -129,7 +129,9 @@ def process(jid):
     o = {**P.RENDER_DEFAULTS, 'langs': ['vi'], 'dub': True, 'subs': True,
          'gender': 'female', 'bg_volume': 0.12, 'voice_profile':'natural','voice_rate':0,'voice_pitch':0,'voice_volume':0, **(job.get('options') or {})}
     d = store.dir(jid)
-    log = lambda m: store.log(jid, m)
+    def log(m):
+        j=store.get(jid) or {}; stage=j.get('step'); pct=j.get('stage_progress')
+        store.log(jid, (f"[{stage} {round(pct or 0)}%] " if stage else '')+str(m))
     langs = o['langs']
     steps = (['download'] if job['url'] else []) + ['transcribe'] + ['translate'] + (['dub'] if o['dub'] else []) + ['render']
     per_lang = ['translate'] + (['dub'] if o['dub'] else []) + ['render']
@@ -224,7 +226,7 @@ def process(jid):
                 srt = f'subs_{lang}.srt'
                 P.write_srt(tr, d / srt)
             out = f'out_{lang}.mp4'
-            P.render(d, name, wav, srt, out, options=o, progress=cb('render',lang))
+            P.render(d, name, wav, srt, out, options=o, progress=cb('render',lang), log=log)
             finish('render')
             title = store.get(jid)['title']
             final = export_copy(d / out, title, lang)
