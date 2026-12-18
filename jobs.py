@@ -155,6 +155,16 @@ def process(jid):
         else:
             name = job['file']
         source = d / name
+        if o.get('music_enabled'):
+            mid = str(o.get('music_id') or '')
+            found = [x for x in (DATA / 'music').glob(mid + '.*')
+                     if x.suffix.lower() in ('.mp3', '.wav', '.m4a', '.ogg', '.flac')] if re.fullmatch(r'[a-f0-9]{16}', mid) else []
+            if not found:
+                raise RuntimeError('Đã bật nhạc nền nhưng không tìm thấy file nhạc đã tải lên. Hãy chọn lại file nhạc.')
+            o['music_file'] = 'music' + found[0].suffix.lower()
+            shutil.copy2(found[0], d / o['music_file'])
+            log(f"Nhạc nền: {found[0].name}, âm lượng {round(float(o.get('music_volume', 0.15)) * 100)}%"
+                + (', tự giảm khi có giọng đọc.' if o.get('music_ducking', True) else '.'))
 
         step('transcribe')
         tkey = _digest({'file': name, 'size': source.stat().st_size,

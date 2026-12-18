@@ -36,6 +36,9 @@ TTS_CHUNK_CHARS = 220
 TTS_BASE_DELAY = 2.5   # giây; nhân đôi sau mỗi lần lỗi, cộng nhiễu ngẫu nhiên
 TTS_MAX_DELAY = 40.0
 TTS_PAUSE = 0.35       # nghỉ giữa hai lần gọi dịch vụ thành công
+# Dự phòng khi Edge TTS đóng kết nối bền bỉ (vd giọng ro-RO): gTTS (Google
+# Translate TTS, nhẹ, không cần khóa) hỗ trợ mọi ngôn ngữ trong VOICES.
+GTTS_LANGS = {'vi','en','es','pt','de','fr','ja','ko','id','th','ro'}
 LANG_NAMES = {
     'vi': 'tiếng Việt', 'en': 'English', 'es': 'Español', 'pt': 'Português', 'de': 'Deutsch',
     'fr': 'Français', 'ja': '日本語', 'ko': '한국어', 'id': 'Bahasa Indonesia', 'th': 'ภาษาไทย', 'ro': 'Română',
@@ -343,10 +346,74 @@ def _synth_once(text, voice, out):
         tmp.unlink(missing_ok=True)
 
 
-def _synth_chunk(text, voices, out, tries, log, label):
+def _lang_for_voices(voices):
+    for lang, pair in VOICES.items():
+        if any(v in pair for v in voices):
+            return lang
+    for v in voices:  # giọng dự phòng cùng ngôn ngữ, vd en-US-AriaNeural
+        if isinstance(v, str) and v[:2] in VOICES:
+            return v[:2]
+    return None
+
+
+def _gtts_once(text, lang, out):
+    """Một lần gọi gTTS, ghi file tạm rồi thay đích khi hợp lệ."""
+    from gtts import gTTS
+    tmp = out.with_name(out.name + '.gtts.part.mp3')
+    tmp.unlink(missing_ok=True)
+    try:
+        gTTS(text=text, lang=lang).save(str(tmp))
+        if not _valid_audio(tmp):
+            raise RuntimeError('gTTS không trả về âm thanh hợp lệ')
+        tmp.replace(out)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _gtts_chunk(text, lang, out, log, label):
+    """gTTS dự phòng: thử lại giãn dần, đoạn dài chia <=180 ký tự rồi nối."""
+    if lang not in GTTS_LANGS or os.environ.get('GTTS_FALLBACK', '1') == '0':
+        return None
+    attempts = int(_env_float('GTTS_MAX_ATTEMPTS', 3, 1, 5))
+    chunks = _tts_chunks(text, 180) or [text]
+    last = None
+    for attempt in range(1, attempts + 1):
+        try:
+            if len(chunks) == 1:
+                _gtts_once(chunks[0], lang, out)
+            else:
+                parts = []
+                for idx, chunk in enumerate(chunks):
+                    digest = hashlib.sha256(chunk.encode('utf-8')).hexdigest()[:12]
+                    part = out.with_name(f'{out.stem}.gtts{idx + 1}-{digest}.mp3')
+                    if not _valid_audio(part):
+                        _gtts_once(chunk, lang, part)
+                    parts.append(part)
+                _concat_mp3(parts, out)
+            if log:
+                log(f'{label}: Edge TTS không dùng được, đã tạo giọng bằng gTTS dự phòng ({lang}).')
+            return f'gtts-{lang}'
+        except Exception as e:
+            last = e
+            if attempt < attempts:
+                delay = min(20.0, 2.0 * (2 ** (attempt - 1))) * random.uniform(0.75, 1.35)
+                if log:
+                    log(f'{label}: gTTS dự phòng lỗi (lần {attempt}/{attempts}), chờ {delay:.0f} giây rồi thử lại.')
+                time.sleep(delay)
+    if log:
+        log(f'{label}: gTTS dự phòng cũng lỗi: {re.sub(r"\s+", " ", str(last)).strip()[:200]}')
+    return None
+
+
+def _synth_chunk(text, voices, out, tries, log, label, lang=None, prefer_gtts=False):
     """Thử lần lượt các giọng với thời gian chờ nhân đôi + nhiễu ngẫu nhiên."""
     attempts = int(_env_float('EDGE_TTS_MAX_ATTEMPTS', tries, 1, 8))
     base = _env_float('EDGE_TTS_BASE_DELAY', TTS_BASE_DELAY, 0.5, 15.0)
+    lang = lang or _lang_for_voices(voices)
+    if prefer_gtts and lang:  # Edge đã hỏng bền bỉ ở câu trước: khỏi chờ 5 lần/câu
+        used = _gtts_chunk(text, lang, out, log, label)
+        if used:
+            return used
     last, tried = None, []
     for attempt in range(1, attempts + 1):
         voice = voices[(attempt - 1) % len(voices)]
@@ -363,10 +430,14 @@ def _synth_chunk(text, voices, out, tries, log, label):
                 log(f'{label}: giọng {voice} bị dịch vụ đóng kết nối/lỗi tạm thời '
                     f'(lần {attempt}/{attempts}), chờ {delay:.0f} giây rồi thử giọng {nxt}.')
             time.sleep(delay)
+    if lang:  # Edge hết lượt: chuyển gTTS thay vì hỏng cả job
+        used = _gtts_chunk(text, lang, out, log, label)
+        if used:
+            return used
     detail = re.sub(r'\s+', ' ', str(last)).strip()[:260]
     raise RuntimeError(
         f'Không tạo được giọng đọc cho {label.lower()} sau {attempts} lần thử '
-        f'với các giọng {", ".join(dict.fromkeys(tried))}. Dịch vụ Edge TTS đang '
+        f'với các giọng {", ".join(dict.fromkeys(tried))} và gTTS dự phòng. Edge TTS đang '
         'đóng kết nối, có thể do giọng quá tải hoặc mạng/IP bị giới hạn tần suất. '
         'Các câu đã tạo xong được giữ lại: chờ vài phút, tắt VPN/proxy hoặc đổi '
         f'mạng rồi bấm Thử lại để chạy tiếp. Chi tiết: {detail}')
@@ -393,7 +464,7 @@ def _concat_mp3(parts, out):
         tmp.unlink(missing_ok=True)
 
 
-def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọc'):
+def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọc', lang=None, prefer_gtts=False):
     """Tạo giọng đọc cho một câu; dùng lại cache, chia đoạn dài, đổi giọng khi lỗi.
 
     Trả về giọng đã tạo thành công để câu sau ưu tiên giọng đó (tránh quay lại
@@ -409,7 +480,7 @@ def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọ
     if not chunks or not re.search(r'[^\W_]', text, re.UNICODE):
         raise RuntimeError(f'{label} không có nội dung đọc được (chỉ có dấu câu/ký tự đặc biệt).')
     if len(chunks) == 1:
-        used = _synth_chunk(chunks[0], cand, out, tries, log, label)
+        used = _synth_chunk(chunks[0], cand, out, tries, log, label, lang=lang, prefer_gtts=prefer_gtts)
         _tts_pause()
         return used
     parts, used = [], cand[0]
@@ -419,7 +490,8 @@ def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọ
         if not _valid_audio(part):  # đoạn đã xong từ lần chạy trước được giữ lại
             rotated = cand[cand.index(used):] + cand[:cand.index(used)] if used in cand else cand
             used = _synth_chunk(chunk, rotated, part, tries, log,
-                                 f'{label} (đoạn {idx + 1}/{len(chunks)})')
+                                 f'{label} (đoạn {idx + 1}/{len(chunks)})',
+                                 lang=lang, prefer_gtts=prefer_gtts or str(used).startswith('gtts-'))
             _tts_pause()
         parts.append(part)
     _concat_mp3(parts, out)
@@ -453,6 +525,7 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
     # Mỗi câu cache theo hash nội dung trong thư mục job và không bị xóa sau khi
     # trộn, nên Thử lại chỉ tạo tiếp các câu chưa xong.
     candidates = _voice_candidates(lang, gender)
+    prefer_gtts = False  # bật khi Edge hỏng bền bỉ, tránh chờ 5 lần thử mỗi câu
     cache_dir = work / 'tts_cache'
     cache_dir.mkdir(parents=True, exist_ok=True)
     reused = 0
@@ -469,10 +542,15 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
             # Câu cache tạo bằng giọng dự phòng thì các câu sau bám giọng đó,
             # tránh đổi giọng giữa video khi chạy tiếp sau lỗi.
             saved_voice = voice_file.read_text('utf-8').strip()
+            if saved_voice.startswith('gtts-'):
+                prefer_gtts = True
             if saved_voice in candidates:
                 candidates = candidates[candidates.index(saved_voice):] + candidates[:candidates.index(saved_voice)]
         used = synth(text, candidates[0], clip, voices=candidates, log=log,
-                     label=f'Lồng tiếng câu {i + 1}/{len(segs)}')
+                     label=f'Lồng tiếng câu {i + 1}/{len(segs)}', lang=lang,
+                     prefer_gtts=prefer_gtts)
+        if str(used).startswith('gtts-'):
+            prefer_gtts = True
         try:
             voice_file.write_text(used, encoding='utf-8')
         except OSError:
@@ -514,6 +592,8 @@ RENDER_DEFAULTS = {
     'cover_mode': 'none', 'cover_region': 'bottom',
     'cover_y': 82, 'cover_height': 15, 'cover_opacity': 0.85, 'cover_blur': 20,
     'cover_strength': 60, 'cover_sensitivity': 50,
+    'music_enabled': False, 'music_volume': 0.15, 'music_fade_in': 2.0,
+    'music_fade_out': 3.0, 'music_ducking': True, 'music_file': '',
 }
 
 
@@ -554,6 +634,13 @@ def normalize_render_options(opts=None):
     elif o['cover_region'] == 'top':
         o['cover_y'], o['cover_height'] = 0, 15
     o['cover_height'] = min(o['cover_height'], 100 - o['cover_y'])
+    o['music_enabled'] = bool(o.get('music_enabled'))
+    o['music_volume'] = _clamp(o.get('music_volume', 0.15), 0.0, 1.0, 0.15)
+    o['music_fade_in'] = _clamp(o.get('music_fade_in', 2.0), 0.0, 15.0, 2.0)
+    o['music_fade_out'] = _clamp(o.get('music_fade_out', 3.0), 0.0, 15.0, 3.0)
+    o['music_ducking'] = bool(o.get('music_ducking', True))
+    mf = str(o.get('music_file') or '')
+    o['music_file'] = mf if re.fullmatch(r'music\.(mp3|wav|m4a|ogg|flac)', mf) else ''
     return o
 
 
@@ -654,16 +741,43 @@ def _ocr_segments(job_dir, source_name, o):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def _has_audio(path):
+    try:
+        out = run(['ffprobe', '-v', 'error', '-select_streams', 'a', '-show_entries',
+                   'stream=index', '-of', 'csv=p=0', str(path)])
+        return bool(out.decode().strip())
+    except Exception:
+        return False
+
+
 def render(job_dir, source_name, wav_name, srt_name, out_name, options=None):
-    """Chạy ffmpeg trong thư mục job; options=None giữ nguyên hành vi cũ."""
+    """Chạy ffmpeg trong thư mục job; options=None giữ nguyên hành vi cũ.
+
+    Nhạc nền (music_enabled + music_file trong thư mục job): lặp tới hết video,
+    fade in/out, ducking sidechain dưới giọng đọc khi bật music_ducking.
+    Mọi số đều đã kẹp khoảng ở normalize_render_options nên filter an toàn.
+    """
     import re
     o = normalize_render_options(options)
     if srt_name and not re.fullmatch(r'[A-Za-z0-9_.-]+', srt_name):
         raise ValueError('Tên file phụ đề không hợp lệ.')
+    music = bool(o['music_enabled'] and o['music_file']
+                 and (Path(job_dir) / o['music_file']).is_file())
+    if o['music_enabled'] and not music:
+        raise RuntimeError('Đã bật nhạc nền nhưng không tìm thấy file nhạc. Hãy chọn lại file nhạc.')
     cmd = ['ffmpeg', '-y', '-v', 'error', '-i', source_name]
+    main_idx = None
     if wav_name:
-        cmd += ['-i', wav_name]
+        cmd += ['-i', wav_name]; main_idx = 1
+    elif music and not _has_audio(Path(job_dir) / source_name):
+        cmd += ['-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100']
+        main_idx = 1
+    music_idx = None
+    if music:
+        music_idx = 2 if main_idx == 1 else 1
+        cmd += ['-stream_loop', '-1', '-i', o['music_file']]
     cover = o['cover_mode'] != 'none'
+    chains = []
     if cover or srt_name:
         y, h = o['cover_y'] / 100, o['cover_height'] / 100
         if o['cover_mode'] == 'black':
@@ -684,20 +798,42 @@ def render(job_dir, source_name, wav_name, srt_name, out_name, options=None):
                                               bx, by, bw, bh, o, i, (t0, t1)))
                     src = 'v0' if i == len(segs) - 1 else dst
                 chain = ';'.join(parts)
-            else:  # OCR không khả dụng/không thấy chữ: lùi về che nhiễu theo vùng
+            else:
                 chain = _noise_chain('0:v', 'v0', 0, y, 1, h, o, 'r')
         else:
             chain = '[0:v]null[v0]'
-        if srt_name:
-            chain += f";[v0]subtitles={srt_name}:force_style='{subtitle_style(o)}'[vout]"
-        else:
-            chain += ';[v0]null[vout]'
-        cmd += ['-filter_complex', chain, '-map', '[vout]']
-        cmd += ['-map', '1:a:0'] if wav_name else ['-map', '0:a?']
-        cmd += ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p']
+        chain += f";[v0]subtitles={srt_name}:force_style='{subtitle_style(o)}'[vout]" if srt_name else ';[v0]null[vout]'
+        chains.append(chain)
+        vmap, vcodec = '[vout]', ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p']
     else:
-        cmd += ['-map', '0:v:0'] + (['-map', '1:a:0'] if wav_name else ['-map', '0:a?'])
-        cmd += ['-c:v', 'copy']
-    cmd += (['-c:a', 'aac', '-b:a', '160k'] if wav_name else ['-c:a', 'copy'])
+        vmap, vcodec = '0:v:0', ['-c:v', 'copy']
+    if music:
+        dur = max(0.5, duration(Path(job_dir) / source_name))
+        fi = min(o['music_fade_in'], dur / 2)
+        fo = min(o['music_fade_out'], dur / 2)
+        main_src = f'{main_idx}:a:0' if main_idx is not None else '0:a:0'
+        achain = f"[{main_src}]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[maina]"
+        achain += (f";[{music_idx}:a:0]atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,"
+                   f"aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                   f"volume={o['music_volume']:.3f}")
+        if fi > 0.05:
+            achain += f",afade=t=in:st=0:d={fi:.3f}"
+        if fo > 0.05:
+            achain += f",afade=t=out:st={max(0.0, dur - fo):.3f}:d={fo:.3f}"
+        achain += '[mus]'
+        if o['music_ducking']:
+            achain += (";[maina]asplit=2[main1][side];"
+                       "[mus][side]sidechaincompress=threshold=0.02:ratio=8:attack=20:release=300[duck];"
+                       "[main1][duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]")
+        else:
+            achain += ';[maina][mus]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]'
+        chains.append(achain)
+        amap, acodec = '[aout]', ['-c:a', 'aac', '-b:a', '160k']
+    else:
+        amap = '1:a:0' if wav_name else '0:a?'
+        acodec = ['-c:a', 'aac', '-b:a', '160k'] if wav_name else ['-c:a', 'copy']
+    if chains:
+        cmd += ['-filter_complex', ';'.join(chains)]
+    cmd += ['-map', vmap, '-map', amap] + vcodec + acodec
     cmd += ['-shortest', '-movflags', '+faststart', out_name]
     run(cmd, cwd=job_dir)

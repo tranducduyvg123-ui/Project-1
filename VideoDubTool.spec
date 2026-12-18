@@ -4,7 +4,7 @@ from PyInstaller.utils.hooks import collect_all
 
 datas, binaries, hidden = [('app/static', 'app/static')], [], ['multipart', 'python_multipart']
 for pkg in ['faster_whisper', 'ctranslate2', 'av', 'onnxruntime', 'tokenizers', 'huggingface_hub',
-            'yt_dlp', 'edge_tts', 'anthropic', 'certifi', 'webview', 'uvicorn', 'numpy',
+            'yt_dlp', 'edge_tts', 'gtts', 'anthropic', 'certifi', 'webview', 'uvicorn', 'numpy',
             'pythonnet', 'clr_loader', 'rapidocr_onnxruntime', 'cv2', 'PIL']:  # hai gói cuối chỉ có trên Windows
     d, b, h = collect_all(pkg)
     datas += d; binaries += b; hidden += h

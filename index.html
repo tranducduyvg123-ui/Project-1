@@ -45,6 +45,21 @@
       </div>
       <label for="bg">Âm lượng tiếng gốc khi lồng tiếng: <output id="bgOut">12%</output></label>
       <input id="bg" type="range" min="0" max="100" value="12"><div class="scale small muted"><span>0% — tắt hẳn tiếng gốc</span><span>100% — giữ nguyên</span></div><p class="small muted">12% giúp vẫn nghe được cảm xúc gốc mà giọng AI vẫn rõ.</p>
+      <fieldset class="musicbox"><legend>Nhạc nền</legend>
+        <label class="check"><input id="musicEnabled" type="checkbox"> Thêm nhạc nền vào video xuất</label>
+        <div id="musicFields" hidden>
+          <label for="musicFile">File nhạc (mp3/wav/m4a/ogg/flac, tối đa 50 MB)</label>
+          <input id="musicFile" type="file" accept=".mp3,.wav,.m4a,.ogg,.flac,audio/*">
+          <p id="musicName" class="small muted">Chưa chọn file nhạc. Nhạc sẽ lặp tới hết video.</p>
+          <label for="musicVolume">Âm lượng nhạc: <output id="musicVolumeOut">15%</output></label>
+          <input id="musicVolume" type="range" min="0" max="100" value="15">
+          <div class="grid">
+            <label>Fade in (giây) <input id="musicFadeIn" type="number" min="0" max="15" step="0.5" value="2"></label>
+            <label>Fade out (giây) <input id="musicFadeOut" type="number" min="0" max="15" step="0.5" value="3"></label>
+          </div>
+          <label class="check"><input id="musicDucking" type="checkbox" checked> Tự giảm nhạc khi có giọng đọc (ducking)</label>
+        </div>
+      </fieldset>
 
 
 

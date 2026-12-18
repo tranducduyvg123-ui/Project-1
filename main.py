@@ -1,4 +1,4 @@
-import os, re, shutil, subprocess, sys, threading
+import os, re, shutil, subprocess, sys, threading, uuid
 from pathlib import Path
 from typing import List, Literal, Optional
 
@@ -40,11 +40,20 @@ class Options(BaseModel):
     cover_blur: int = Field(20, ge=1, le=50)
     cover_strength: int = Field(60, ge=0, le=100)
     cover_sensitivity: int = Field(50, ge=0, le=100)
+    # Nhạc nền (mặc định tắt = hành vi cũ)
+    music_enabled: bool = False
+    music_id: Optional[str] = Field(None, pattern=r'^[a-f0-9]{16}$')
+    music_volume: float = Field(0.15, ge=0, le=1)
+    music_fade_in: float = Field(2.0, ge=0, le=15)
+    music_fade_out: float = Field(3.0, ge=0, le=15)
+    music_ducking: bool = True
 
 
 def check(o: Options):
     if not o.langs or any(l not in P.VOICES for l in o.langs):
         raise HTTPException(400, 'Hãy chọn ít nhất một ngôn ngữ hợp lệ.')
+    if o.music_enabled and not o.music_id:
+        raise HTTPException(400, 'Đã bật nhạc nền nhưng chưa chọn file nhạc.')
     if not (o.dub or o.subs):
         raise HTTPException(400, 'Hãy bật lồng tiếng hoặc phụ đề.')
     if not shutil.which('ffmpeg'):
@@ -154,6 +163,48 @@ def test_key():
         if 'NotFound' in name:
             return {'ok': False, 'message': f'Không tìm thấy mô hình {provider}. Kiểm tra lại tên mô hình.'}
         return {'ok': False, 'message': str(e)[:220]}
+
+
+MUSIC_EXTS = ('.mp3', '.wav', '.m4a', '.ogg', '.flac')
+MUSIC_MAX_BYTES = 50 * 1024 * 1024
+
+
+@app.post('/api/music')
+def upload_music(file: UploadFile = File(...)):
+    """Lưu file nhạc nền dùng chung; trả music_id để gắn vào options của job."""
+    ext = Path(file.filename or '').suffix.lower()
+    if ext not in MUSIC_EXTS:
+        raise HTTPException(400, 'File nhạc phải là mp3, wav, m4a, ogg hoặc flac.')
+    music_dir = paths.DATA_DIR / 'music'
+    music_dir.mkdir(parents=True, exist_ok=True)
+    mid = uuid.uuid4().hex[:16]
+    dst = music_dir / f'{mid}{ext}'
+    size = 0
+    try:
+        with open(dst, 'wb') as out:
+            while True:
+                chunk = file.file.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MUSIC_MAX_BYTES:
+                    raise HTTPException(400, 'File nhạc quá lớn (tối đa 50 MB).')
+                out.write(chunk)
+        if size < 1024:
+            raise HTTPException(400, 'File nhạc trống hoặc quá nhỏ.')
+        probe = subprocess.run(
+            ['ffprobe', '-v', 'error', '-select_streams', 'a', '-show_entries',
+             'stream=codec_type', '-of', 'csv=p=0', str(dst)],
+            capture_output=True, timeout=30)
+        if b'audio' not in probe.stdout:
+            raise HTTPException(400, 'File không chứa âm thanh hợp lệ.')
+    except HTTPException:
+        dst.unlink(missing_ok=True)
+        raise
+    except Exception:
+        dst.unlink(missing_ok=True)
+        raise HTTPException(400, 'Không đọc được file nhạc. Hãy thử file khác.')
+    return {'music_id': mid, 'name': Path(file.filename or '').name, 'size': size}
 
 
 # ---------- công việc ----------

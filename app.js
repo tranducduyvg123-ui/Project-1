@@ -50,11 +50,22 @@ function options() {
     cover_mode: $('#coverMode').value, cover_region: $('#coverRegion').value,
     cover_y: Number($('#coverY').value), cover_height: Number($('#coverHeight').value),
     cover_opacity: Number($('#coverOpacity').value) / 100, cover_blur: Number($('#coverBlur').value),
-    cover_strength: Number($('#coverStrength').value), cover_sensitivity: Number($('#coverSensitivity').value)
+    cover_strength: Number($('#coverStrength').value), cover_sensitivity: Number($('#coverSensitivity').value),
+    music_enabled: $('#musicEnabled').checked, music_id: window._musicId || null,
+    music_volume: Number($('#musicVolume').value) / 100,
+    music_fade_in: Number($('#musicFadeIn').value) || 0,
+    music_fade_out: Number($('#musicFadeOut').value) || 0,
+    music_ducking: $('#musicDucking').checked
   };
 }
 
 $('#bg').addEventListener('input', () => { $('#bgOut').textContent = $('#bg').value + '%'; });
+$('#musicEnabled').addEventListener('change', () => { $('#musicFields').hidden = !$('#musicEnabled').checked; });
+$('#musicVolume').addEventListener('input', () => { $('#musicVolumeOut').textContent = $('#musicVolume').value + '%'; });
+$('#musicFile').addEventListener('change', () => {
+  const f = $('#musicFile').files[0]; window._musicId = null;
+  $('#musicName').textContent = f ? `Đã chọn: ${f.name} (${fmtSize(f.size)}). Nhạc sẽ lặp tới hết video.` : 'Chưa chọn file nhạc. Nhạc sẽ lặp tới hết video.';
+});
 let selectedFiles=[];
 const fmtSize=b=>b<1024?b+' B':b<1048576?(b/1024).toFixed(1)+' KB':b<1073741824?(b/1048576).toFixed(1)+' MB':(b/1073741824).toFixed(2)+' GB';
 function renderFiles(){$('#fileNames').innerHTML=selectedFiles.map((f,i)=>`<span class="filechip"><span>${esc(f.name)}</span><small>${fmtSize(f.size)}</small><button type="button" data-rmfile="${i}" aria-label="Bỏ file">✕</button></span>`).join('');updateCounts();}
@@ -80,8 +91,17 @@ $('#go').addEventListener('click', async () => {
   if (!urls.length && !files.length) { msg.className = 'small bad'; msg.textContent = 'Chưa có video nào. Hãy dán ít nhất một link (mỗi dòng một link) hoặc chọn file video từ máy.'; return; }
   if (!options().langs.length) { msg.className='small bad'; msg.textContent='Hãy chọn ít nhất một ngôn ngữ đầu ra.'; return; }
   if (!$('#dub').checked && !$('#subs').checked) { msg.className='small bad'; msg.textContent='Hãy bật ít nhất một trong hai: Lồng tiếng AI hoặc Gắn phụ đề.'; return; }
+  if ($('#musicEnabled').checked && !$('#musicFile').files.length && !window._musicId) {
+    msg.className = 'small bad'; msg.textContent = 'Đã bật nhạc nền nhưng chưa chọn file nhạc.'; return;
+  }
   btn.disabled = true;
   try {
+    if ($('#musicEnabled').checked && $('#musicFile').files.length) {
+      const mfd = new FormData(); mfd.append('file', $('#musicFile').files[0]);
+      const mr = await api('/api/music', { method: 'POST', body: mfd });
+      window._musicId = mr.music_id;
+      $('#musicName').textContent = `Đã tải nhạc: ${mr.name} (${fmtSize(mr.size)}).`;
+    }
     let n = 0;
     if (urls.length) n += (await api('/api/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ urls, options: options() }) })).ids.length;
     if (files.length) {
