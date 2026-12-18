@@ -20,6 +20,24 @@ class Options(BaseModel):
     subs: bool = True
     gender: Literal['female', 'male'] = 'female'
     bg_volume: float = Field(0.12, ge=0, le=1)
+    # Style phụ đề (mặc định = hành vi cũ Arial 16 trắng viền đen)
+    sub_font: Literal['Arial', 'DejaVu Sans', 'Tahoma', 'Verdana'] = 'Arial'
+    sub_size: int = Field(16, ge=10, le=48)
+    sub_color: str = Field('#FFFFFF', pattern=r'^#[0-9A-Fa-f]{6}$')
+    sub_outline_color: str = Field('#000000', pattern=r'^#[0-9A-Fa-f]{6}$')
+    sub_outline: int = Field(2, ge=0, le=6)
+    sub_bold: bool = False
+    sub_box: bool = False
+    sub_box_opacity: float = Field(0.6, ge=0, le=1)
+    sub_position: Literal['bottom', 'top'] = 'bottom'
+    sub_margin_v: int = Field(30, ge=0, le=200)
+    # Che chữ/nội dung gốc
+    cover_mode: Literal['none', 'blur', 'black'] = 'none'
+    cover_region: Literal['bottom', 'top', 'custom'] = 'bottom'
+    cover_y: int = Field(82, ge=0, le=95)
+    cover_height: int = Field(15, ge=5, le=60)
+    cover_opacity: float = Field(0.85, ge=0, le=1)
+    cover_blur: int = Field(20, ge=1, le=50)
 
 
 def check(o: Options):
