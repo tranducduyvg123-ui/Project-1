@@ -1,0 +1,162 @@
+"""Điểm khởi động của ứng dụng: chạy máy chủ nội bộ rồi mở cửa sổ riêng (WebView2)."""
+import multiprocessing, socket, sys, threading, time, traceback
+
+from app import paths
+
+paths.setup_logging()
+import logging  # noqa: E402
+
+log = logging.getLogger('desktop')
+LOCK_PORT = 47931  # giữ cổng này để chỉ cho một bản app chạy cùng lúc
+
+
+def message(text, title='Video Dub Tool'):
+    if sys.platform == 'win32':
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, text, title, 0x10)
+    else:
+        print(title + ': ' + text)
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+def start_server():
+    import uvicorn
+    from app.main import app
+    port = free_port()
+    server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=port, log_config=None, access_log=False))
+    threading.Thread(target=server.run, daemon=True).start()
+    for _ in range(100):
+        if server.started:
+            return server, port
+        time.sleep(0.1)
+    raise RuntimeError('Máy chủ nội bộ không khởi động được.')
+
+
+class DesktopApi:
+    """Các hàm trang web được phép gọi trực tiếp (chọn thư mục)."""
+
+    def __init__(self):
+        self._window = None
+
+    def choose_folder(self):
+        import webview
+        kind = webview.FileDialog.FOLDER if hasattr(webview, 'FileDialog') else webview.FOLDER_DIALOG
+        r = self._window.create_file_dialog(kind)
+        return r[0] if r else None
+
+
+def selftest():
+    """Tự kiểm tra bản đóng gói: nạp đủ thư viện, thấy ffmpeg, dựng thử một video có phụ đề.
+    Kết quả ghi vào selftest.txt trong thư mục dữ liệu. Trả về 0 nếu đạt hết."""
+    import glob, os, tempfile
+    from pathlib import Path
+    from app import pipeline as P
+    lines, state = [], {'ok': True}
+
+    def check(name, fn):
+        try:
+            lines.append(f'OK   {name}: {fn()}')
+        except Exception as e:  # noqa: BLE001
+            state['ok'] = False
+            lines.append(f'FAIL {name}: {e!r}')
+
+    def run_text(*cmd):
+        return P.run(list(cmd)).decode('utf-8', 'replace')
+
+    check('ffmpeg', lambda: run_text('ffmpeg', '-version').splitlines()[0])
+    check('ffprobe', lambda: run_text('ffprobe', '-version').splitlines()[0])
+    check('ffmpeg có bộ lọc phụ đề (libass)', lambda: 'subtitles' in run_text('ffmpeg', '-hide_banner', '-filters') or 1 / 0)
+    check('ffmpeg có bộ mã hóa libx264', lambda: 'libx264' in run_text('ffmpeg', '-hide_banner', '-encoders') or 1 / 0)
+    check('giao diện', lambda: str(paths.BASE / 'app' / 'static' / 'index.html') if (paths.BASE / 'app' / 'static' / 'index.html').is_file() else 1 / 0)
+    for mod in ['faster_whisper', 'ctranslate2', 'av', 'onnxruntime', 'tokenizers', 'huggingface_hub',
+                'yt_dlp', 'edge_tts', 'anthropic', 'numpy', 'uvicorn', 'fastapi', 'multipart']:
+        check('thư viện ' + mod, lambda m=mod: getattr(__import__(m), '__version__', 'đã nạp'))
+
+    if sys.platform == 'win32':
+        check('thư viện webview (cửa sổ)', lambda: __import__('webview').__name__)
+        check('thư viện clr (pythonnet)', lambda: __import__('clr').__name__)
+
+    def vad():
+        import faster_whisper
+        files = glob.glob(os.path.join(os.path.dirname(faster_whisper.__file__), 'assets', '*.onnx'))
+        return files[0] if files else 1 / 0
+    check('tệp VAD của Whisper', vad)
+
+    def ct2():
+        import ctranslate2
+        return 'int8' in ctranslate2.get_supported_compute_types('cpu') or 1 / 0
+    check('ctranslate2 hỗ trợ int8 trên CPU', ct2)
+
+    def render_demo():
+        d = Path(tempfile.mkdtemp())
+        P.run(['ffmpeg', '-y', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=320x180:rate=25:duration=2',
+               '-f', 'lavfi', '-i', 'sine=frequency=400:duration=2', '-shortest', '-pix_fmt', 'yuv420p', str(d / 's.mp4')])
+        P.write_srt([{'start': 0.2, 'end': 1.8, 'text': 'Xin chào, thử phụ đề'}], d / 's.srt')
+        P.render(d, 's.mp4', None, 's.srt', 'o.mp4')
+        return f"{(d / 'o.mp4').stat().st_size} byte"
+    check('dựng thử video có phụ đề', render_demo)
+
+    (paths.DATA_DIR / 'selftest.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    print('\n'.join(lines))
+    return 0 if state['ok'] else 1
+
+
+def serve_only():
+    """Chạy máy chủ không mở cửa sổ (dùng để kiểm thử hoặc mở bằng trình duyệt)."""
+    server, port = start_server()
+    (paths.DATA_DIR / 'server.url').write_text(f'http://127.0.0.1:{port}/', encoding='utf-8')
+    print(f'http://127.0.0.1:{port}/', flush=True)
+    while not server.should_exit:
+        time.sleep(0.5)
+
+
+def main():
+    multiprocessing.freeze_support()
+    if '--selftest' in sys.argv:
+        sys.exit(selftest())
+    if '--serve' in sys.argv:
+        return serve_only()
+    lock = socket.socket()
+    try:
+        lock.bind(('127.0.0.1', LOCK_PORT))
+    except OSError:
+        message('Video Dub Tool đang chạy rồi. Hãy tìm cửa sổ của ứng dụng trên thanh taskbar.')
+        return
+    server, port = start_server()
+    url = f'http://127.0.0.1:{port}/'
+    log.info('Máy chủ chạy tại %s', url)
+    try:
+        import webview
+        from app import jobs
+        api = DesktopApi()
+        win = webview.create_window('Video Dub Tool', url, width=1120, height=840, min_size=(780, 560), js_api=api)
+        api._window = win
+
+        def on_closing():
+            busy = [j for j in jobs.store.snapshot() if j['status'] in ('queued', 'running')]
+            if busy and not win.create_confirmation_dialog(
+                    'Video Dub Tool', f'Còn {len(busy)} video đang chờ hoặc đang xử lý. Thoát sẽ dừng chúng. Thoát luôn?'):
+                return False
+
+        win.events.closing += on_closing
+        webview.start()
+    except Exception:
+        log.exception('Không mở được cửa sổ ứng dụng')
+        import webbrowser
+        webbrowser.open(url)
+        message('Không mở được cửa sổ ứng dụng (có thể thiếu Microsoft Edge WebView2). '
+                'Ứng dụng đang chạy trong trình duyệt. Bấm OK để thoát hẳn.')
+    server.should_exit = True
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception:
+        log.exception('Lỗi nghiêm trọng')
+        message('Ứng dụng gặp lỗi và phải đóng.\n\n' + traceback.format_exc()[-600:])

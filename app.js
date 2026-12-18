@@ -1,0 +1,170 @@
+'use strict';
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const STEP = { download: 'Tải', transcribe: 'Nhận lời', translate: 'Dịch', dub: 'Lồng tiếng', render: 'Xuất video' };
+const open = new Set();
+let langNames = {}, lastKey = '';
+
+const post = body => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+async function api(url, opts) {
+  const r = await fetch(url, opts);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.detail || 'Có lỗi xảy ra.');
+  return j;
+}
+
+async function init() {
+  const c = await api('/api/config');
+  c.langs.forEach(l => { langNames[l.code] = l.name; });
+  $('#langs').innerHTML = c.langs.map(l =>
+    `<label><input type="checkbox" value="${l.code}"${l.code === 'vi' ? ' checked' : ''}><span>${esc(l.name)}</span></label>`).join('');
+  banner(c);
+  poll();
+  setInterval(poll, 2000);
+  if (!c.ai_key) openSettings();
+}
+
+function banner(c) {
+  const warn = [];
+  if (!c.ffmpeg) warn.push('Không tìm thấy ffmpeg. Hãy cài lại ứng dụng.');
+  if (!c.ai_key) warn.push('Chưa có khóa API Anthropic nên chưa dịch được. <button class="ghost" data-act="settings">Mở Cài đặt</button>');
+  $('#banner').innerHTML = warn.join('<br>');
+  $('#banner').hidden = !warn.length;
+}
+async function refreshBanner() { try { banner(await api('/api/config')); } catch {} }
+
+function options() {
+  return {
+    langs: [...document.querySelectorAll('#langs input:checked')].map(i => i.value),
+    dub: $('#dub').checked, subs: $('#subs').checked,
+    gender: document.querySelector('input[name=gender]:checked').value,
+    bg_volume: Number($('#bg').value) / 100
+  };
+}
+
+$('#bg').addEventListener('input', () => { $('#bgOut').textContent = $('#bg').value + '%'; });
+$('#files').addEventListener('change', () => {
+  const n = $('#files').files.length;
+  $('#fileNames').textContent = n ? `Đã chọn ${n} file` : '';
+});
+
+$('#go').addEventListener('click', async () => {
+  const btn = $('#go'), msg = $('#msg');
+  const urls = $('#links').value.split('\n').map(s => s.trim()).filter(Boolean);
+  const files = [...$('#files').files];
+  msg.className = 'small'; msg.textContent = '';
+  if (!urls.length && !files.length) { msg.className = 'small bad'; msg.textContent = 'Hãy dán link hoặc chọn file video.'; return; }
+  btn.disabled = true;
+  try {
+    let n = 0;
+    if (urls.length) n += (await api('/api/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ urls, options: options() }) })).ids.length;
+    if (files.length) {
+      const fd = new FormData(); files.forEach(f => fd.append('files', f)); fd.append('options', JSON.stringify(options()));
+      n += (await api('/api/upload', { method: 'POST', body: fd })).ids.length;
+    }
+    $('#links').value = ''; $('#files').value = ''; $('#fileNames').textContent = '';
+    msg.className = 'small ok'; msg.textContent = `Đã thêm ${n} video vào hàng đợi.`;
+    poll();
+  } catch (e) { msg.className = 'small bad'; msg.textContent = e.message; }
+  btn.disabled = false;
+});
+
+document.addEventListener('click', async e => {
+  const b = e.target.closest('[data-act]'); if (!b) return;
+  try {
+    if (b.dataset.act === 'settings') { openSettings(); return; }
+    if (b.dataset.act === 'open') await api('/api/open', post({ job_id: b.dataset.id, name: b.dataset.name }));
+    if (b.dataset.act === 'reveal') await api('/api/open', post({ job_id: b.dataset.id, name: b.dataset.name, reveal: true }));
+    if (b.dataset.act === 'retry') await api(`/api/jobs/${b.dataset.id}/retry`, { method: 'POST' });
+    if (b.dataset.act === 'del') { if (!confirm('Xóa video này khỏi hàng đợi? Các file đã xuất trong thư mục video của bạn vẫn được giữ.')) return; await api(`/api/jobs/${b.dataset.id}`, { method: 'DELETE' }); }
+    poll();
+  } catch (err) { alert(err.message); }
+});
+document.addEventListener('toggle', e => {
+  if (e.target.matches('details[data-id]')) e.target.open ? open.add(e.target.dataset.id) : open.delete(e.target.dataset.id);
+}, true);
+
+function track(j) {
+  const idx = j.steps.indexOf(j.step);
+  const cls = k => j.status === 'done' ? 'done'
+    : j.status === 'error' ? (idx >= 0 ? (k < idx ? 'done' : k === idx ? 'fail' : '') : '')
+    : j.status === 'running' ? (k < idx ? 'done' : k === idx ? 'now' : '') : '';
+  return `<div class="track" aria-hidden="true">${j.steps.map((_, k) => `<div class="${cls(k)}"></div>`).join('')}</div>
+    <div class="labels">${j.steps.map((s, k) => `<span class="${cls(k)}">${STEP[s]}</span>`).join('')}</div>`;
+}
+
+function card(j) {
+  const status = { queued: 'Đang chờ', running: `Đang chạy, ${j.progress}%`, done: 'Hoàn thành', error: 'Lỗi' }[j.status];
+  const stCls = j.status === 'error' ? 'bad' : j.status === 'done' ? 'ok' : 'muted';
+  const outs = j.outputs.map(o => `<span class="o">${esc(langNames[o.lang] || o.lang)}
+      <span class="muted small">${(o.size / 1048576).toFixed(1)} MB</span>
+      <button class="ghost" data-act="open" data-id="${j.id}" data-name="${esc(o.name)}">Mở video</button>
+      <button class="ghost" data-act="reveal" data-id="${j.id}" data-name="${esc(o.name)}">Hiện trong thư mục</button></span>`).join('');
+  return `<article class="job">
+    <div class="top"><div><div class="title">${esc(j.title)}</div><div class="small ${stCls}">${status}</div></div>
+      <div class="acts">${j.status === 'error' || j.status === 'done' ? `<button class="ghost" data-act="retry" data-id="${j.id}">${j.status === 'done' ? 'Chạy lại' : 'Thử lại'}</button>` : ''}
+        ${j.status !== 'running' ? `<button class="ghost danger" data-act="del" data-id="${j.id}">Xóa</button>` : ''}</div></div>
+    ${j.steps.length ? track(j) : ''}
+    ${j.error ? `<p class="small bad">${esc(j.error)}</p>` : ''}
+    ${outs ? `<div class="outs">${outs}</div>` : ''}
+    <details data-id="${j.id}"${open.has(j.id) ? ' open' : ''}><summary>Nhật ký</summary><pre>${esc(j.log.join('\n'))}</pre></details>
+  </article>`;
+}
+
+async function poll() {
+  let jobs;
+  try { jobs = await api('/api/jobs'); } catch { return; }
+  const key = JSON.stringify(jobs);
+  if (key === lastKey) return;
+  lastKey = key;
+  const c = s => jobs.filter(j => j.status === s).length;
+  $('#summary').textContent = jobs.length
+    ? `${c('done')} hoàn thành, ${c('running') + c('queued')} đang chờ hoặc chạy, ${c('error')} lỗi`
+    : '';
+  const keepScroll = document.activeElement && document.activeElement.closest('pre');
+  if (keepScroll) return;
+  $('#jobs').innerHTML = jobs.length ? jobs.map(card).join('') : '<p class="empty">Chưa có video nào. Dán link hoặc chọn file ở trên để bắt đầu.</p>';
+}
+
+/* ---------- Cài đặt ---------- */
+const desktopApi = () => window.pywebview && window.pywebview.api;
+async function openSettings() {
+  const s = await api('/api/settings');
+  $('#apiKey').value = '';
+  $('#keyState').textContent = s.has_key ? `Đã lưu khóa (${s.key_hint}). Để trống nếu không muốn đổi.` : 'Chưa có khóa. Lấy khóa tại console.anthropic.com.';
+  $('#wm').value = s.whisper_model; $('#cm').value = s.claude_model; $('#outDir').value = s.output_dir;
+  $('#ver').textContent = `Phiên bản ${s.version}. Dữ liệu và nhật ký: ${s.data_dir}`;
+  $('#testMsg').textContent = ''; $('#setMsg').textContent = '';
+  $('#pick').hidden = !desktopApi();
+  if (!$('#settings').open) $('#settings').showModal();
+}
+$('#openSettings').addEventListener('click', openSettings);
+$('#closeSet').addEventListener('click', () => $('#settings').close());
+$('#pick').addEventListener('click', async () => { const d = await desktopApi().choose_folder(); if (d) $('#outDir').value = d; });
+$('#openOut').addEventListener('click', () => api('/api/open', post({ target: 'output' })).catch(e => alert(e.message)));
+$('#openData').addEventListener('click', () => api('/api/open', post({ target: 'data' })).catch(e => alert(e.message)));
+async function saveSettings() {
+  const body = { whisper_model: $('#wm').value, claude_model: $('#cm').value, output_dir: $('#outDir').value };
+  if ($('#apiKey').value.trim()) body.api_key = $('#apiKey').value.trim();
+  await api('/api/settings', post(body));
+  $('#apiKey').value = '';
+  await refreshBanner();
+  const s = await api('/api/settings');
+  $('#keyState').textContent = s.has_key ? `Đã lưu khóa (${s.key_hint}). Để trống nếu không muốn đổi.` : 'Chưa có khóa.';
+}
+$('#saveSet').addEventListener('click', async () => {
+  const m = $('#setMsg'); m.className = 'small';
+  try { await saveSettings(); m.className = 'small ok'; m.textContent = 'Đã lưu.'; }
+  catch (e) { m.className = 'small bad'; m.textContent = e.message; }
+});
+$('#testKey').addEventListener('click', async () => {
+  const m = $('#testMsg'); m.className = 'small muted'; m.textContent = 'Đang kiểm tra...';
+  try {
+    await saveSettings();
+    const r = await api('/api/settings/test-key', { method: 'POST' });
+    m.className = 'small ' + (r.ok ? 'ok' : 'bad'); m.textContent = r.message;
+  } catch (e) { m.className = 'small bad'; m.textContent = e.message; }
+});
+
+init();

@@ -1,0 +1,58 @@
+name: Build Windows installer
+on:
+  workflow_dispatch: {}
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt -r requirements-build.txt
+      - name: Fetch ffmpeg and WebView2 bootstrapper
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts/fetch_ffmpeg.ps1
+          powershell -ExecutionPolicy Bypass -File scripts/fetch_webview2.ps1
+      - name: Build app with PyInstaller
+        run: pyinstaller VideoDubTool.spec --noconfirm
+      - name: Self-test the packaged app
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\VideoDubTool\VideoDubTool.exe -ArgumentList '--selftest' -Wait -PassThru
+          $report = Join-Path $env:LOCALAPPDATA 'VideoDubTool\selftest.txt'
+          if (Test-Path $report) { Get-Content $report }
+          if ($p.ExitCode -ne 0) { throw "Selftest failed with exit code $($p.ExitCode)" }
+      - name: Smoke test - app window starts and stays running
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\VideoDubTool\VideoDubTool.exe -PassThru
+          Start-Sleep -Seconds 20
+          $log = Join-Path $env:LOCALAPPDATA 'VideoDubTool\app.log'
+          if (Test-Path $log) { Get-Content $log -Tail 30 }
+          if ($p.HasExited) { throw "App exited early with code $($p.ExitCode)" }
+          Stop-Process -Id $p.Id -Force
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+      - name: Build installer
+        run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\VideoDubTool.iss'
+      - name: Zip portable build
+        run: Compress-Archive -Path dist\VideoDubTool -DestinationPath VideoDubTool-portable.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VideoDubTool-windows
+          path: |
+            installer/Output/*.exe
+            VideoDubTool-portable.zip
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            installer/Output/*.exe
+            VideoDubTool-portable.zip

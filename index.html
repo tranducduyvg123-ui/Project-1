@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Video Dub Tool</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>Video Dub Tool</h1>
+    <p id="summary" class="muted" aria-live="polite"></p>
+    <button id="openSettings" class="ghost" type="button">Cài đặt</button>
+  </header>
+  <main>
+    <div id="banner" hidden></div>
+
+    <section class="add" aria-labelledby="addTitle">
+      <h2 id="addTitle">Thêm video</h2>
+      <label for="links">Dán link, mỗi dòng một video</label>
+      <textarea id="links" rows="4" placeholder="https://www.youtube.com/watch?v=...&#10;https://www.tiktok.com/@.../video/..."></textarea>
+      <div class="or">
+        <label class="filebtn" for="files">Hoặc chọn file trên máy</label>
+        <input id="files" type="file" accept="video/*" multiple>
+        <span id="fileNames" class="muted small"></span>
+      </div>
+
+      <fieldset>
+        <legend>Ngôn ngữ đầu ra</legend>
+        <div id="langs" class="langs"></div>
+      </fieldset>
+
+      <div class="opts">
+        <label class="check"><input id="dub" type="checkbox" checked> Lồng tiếng AI</label>
+        <label class="check"><input id="subs" type="checkbox" checked> Gắn phụ đề</label>
+        <div class="seg" role="group" aria-label="Giọng đọc">
+          <label><input type="radio" name="gender" value="female" checked><span>Giọng nữ</span></label>
+          <label><input type="radio" name="gender" value="male"><span>Giọng nam</span></label>
+        </div>
+      </div>
+      <label for="bg">Âm lượng tiếng gốc: <output id="bgOut">12%</output></label>
+      <input id="bg" type="range" min="0" max="40" value="12">
+
+      <div class="submit">
+        <button id="go" class="primary">Thêm vào hàng đợi</button>
+        <span id="msg" class="small" role="status"></span>
+      </div>
+    </section>
+
+    <section aria-labelledby="qTitle">
+      <h2 id="qTitle">Hàng đợi</h2>
+      <div id="jobs"></div>
+    </section>
+  </main>
+  <dialog id="settings">
+    <form id="setForm" onsubmit="return false">
+      <h2>Cài đặt</h2>
+      <label for="apiKey">Khóa API Anthropic (dùng để dịch phụ đề)</label>
+      <input id="apiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-ant-...">
+      <p id="keyState" class="small muted"></p>
+      <div class="inline"><button type="button" class="ghost" id="testKey">Kiểm tra khóa</button><span id="testMsg" class="small" role="status"></span></div>
+
+      <label for="wm">Mô hình nhận dạng lời nói</label>
+      <select id="wm">
+        <option value="tiny">tiny: rất nhanh, kém chính xác (khoảng 75 MB)</option>
+        <option value="base">base: nhanh (khoảng 145 MB)</option>
+        <option value="small">small: cân bằng, nên dùng (khoảng 480 MB)</option>
+        <option value="medium">medium: chính xác hơn, chậm (khoảng 1,5 GB)</option>
+        <option value="large-v3">large-v3: chính xác nhất, rất chậm (khoảng 3 GB)</option>
+      </select>
+      <p class="small muted">Mô hình được tải về một lần ở lần dùng đầu tiên, cần có mạng.</p>
+
+      <label for="cm">Mô hình dịch (Claude)</label>
+      <input id="cm" type="text" spellcheck="false">
+
+      <label for="outDir">Thư mục lưu video đã xuất</label>
+      <div class="inline"><input id="outDir" type="text" spellcheck="false"><button type="button" class="ghost" id="pick" hidden>Chọn...</button></div>
+      <div class="inline links"><button type="button" class="link" id="openOut">Mở thư mục video</button>
+        <button type="button" class="link" id="openData">Mở thư mục dữ liệu và nhật ký</button></div>
+
+      <p id="ver" class="small muted"></p>
+      <p id="setMsg" class="small" role="status"></p>
+      <div class="dlgactions"><button type="button" class="ghost" id="closeSet">Đóng</button><button type="button" class="primary" id="saveSet">Lưu</button></div>
+    </form>
+  </dialog>
+  <script src="app.js"></script>
+</body>
+</html>
