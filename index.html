@@ -10,17 +10,24 @@
   <header>
     <div class="brand"><div class="logo" aria-hidden="true">▶</div>
       <div><h1>Video Dub Tool</h1><p class="tagline">Lồng tiếng &amp; phụ đề AI cho video</p></div></div>
+    <nav class="topnav" aria-label="Khu vực chính">
+      <button type="button" data-view="source">Nguồn video</button>
+      <button type="button" data-view="rendered">Đã render</button>
+      <button type="button" data-view="render" class="active">Render</button>
+      <button type="button" data-view="style">Style phụ đề &amp; Che text gốc</button>
+      <button type="button" data-view="settings">Cài đặt</button>
+    </nav>
     <p id="summary" class="muted" aria-live="polite"></p>
     <button id="openSettings" class="settingsbtn" type="button">⚙ Cài đặt</button>
   </header>
   <main>
-    <div id="banner" hidden></div>
+    <div id="banner" hidden></div><div id="toasts" aria-live="polite"></div>
     <div class="layout"><div class="leftcol">
 
-    <section class="add" aria-labelledby="addTitle">
+    <section class="add" data-panel-view="source render" aria-labelledby="addTitle">
       <h2 id="addTitle">Thêm video <span class="scope">Áp dụng cho mọi tác vụ mới</span></h2>
       <label for="links">Link video (mỗi dòng một link)</label>
-      <textarea id="links" rows="4" placeholder="https://www.youtube.com/watch?v=...&#10;https://www.tiktok.com/@.../video/...&#10;https://www.facebook.com/.../videos/..."></textarea><p id="linkCount" class="small muted">Chưa có link nào.</p>
+      <textarea id="links" aria-describedby="linkError" rows="4" placeholder="https://www.youtube.com/watch?v=...&#10;https://www.tiktok.com/@.../video/...&#10;https://www.facebook.com/.../videos/..."></textarea><p id="linkCount" class="small muted">Chưa có link nào.</p><p id="linkError" class="field-error" role="alert"></p>
       <label>Hoặc chọn file video từ máy</label>
       <div class="or dropzone" id="dropzone">
         <span aria-hidden="true">⬆</span><span>Kéo &amp; thả file video vào đây, hoặc</span>
@@ -31,7 +38,7 @@
 
       <fieldset>
         <legend>Ngôn ngữ đầu ra</legend>
-        <div id="langs" class="langs"></div>
+        <div id="langs" class="langs"></div><p id="langError" class="field-error" role="alert"></p>
         <p class="small muted">Mỗi video × mỗi ngôn ngữ sẽ thành một tác vụ riêng trong hàng đợi.</p>
       </fieldset>
 
@@ -63,7 +70,7 @@
         <div id="musicFields" hidden>
           <label for="musicFile">File nhạc (mp3/wav/m4a/ogg/flac, tối đa 50 MB)</label>
           <input id="musicFile" type="file" accept=".mp3,.wav,.m4a,.ogg,.flac,audio/*">
-          <p id="musicName" class="small muted">Chưa chọn file nhạc. Nhạc sẽ lặp tới hết video.</p>
+          <p id="musicError" class="field-error" role="alert"></p><p id="musicName" class="small muted">Chưa chọn file nhạc. Nhạc sẽ lặp tới hết video.</p>
           <label for="musicVolume">Âm lượng nhạc: <output id="musicVolumeOut">15%</output></label>
           <input id="musicVolume" type="range" min="0" max="100" value="15">
           <div class="grid">
@@ -75,7 +82,7 @@
       </fieldset></details></section>
 
 
-      <fieldset class="stylebox combined">
+      <fieldset class="stylebox combined" data-panel-view="style">
         <legend>Style phụ đề &amp; che text gốc <span class="scope">Áp dụng khi thêm vào hàng đợi</span></legend>
         <div class="previewwrap"><div id="subPreview" class="preview" aria-label="Xem trước phụ đề">
           <div class="orig origtop">TEXT GỐC Ở TRÊN · ORIGINAL TITLE</div>
@@ -150,7 +157,7 @@
       <p id="taskSummary" class="small center muted"></p>
       <p id="providerLine" class="small center muted"></p></div>
     </div>
-    <section class="queuepanel" aria-labelledby="qTitle">
+    <section class="queuepanel" data-panel-view="render rendered" aria-labelledby="qTitle">
       <div class="qhead"><h2 id="qTitle">Hàng đợi</h2><div id="queuePills" class="pills"></div></div>
       <div class="qfilters" role="group" aria-label="Lọc hàng đợi">
         <button type="button" class="ghost sel" data-qfilter="all">Tất cả</button>
@@ -161,7 +168,10 @@
       </div>
       <div class="qtools"><button type="button" class="ghost" id="retryFailed">Thử lại tất cả lỗi</button><button type="button" class="ghost" id="clearDone">Xóa mục đã xong</button><button type="button" class="ghost" id="clearAll">Xóa tất cả</button></div>
       <div id="jobs"></div>
-    </section></div>
+    </section>
+    <aside class="topup" aria-labelledby="topupTitle"><h2 id="topupTitle">Top-up</h2><div id="topupBody"></div>
+      <details class="activity"><summary>Nhật ký hoạt động</summary><div id="activityLog" class="small muted">Chưa có hoạt động.</div></details>
+    </aside></div>
   </main>
   <dialog id="settings">
     <form id="setForm" onsubmit="return false">
