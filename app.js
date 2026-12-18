@@ -39,7 +39,15 @@ function options() {
     langs: [...document.querySelectorAll('#langs input:checked')].map(i => i.value),
     dub: $('#dub').checked, subs: $('#subs').checked,
     gender: document.querySelector('input[name=gender]:checked').value,
-    bg_volume: Number($('#bg').value) / 100
+    bg_volume: Number($('#bg').value) / 100,
+    sub_font: $('#subFont').value, sub_size: Number($('#subSize').value),
+    sub_color: $('#subColor').value, sub_outline_color: $('#subOutlineColor').value,
+    sub_outline: Number($('#subOutline').value), sub_bold: $('#subBold').checked,
+    sub_box: $('#subBox').checked, sub_box_opacity: Number($('#subBoxOpacity').value) / 100,
+    sub_position: $('#subPosition').value, sub_margin_v: Number($('#subMarginV').value),
+    cover_mode: $('#coverMode').value, cover_region: $('#coverRegion').value,
+    cover_y: Number($('#coverY').value), cover_height: Number($('#coverHeight').value),
+    cover_opacity: Number($('#coverOpacity').value) / 100, cover_blur: Number($('#coverBlur').value)
   };
 }
 
@@ -166,5 +174,32 @@ $('#testKey').addEventListener('click', async () => {
     m.className = 'small ' + (r.ok ? 'ok' : 'bad'); m.textContent = r.message;
   } catch (e) { m.className = 'small bad'; m.textContent = e.message; }
 });
+
+/* ---------- Xem trước style phụ đề + vùng che ---------- */
+function updatePreview() {
+  const pairs = [['subSize','subSizeOut',''],['subOutline','subOutlineOut',''],['subMarginV','subMarginVOut',''],
+    ['subBoxOpacity','subBoxOpacityOut','%'],['coverY','coverYOut','%'],['coverHeight','coverHeightOut','%'],
+    ['coverOpacity','coverOpacityOut','%'],['coverBlur','coverBlurOut','']];
+  pairs.forEach(([i,o,s]) => { $('#'+o).textContent = $('#'+i).value + s; });
+  const txt = $('#subPreviewText'), o = options();
+  txt.style.fontFamily = o.sub_font; txt.style.fontSize = (o.sub_size * 1.4) + 'px';
+  txt.style.color = o.sub_color; txt.style.fontWeight = o.sub_bold ? '700' : '400';
+  txt.style.webkitTextStroke = o.sub_outline ? `${Math.max(1, o.sub_outline / 2)}px ${o.sub_outline_color}` : '0';
+  txt.style.background = o.sub_box ? `rgba(0,0,0,${o.sub_box_opacity})` : 'transparent';
+  txt.style.padding = o.sub_box ? '2px 10px' : '0';
+  const box = $('#subPreview');
+  box.style.alignItems = o.sub_position === 'top' ? 'flex-start' : 'flex-end';
+  txt.style.margin = `${Math.min(o.sub_margin_v, 80)}px 0`;
+  const cov = $('#coverPreview');
+  let y = o.cover_y, h = o.cover_height;
+  if (o.cover_region === 'bottom') { y = 82; h = 18; }
+  if (o.cover_region === 'top') { y = 0; h = 15; }
+  cov.style.display = o.cover_mode === 'none' ? 'none' : 'block';
+  cov.style.top = y + '%'; cov.style.height = Math.min(h, 100 - y) + '%';
+  cov.style.background = o.cover_mode === 'black' ? `rgba(0,0,0,${o.cover_opacity})` : 'rgba(255,255,255,.25)';
+  cov.style.backdropFilter = o.cover_mode === 'blur' ? `blur(${Math.min(o.cover_blur, 24)}px)` : 'none';
+}
+document.querySelectorAll('.stylebox input, .stylebox select').forEach(el => el.addEventListener('input', updatePreview));
+updatePreview();
 
 init();
