@@ -3,6 +3,9 @@
 Catches syntax errors, voice-catalog regressions and spec/layout drift
 without downloading ffmpeg or building the 500MB bundle."""
 import ast, pathlib, sys
+for _s in (sys.stdout, sys.stderr):
+    try: _s.reconfigure(encoding='utf-8', errors='replace')
+    except Exception: pass
 ROOT=pathlib.Path(__file__).parent
 for name in ('desktop.py','pipeline.py','jobs.py','main.py','paths.py','settings.py','VideoDubTool.spec'):
     ast.parse((ROOT/name).read_text(encoding='utf-8'),filename=name,feature_version=(3,11))  # CI runs Python 3.11: catches f-string backslash etc.
