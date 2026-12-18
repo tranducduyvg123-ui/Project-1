@@ -1,5 +1,5 @@
 """Các bước xử lý video: tải, nhận lời, dịch, lồng tiếng, render."""
-import asyncio, json, os, subprocess, sys, wave
+import asyncio, json, os, re, subprocess, sys, wave
 from pathlib import Path
 
 import numpy as np
@@ -71,10 +71,104 @@ def transcribe(path):
 
 
 # ---------- 3. Dịch ----------
-def translate(segs, target_code, log):
+def _gemini_generate(system, payload, max_tokens=4096):
+    """Gọi Gemini REST generateContent; khóa gửi qua header, không ghi log."""
+    import urllib.error, urllib.parse, urllib.request
+    key = os.environ.get('GEMINI_API_KEY', '')
+    if not key:
+        raise RuntimeError('Chưa nhập khóa API Gemini. Mở Cài đặt để nhập khóa.')
+    model = os.environ.get('GEMINI_MODEL', 'gemini-2.5-flash').strip()
+    if not re.fullmatch(r'[A-Za-z0-9._-]{3,80}', model):
+        raise RuntimeError('Tên mô hình Gemini không hợp lệ. Ví dụ đúng: gemini-2.5-flash')
+    url = ('https://generativelanguage.googleapis.com/v1beta/models/'
+           + urllib.parse.quote(model, safe='') + ':generateContent')
+    body = json.dumps({'systemInstruction': {'parts': [{'text': system}]},
+                       'contents': [{'role': 'user', 'parts': [{'text': payload}]}],
+                       'generationConfig': {'maxOutputTokens': max_tokens,
+                                            'responseMimeType': 'application/json'}}).encode('utf-8')
+    req = urllib.request.Request(url, data=body, method='POST',
+                                 headers={'Content-Type': 'application/json', 'x-goog-api-key': key})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            data = json.loads(r.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        if e.code in (400, 401, 403):
+            raise RuntimeError('Khóa Gemini không đúng, không có quyền, hoặc mô hình không khả dụng. Kiểm tra lại trong Cài đặt.')
+        if e.code == 404:
+            raise RuntimeError('Không tìm thấy mô hình Gemini này. Kiểm tra lại tên mô hình, ví dụ gemini-2.5-flash.')
+        if e.code == 429:
+            raise RuntimeError('Gemini đang giới hạn tần suất/hết hạn mức. Chờ một lúc rồi thử lại.')
+        raise RuntimeError(f'Gemini trả lỗi HTTP {e.code}. Thử lại sau.')
+    except Exception as e:
+        raise RuntimeError(f'Không kết nối được Gemini: {type(e).__name__}')
+    try:
+        return ''.join(part.get('text', '') for part in data['candidates'][0]['content']['parts'])
+    except Exception:
+        raise RuntimeError('Gemini không trả về nội dung dịch. Thử lại hoặc đổi mô hình.')
+
+
+# OpenAI-compatible: OpenAI / DeepSeek / OpenRouter / Custom (base URL + model + key)
+_COMPAT = {
+    'openai': ('https://api.openai.com/v1', 'OPENAI_API_KEY', 'OPENAI_MODEL', 'gpt-4o-mini', 'OpenAI'),
+    'deepseek': ('https://api.deepseek.com/v1', 'DEEPSEEK_API_KEY', 'DEEPSEEK_MODEL', 'deepseek-chat', 'DeepSeek'),
+    'openrouter': ('https://openrouter.ai/api/v1', 'OPENROUTER_API_KEY', 'OPENROUTER_MODEL', 'openai/gpt-4o-mini', 'OpenRouter'),
+    'custom': ('', 'CUSTOM_API_KEY', 'CUSTOM_MODEL', '', 'Custom'),
+}
+
+def _compat_generate(provider, system, payload, max_tokens=4096):
+    import urllib.error, urllib.request
+    base, key_env, model_env, default_model, label = _COMPAT[provider]
+    if provider == 'custom':
+        base = os.environ.get('CUSTOM_BASE_URL', '').strip().rstrip('/')
+        if not re.match(r'^https?://[^\s]+$', base):
+            raise RuntimeError('Base URL Custom chưa đúng. Ví dụ: https://api.example.com/v1')
+    key = os.environ.get(key_env, '')
+    if not key:
+        raise RuntimeError(f'Chưa nhập khóa API {label}. Mở Cài đặt để nhập khóa.')
+    model = os.environ.get(model_env, default_model).strip() or default_model
+    if not model or len(model) > 120 or any(ch.isspace() for ch in model):
+        raise RuntimeError(f'Tên mô hình {label} chưa đúng.')
+    body = json.dumps({'model': model, 'temperature': 0.2, 'max_tokens': max_tokens,
+                       'messages': [{'role': 'system', 'content': system},
+                                    {'role': 'user', 'content': payload}]}).encode('utf-8')
+    req = urllib.request.Request(base + '/chat/completions', data=body, method='POST',
+        headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            data = json.loads(r.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        if e.code in (400, 401, 403):
+            raise RuntimeError(f'Khóa {label} không đúng, không có quyền, hoặc mô hình không khả dụng.')
+        if e.code == 404:
+            raise RuntimeError(f'Không tìm thấy mô hình/địa chỉ {label}. Kiểm tra lại model và Base URL.')
+        if e.code == 429:
+            raise RuntimeError(f'{label} đang giới hạn tần suất/hết hạn mức. Chờ một lúc rồi thử lại.')
+        raise RuntimeError(f'{label} trả lỗi HTTP {e.code}. Thử lại sau.')
+    except Exception as e:
+        raise RuntimeError(f'Không kết nối được {label}: {type(e).__name__}')
+    try:
+        return data['choices'][0]['message']['content'] or ''
+    except Exception:
+        raise RuntimeError(f'{label} không trả về nội dung dịch. Thử lại hoặc đổi mô hình.')
+
+
+def provider_generate(system, payload, max_tokens=4096):
+    provider = os.environ.get('TRANSLATE_PROVIDER', 'anthropic')
+    if provider == 'gemini':
+        return _gemini_generate(system, payload, max_tokens)
+    if provider in _COMPAT:
+        return _compat_generate(provider, system, payload, max_tokens)
     import anthropic
-    client = anthropic.Anthropic()
-    model = os.environ.get('CLAUDE_MODEL', 'claude-sonnet-5-5')
+    if not os.environ.get('ANTHROPIC_API_KEY'):
+        raise RuntimeError('Chưa nhập khóa API Anthropic. Mở Cài đặt để nhập khóa.')
+    msg = anthropic.Anthropic().messages.create(
+        model=os.environ.get('CLAUDE_MODEL', 'claude-sonnet-5-5'), max_tokens=max_tokens,
+        system=system, messages=[{'role': 'user', 'content': payload}])
+    return ''.join(b.text for b in msg.content if b.type == 'text')
+
+
+
+def translate(segs, target_code, log):
     system = (
         f"Bạn là biên dịch phụ đề video. Dịch từng câu sang {LANG_NAMES[target_code]}. "
         "Đầu vào là mảng JSON gồm các phần tử {i, sec, t}: i là số thứ tự, sec là thời lượng giây, t là câu gốc. "
@@ -89,9 +183,7 @@ def translate(segs, target_code, log):
                               for i, s in enumerate(batch)], ensure_ascii=False)
         by = None
         for attempt in range(3):
-            msg = client.messages.create(model=model, max_tokens=4096, system=system,
-                                         messages=[{'role': 'user', 'content': payload}])
-            txt = ''.join(b.text for b in msg.content if b.type == 'text')
+            txt = provider_generate(system, payload)
             try:
                 arr = json.loads(txt[txt.index('['):txt.rindex(']') + 1])
                 cand = {int(x['i']): str(x['t']).strip() for x in arr}
