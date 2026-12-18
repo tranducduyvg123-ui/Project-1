@@ -5,7 +5,7 @@ from typing import List, Literal, Optional
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from . import __version__, paths, settings  # noqa: F401  (paths phải nạp trước các thư viện nặng)
 from . import jobs, pipeline as P
@@ -39,7 +39,11 @@ class Options(BaseModel):
     sub_position: Literal['bottom', 'top'] = 'bottom'
     sub_margin_v: int = Field(30, ge=0, le=200)
     # Che chữ/nội dung gốc
-    cover_mode: Literal['none', 'blur', 'black', 'noise_inpaint', 'ocr_bbox'] = 'none'
+    cover_mode: Literal['none', 'blur', 'ocr_bbox'] = 'none'
+    @field_validator('cover_mode', mode='before')
+    @classmethod
+    def _migrate_cover_mode(cls, v):
+        return 'blur' if v in ('black', 'noise_inpaint', 'noise') else v
     cover_region: Literal['bottom', 'top', 'custom'] = 'bottom'
     cover_y: int = Field(82, ge=0, le=95)
     cover_height: int = Field(15, ge=5, le=60)
