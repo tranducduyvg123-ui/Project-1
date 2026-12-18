@@ -48,6 +48,29 @@ VOICE_PROFILES = {
 VOICE_PROFILE_VOICES = {'en': {
  'female': {'natural':'en-US-JennyNeural','warm':'en-US-AriaNeural','energetic':'en-US-AriaNeural','calm':'en-US-MichelleNeural','cinematic':'en-US-MichelleNeural','news':'en-US-JennyNeural','youthful':'en-US-AriaNeural','mature':'en-US-MichelleNeural'},
  'male': {'natural':'en-US-GuyNeural','warm':'en-US-ChristopherNeural','energetic':'en-US-EricNeural','calm':'en-US-ChristopherNeural','cinematic':'en-US-ChristopherNeural','news':'en-US-GuyNeural','youthful':'en-US-EricNeural','mature':'en-US-ChristopherNeural'}}}
+VOICE_LOCALES={'vi':'vi-VN','en':'en-US','es':'es-ES','pt':'pt-BR','de':'de-DE','fr':'fr-FR','ja':'ja-JP','ko':'ko-KR','id':'id-ID','th':'th-TH','ro':'ro-RO'}
+def voice_catalog():
+    """Catalog giọng đã kiểm chứng theo ngôn ngữ/quốc gia đích."""
+    cat={}
+    for lang,(female,male) in VOICES.items():
+        cat[lang]={'locale':VOICE_LOCALES[lang],
+          'female':list(dict.fromkeys([female]+list(VOICE_FALLBACKS.get(lang,{}).get('female',())))),
+          'male':list(dict.fromkeys([male]+list(VOICE_FALLBACKS.get(lang,{}).get('male',()))))}
+    return cat
+def validate_voice_catalog():
+    cat=voice_catalog(); errors=[]
+    if set(cat)!=set(VOICE_LOCALES): errors.append('thiếu/thừa ngôn ngữ')
+    for lang,info in cat.items():
+        for gender in ('female','male'):
+            voices=info[gender]
+            if not voices: errors.append(f'{lang}/{gender} trống')
+            for v in voices:
+                if not v.startswith(info['locale']+'-'): errors.append(f'{v} không thuộc {info["locale"]}')
+        for gender,profiles in VOICE_PROFILE_VOICES.get(lang,{}).items():
+            for profile,v in profiles.items():
+                if not v.startswith(info['locale']+'-'): errors.append(f'profile {lang}/{gender}/{profile} sai ngôn ngữ: {v}')
+    if errors: raise ValueError('; '.join(errors))
+    return cat
 def voice_tuning(profile='natural', rate=None, pitch=None, volume=None):
     base=dict(VOICE_PROFILES.get(profile,VOICE_PROFILES['natural']))
     for k,v in [('rate',rate),('pitch',pitch),('volume',volume)]:
@@ -258,6 +281,9 @@ def _voice_candidates(lang, gender, preferred=None, profile='natural'):
     else:
         female, male = VOICES[lang]
         cand = [male, female] if gender == 'male' else [female, male]
+    if lang not in VOICES: raise ValueError(f'Ngôn ngữ giọng đọc không hỗ trợ: {lang}')
+    locale=VOICE_LOCALES[lang]
+    cand=[v for v in cand if v.startswith(locale+'-')]  # dự phòng cùng ngôn ngữ/quốc gia, không bao giờ giọng nước khác
     pv=(VOICE_PROFILE_VOICES.get(lang,{}).get(gender,{}).get(profile))
     if pv:
         cand=[pv]+[v for v in cand if v!=pv]
@@ -267,6 +293,9 @@ def _voice_candidates(lang, gender, preferred=None, profile='natural'):
 
 
 def _candidates_for_voice(voice):
+    for lang, info in voice_catalog().items():
+        if voice in info['female']+info['male']:
+            return _voice_candidates(lang, 'male' if voice in info['male'] and voice not in info['female'] else 'female', preferred=voice)
     for lang, pair in VOICES.items():
         if voice in pair:
             return _voice_candidates(lang, 'male' if voice == pair[1] else 'female', preferred=voice)
@@ -496,6 +525,10 @@ def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọ
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     cand = list(dict.fromkeys(voices)) if voices else _candidates_for_voice(voice)
+    if lang:
+        if lang not in VOICES: raise ValueError(f'Ngôn ngữ giọng đọc không hỗ trợ: {lang}')
+        cand=[v for v in cand if v.startswith(VOICE_LOCALES[lang]+'-')]
+        if not cand: raise ValueError(f'Không có giọng {VOICE_LOCALES[lang]} hợp lệ.')
     if _valid_audio(out):
         return cand[0]
     chunks = _tts_chunks(text)
@@ -773,6 +806,40 @@ def _has_audio(path):
         return False
 
 
+def music_audio_filter(o, dur, main_idx, music_idx):
+    o=normalize_render_options(o); dur=max(0.5,float(dur))
+    fi=min(o['music_fade_in'],dur/2); fo=min(o['music_fade_out'],dur/2)
+    main_src=f'{main_idx}:a:0' if main_idx is not None else '0:a:0'
+    chain=f"[{main_src}]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[maina]"
+    chain+=(f";[{music_idx}:a:0]atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,"
+            f"aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={o['music_volume']:.3f}")
+    if fi>0.05: chain+=f",afade=t=in:st=0:d={fi:.3f}"
+    if fo>0.05: chain+=f",afade=t=out:st={max(0.0,dur-fo):.3f}:d={fo:.3f}"
+    chain+='[mus]'
+    if o['music_ducking']:
+        chain+=(";[maina]asplit=2[main1][side];[mus][side]sidechaincompress=threshold=0.02:ratio=8:attack=20:release=300[duck];"
+                "[main1][duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]")
+    else:
+        chain+=';[maina][mus]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]'
+    return chain
+
+def run_unit_checks():
+    """Kiểm tra hồi quy không cần mạng: catalog giọng, tuning, nhạc, phụ đề/che chữ."""
+    validate_voice_catalog()
+    for lang in VOICES:
+        for gender in ('female','male'):
+            for profile in VOICE_PROFILES:
+                cand=_voice_candidates(lang,gender,profile=profile)
+                assert cand and all(v.startswith(VOICE_LOCALES[lang]+'-') for v in cand), (lang,gender,profile,cand)
+    assert voice_tuning('energetic',999,-999,None)=={'rate':50,'pitch':-50,'volume':10}
+    o=normalize_render_options({'music_enabled':True,'music_volume':9,'music_fade_in':99,'music_fade_out':-1,'music_file':'evil.mp3;rm','sub_font':'Bad','sub_color':'red','cover_mode':'bad','cover_y':999})
+    assert o['music_volume']==1 and o['music_fade_in']==15 and o['music_fade_out']==0 and o['music_file']==''
+    assert o['sub_font']=='Arial' and o['sub_color']=='#FFFFFF' and o['cover_mode']=='none' and o['cover_y']==82
+    f=music_audio_filter({'music_enabled':True,'music_volume':0.15,'music_fade_in':2,'music_fade_out':3,'music_ducking':True},10,1,2)
+    assert 'volume=0.150' in f and 'afade=t=in' in f and 'afade=t=out:st=7.000' in f and 'sidechaincompress' in f
+    assert 'FontName=Arial' in subtitle_style({'sub_font':'Arial','sub_size':24})
+    return f"{len(VOICES)} ngôn ngữ × 2 giới × {len(VOICE_PROFILES)} phong cách; nhạc/phụ đề/che chữ đạt"
+
 def render(job_dir, source_name, wav_name, srt_name, out_name, options=None):
     """Chạy ffmpeg trong thư mục job; options=None giữ nguyên hành vi cũ.
 
@@ -832,24 +899,7 @@ def render(job_dir, source_name, wav_name, srt_name, out_name, options=None):
         vmap, vcodec = '0:v:0', ['-c:v', 'copy']
     if music:
         dur = max(0.5, duration(Path(job_dir) / source_name))
-        fi = min(o['music_fade_in'], dur / 2)
-        fo = min(o['music_fade_out'], dur / 2)
-        main_src = f'{main_idx}:a:0' if main_idx is not None else '0:a:0'
-        achain = f"[{main_src}]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[maina]"
-        achain += (f";[{music_idx}:a:0]atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,"
-                   f"aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                   f"volume={o['music_volume']:.3f}")
-        if fi > 0.05:
-            achain += f",afade=t=in:st=0:d={fi:.3f}"
-        if fo > 0.05:
-            achain += f",afade=t=out:st={max(0.0, dur - fo):.3f}:d={fo:.3f}"
-        achain += '[mus]'
-        if o['music_ducking']:
-            achain += (";[maina]asplit=2[main1][side];"
-                       "[mus][side]sidechaincompress=threshold=0.02:ratio=8:attack=20:release=300[duck];"
-                       "[main1][duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]")
-        else:
-            achain += ';[maina][mus]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]'
+        achain = music_audio_filter(o, dur, main_idx, music_idx)
         chains.append(achain)
         amap, acodec = '[aout]', ['-c:a', 'aac', '-b:a', '160k']
     else:

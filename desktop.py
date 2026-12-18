@@ -112,6 +112,16 @@ def selftest():
         P.write_srt([{'start': 0.2, 'end': 1.8, 'text': 'Xin chào, thử phụ đề'}], d / 's.srt')
         P.render(d, 's.mp4', None, 's.srt', 'o.mp4')
         return f"{(d / 'o.mp4').stat().st_size} byte"
+    check('catalog giọng đúng ngôn ngữ + nhạc/phụ đề/che chữ', P.run_unit_checks)
+    def options_validation():
+        from app.main import Options
+        Options(voice_profile='cinematic', voice_rate=10)
+        for bad in ({'voice_profile':'bad'}, {'voice_rate':999}, {'music_volume':2}, {'cover_mode':'bad'}):
+            try: Options(**bad)
+            except Exception: continue
+            raise AssertionError(f'Options không chặn {bad}')
+        return 'voice/music/cover validation đạt'
+    check('kiểm tra cài đặt Options', options_validation)
     check('dựng thử video có phụ đề', render_demo)
 
     report = '\n'.join(lines) + '\n'
