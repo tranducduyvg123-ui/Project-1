@@ -1,5 +1,5 @@
 """Các bước xử lý video: tải, nhận lời, dịch, lồng tiếng, render."""
-import asyncio, json, os, re, subprocess, sys, wave
+import asyncio, hashlib, json, os, random, re, subprocess, sys, time, wave
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +20,22 @@ VOICES = {
     'th': ('th-TH-PremwadeeNeural', 'th-TH-NiwatNeural'),
     'ro': ('ro-RO-AlinaNeural', 'ro-RO-EmilNeural'),
 }
+# Giọng dự phòng khi giọng chính bị dịch vụ Edge TTS đóng kết nối (quá tải
+# từng giọng / giới hạn tần suất). Tiếng Việt chỉ có hai giọng HoaiMy (nữ) và
+# NamMinh (nam) nên dự phòng là giọng còn lại; các ngôn ngữ khác mặc định
+# cũng luân phiên nữ/nam trong VOICES, riêng tiếng Anh có thêm giọng cùng giới.
+VOICE_FALLBACKS = {
+    'vi': {'female': ('vi-VN-HoaiMyNeural', 'vi-VN-NamMinhNeural'),
+           'male': ('vi-VN-NamMinhNeural', 'vi-VN-HoaiMyNeural')},
+    'en': {'female': ('en-US-JennyNeural', 'en-US-AriaNeural', 'en-US-MichelleNeural', 'en-US-GuyNeural'),
+           'male': ('en-US-GuyNeural', 'en-US-ChristopherNeural', 'en-US-EricNeural', 'en-US-JennyNeural')},
+}
+# Edge TTS dễ đóng kết nối với đoạn quá dài và khi gọi dồn dập: chia nhỏ câu,
+# gọi tuần tự từng câu, nghỉ ngắn giữa các lần gọi và chờ giãn dần khi lỗi.
+TTS_CHUNK_CHARS = 220
+TTS_BASE_DELAY = 2.5   # giây; nhân đôi sau mỗi lần lỗi, cộng nhiễu ngẫu nhiên
+TTS_MAX_DELAY = 40.0
+TTS_PAUSE = 0.35       # nghỉ giữa hai lần gọi dịch vụ thành công
 LANG_NAMES = {
     'vi': 'tiếng Việt', 'en': 'English', 'es': 'Español', 'pt': 'Português', 'de': 'Deutsch',
     'fr': 'Français', 'ja': '日本語', 'ko': '한국어', 'id': 'Bahasa Indonesia', 'th': 'ภาษาไทย', 'ro': 'Română',
@@ -216,16 +232,198 @@ def write_srt(segs, path):
 
 
 # ---------- 5. Lồng tiếng ----------
-def synth(text, voice, out, tries=3):
-    import edge_tts
-    last = None
-    for _ in range(tries):
+def _voice_candidates(lang, gender, preferred=None):
+    """Danh sách giọng thử lần lượt: giọng đã chọn trước, rồi giọng dự phòng."""
+    gender = 'male' if gender == 'male' else 'female'
+    if lang in VOICE_FALLBACKS:
+        cand = list(VOICE_FALLBACKS[lang][gender])
+    else:
+        female, male = VOICES[lang]
+        cand = [male, female] if gender == 'male' else [female, male]
+    if preferred in cand:  # giọng vừa thành công được ưu tiên cho câu tiếp theo
+        cand = cand[cand.index(preferred):] + cand[:cand.index(preferred)]
+    return cand
+
+
+def _candidates_for_voice(voice):
+    for lang, pair in VOICES.items():
+        if voice in pair:
+            return _voice_candidates(lang, 'male' if voice == pair[1] else 'female', preferred=voice)
+    return [voice]
+
+
+def _valid_audio(path):
+    """File cache chỉ được dùng lại khi có nội dung và đọc được thời lượng."""
+    try:
+        p = Path(path)
+        return p.is_file() and p.stat().st_size >= 1024 and duration(p) > 0.1
+    except Exception:
+        return False
+
+
+def _tts_chunks(text, limit=TTS_CHUNK_CHARS):
+    """Chia câu dài thành đoạn ngắn theo dấu câu/mệnh đề/từ để TTS ổn định."""
+    text = re.sub(r'\s+', ' ', str(text or '')).strip()
+    if not text:
+        return []
+    if len(text) <= limit:
+        return [text]
+
+    def pack(pieces):
+        out, cur = [], ''
+        for piece in pieces:
+            piece = piece.strip()
+            if not piece:
+                continue
+            if len(piece) > limit:  # một từ/cụm không có khoảng trắng vẫn phải cắt cứng
+                if cur:
+                    out.append(cur); cur = ''
+                out += [piece[i:i + limit] for i in range(0, len(piece), limit)]
+            elif not cur:
+                cur = piece
+            elif len(cur) + 1 + len(piece) <= limit:
+                cur += ' ' + piece
+            else:
+                out.append(cur); cur = piece
+        if cur:
+            out.append(cur)
+        return out
+
+    sentences = re.split(r'(?<=[.!?…。！？])\s+', text)
+    pieces = []
+    for s in sentences:
+        if len(s) <= limit:
+            pieces.append(s)
+        else:  # câu quá dài: tách tiếp theo mệnh đề, rồi theo từ
+            for clause in re.split(r'(?<=[,;:，；：])\s*', s):
+                pieces += [clause] if len(clause) <= limit else pack(clause.split(' '))
+    return pack(pieces)
+
+
+def _env_float(name, default, lo, hi):
+    try:
+        return max(lo, min(hi, float(os.environ.get(name, default))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _tts_pause():
+    pause = _env_float('EDGE_TTS_PAUSE', TTS_PAUSE, 0.0, 3.0)
+    if pause:
+        time.sleep(pause * random.uniform(0.8, 1.3))
+
+
+def _synth_once(text, voice, out):
+    """Một lần gọi Edge TTS, ghi ra file tạm rồi mới thay file đích khi hợp lệ."""
+    import edge_tts, inspect
+    kwargs = {}
+    try:
+        params = inspect.signature(edge_tts.Communicate.__init__).parameters
+    except (TypeError, ValueError):
+        params = {}
+    # Tắt retry nội bộ của thư viện (nếu bản mới hỗ trợ) để vòng chờ giãn dần
+    # ở _synth_chunk điều tiết nhịp gọi, tránh dồn dập khi bị giới hạn IP.
+    if 'max_retries' in params:
+        kwargs['max_retries'] = 0
+    if 'retry_delay' in params:
+        kwargs['retry_delay'] = 0
+    tmp = out.with_name(out.name + '.part.mp3')
+    tmp.unlink(missing_ok=True)
+    timeout = _env_float('EDGE_TTS_TIMEOUT', 90.0, 30.0, 180.0)
+
+    async def save():
+        await edge_tts.Communicate(text, voice, **kwargs).save(str(tmp))
+
+    try:
+        asyncio.run(asyncio.wait_for(save(), timeout=timeout))
+        if not _valid_audio(tmp):
+            raise RuntimeError('dịch vụ không trả về âm thanh hợp lệ')
+        tmp.replace(out)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _synth_chunk(text, voices, out, tries, log, label):
+    """Thử lần lượt các giọng với thời gian chờ nhân đôi + nhiễu ngẫu nhiên."""
+    attempts = int(_env_float('EDGE_TTS_MAX_ATTEMPTS', tries, 1, 8))
+    base = _env_float('EDGE_TTS_BASE_DELAY', TTS_BASE_DELAY, 0.5, 15.0)
+    last, tried = None, []
+    for attempt in range(1, attempts + 1):
+        voice = voices[(attempt - 1) % len(voices)]
+        tried.append(voice)
         try:
-            asyncio.run(edge_tts.Communicate(text, voice).save(str(out)))
-            return
-        except Exception as e:  # mạng chập chờn
+            _synth_once(text, voice, out)
+            return voice
+        except Exception as e:  # đóng kết nối 1006, quá tải giọng, giới hạn IP...
             last = e
-    raise RuntimeError(f'Không tạo được giọng đọc: {last}')
+        if attempt < attempts:
+            delay = min(TTS_MAX_DELAY, base * (2 ** (attempt - 1))) * random.uniform(0.75, 1.35)
+            nxt = voices[attempt % len(voices)]
+            if log:
+                log(f'{label}: giọng {voice} bị dịch vụ đóng kết nối/lỗi tạm thời '
+                    f'(lần {attempt}/{attempts}), chờ {delay:.0f} giây rồi thử giọng {nxt}.')
+            time.sleep(delay)
+    detail = re.sub(r'\s+', ' ', str(last)).strip()[:260]
+    raise RuntimeError(
+        f'Không tạo được giọng đọc cho {label.lower()} sau {attempts} lần thử '
+        f'với các giọng {", ".join(dict.fromkeys(tried))}. Dịch vụ Edge TTS đang '
+        'đóng kết nối, có thể do giọng quá tải hoặc mạng/IP bị giới hạn tần suất. '
+        'Các câu đã tạo xong được giữ lại: chờ vài phút, tắt VPN/proxy hoặc đổi '
+        f'mạng rồi bấm Thử lại để chạy tiếp. Chi tiết: {detail}')
+
+
+def _concat_mp3(parts, out):
+    """Nối các đoạn mp3 của một câu dài thành một file, ghi qua file tạm."""
+    lst = out.with_name(out.name + '.concat.txt')
+    tmp = out.with_name(out.name + '.part.mp3')
+    lst.write_text(''.join("file '%s'\n" % str(p.resolve()).replace("'", "'\\''") for p in parts),
+                   encoding='utf-8')
+    try:
+        try:
+            run(['ffmpeg', '-y', '-v', 'error', '-f', 'concat', '-safe', '0',
+                 '-i', str(lst), '-c', 'copy', str(tmp)])
+        except RuntimeError:  # tham số mã hóa khác nhau giữa các đoạn: mã hóa lại
+            run(['ffmpeg', '-y', '-v', 'error', '-f', 'concat', '-safe', '0',
+                 '-i', str(lst), '-codec:a', 'libmp3lame', '-q:a', '4', str(tmp)])
+        if not _valid_audio(tmp):
+            raise RuntimeError('Không nối được các đoạn giọng đọc của câu dài.')
+        tmp.replace(out)
+    finally:
+        lst.unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
+
+
+def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọc'):
+    """Tạo giọng đọc cho một câu; dùng lại cache, chia đoạn dài, đổi giọng khi lỗi.
+
+    Trả về giọng đã tạo thành công để câu sau ưu tiên giọng đó (tránh quay lại
+    giọng đang quá tải và giữ giọng nhất quán). File `out` hợp lệ sẵn có được
+    dùng lại nguyên vẹn, nên bấm Thử lại sẽ chạy tiếp từ câu chưa xong.
+    """
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cand = list(dict.fromkeys(voices)) if voices else _candidates_for_voice(voice)
+    if _valid_audio(out):
+        return cand[0]
+    chunks = _tts_chunks(text)
+    if not chunks or not re.search(r'[^\W_]', text, re.UNICODE):
+        raise RuntimeError(f'{label} không có nội dung đọc được (chỉ có dấu câu/ký tự đặc biệt).')
+    if len(chunks) == 1:
+        used = _synth_chunk(chunks[0], cand, out, tries, log, label)
+        _tts_pause()
+        return used
+    parts, used = [], cand[0]
+    for idx, chunk in enumerate(chunks):
+        digest = hashlib.sha256(chunk.encode('utf-8')).hexdigest()[:12]
+        part = out.with_name(f'{out.stem}.part{idx + 1}-{digest}.mp3')
+        if not _valid_audio(part):  # đoạn đã xong từ lần chạy trước được giữ lại
+            rotated = cand[cand.index(used):] + cand[:cand.index(used)] if used in cand else cand
+            used = _synth_chunk(chunk, rotated, part, tries, log,
+                                 f'{label} (đoạn {idx + 1}/{len(chunks)})')
+            _tts_pause()
+        parts.append(part)
+    _concat_mp3(parts, out)
+    return used
 
 
 def decode(path, tempo=1.0, cwd=None):
@@ -251,10 +449,37 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         mix[:min(len(bg), len(mix))] += bg[:len(mix)]
     except RuntimeError:
         log('Video không có âm thanh gốc, chỉ dùng giọng đọc.')
-    voice = VOICES[lang][1 if gender == 'male' else 0]
+    # Gọi TTS tuần tự từng câu (không song song) để tránh bị giới hạn tần suất.
+    # Mỗi câu cache theo hash nội dung trong thư mục job và không bị xóa sau khi
+    # trộn, nên Thử lại chỉ tạo tiếp các câu chưa xong.
+    candidates = _voice_candidates(lang, gender)
+    cache_dir = work / 'tts_cache'
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    reused = 0
     for i, s in enumerate(segs):
-        clip = work / f'tts_{lang}_{i}.mp3'
-        synth(s['text'], voice, clip)
+        text = re.sub(r'\s+', ' ', str(s['text'] or '')).strip()
+        if not re.search(r'[^\W_]', text, re.UNICODE):
+            log(f'Lồng tiếng {i + 1}/{len(segs)} câu: bỏ qua câu chỉ có dấu câu.')
+            continue
+        digest = hashlib.sha256(f'tts-v2|{lang}|{gender}|{text}'.encode('utf-8')).hexdigest()[:16]
+        clip = cache_dir / f'tts_{lang}_{i:04d}_{digest}.mp3'
+        was_cached = _valid_audio(clip)
+        voice_file = clip.with_name(clip.name + '.voice')
+        if was_cached and voice_file.is_file():
+            # Câu cache tạo bằng giọng dự phòng thì các câu sau bám giọng đó,
+            # tránh đổi giọng giữa video khi chạy tiếp sau lỗi.
+            saved_voice = voice_file.read_text('utf-8').strip()
+            if saved_voice in candidates:
+                candidates = candidates[candidates.index(saved_voice):] + candidates[:candidates.index(saved_voice)]
+        used = synth(text, candidates[0], clip, voices=candidates, log=log,
+                     label=f'Lồng tiếng câu {i + 1}/{len(segs)}')
+        try:
+            voice_file.write_text(used, encoding='utf-8')
+        except OSError:
+            pass
+        if used in candidates:  # bám giọng vừa thành công cho các câu sau
+            candidates = candidates[candidates.index(used):] + candidates[:candidates.index(used)]
+        reused += 1 if was_cached else 0
         a = decode(clip)
         nxt = segs[i + 1]['start'] if i + 1 < len(segs) else total
         slot = max(0.5, nxt - s['start'])
@@ -264,9 +489,11 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         st = int(s['start'] * SR)
         end = min(st + len(a), len(mix))
         mix[st:end] += a[:end - st]
-        clip.unlink(missing_ok=True)
-        if i % 10 == 0:
-            log(f'Lồng tiếng {i + 1}/{len(segs)} câu')
+        log(f'Lồng tiếng {i + 1}/{len(segs)} câu'
+            + (' (dùng lại bản đã tạo trước đó)' if was_cached else ''))
+        tick()
+    if reused:
+        log(f'Đã dùng lại {reused}/{len(segs)} câu giọng đọc đã tạo từ lần chạy trước.')
     peak = float(np.abs(mix).max())
     if peak > 0.98:
         mix *= 0.98 / peak
