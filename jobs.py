@@ -1,5 +1,5 @@
 """Hàng đợi công việc: lưu trạng thái ra file và xử lý lần lượt từng video."""
-import copy, json, queue, re, shutil, threading, time, uuid
+import copy, hashlib, json, os, queue, re, shutil, threading, time, uuid
 from pathlib import Path
 
 from . import paths, settings, pipeline as P
@@ -85,6 +85,30 @@ class Store:
 store = Store()
 
 
+def _digest(obj):
+    return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
+
+
+def _cache_load(path, key):
+    """Đọc cache trong thư mục job; sai khóa/hỏng file thì coi như chưa có."""
+    try:
+        data = json.loads(Path(path).read_text('utf-8'))
+        return data['value'] if data.get('key') == key else None
+    except Exception:
+        return None
+
+
+def _cache_save(path, key, value):
+    """Lưu cache để Thử lại chạy tiếp; lỗi ghi cache không làm hỏng job."""
+    try:
+        path = Path(path)
+        tmp = path.with_suffix('.tmp')
+        tmp.write_text(json.dumps({'key': key, 'value': value}, ensure_ascii=False), encoding='utf-8')
+        tmp.replace(path)
+    except Exception:
+        pass
+
+
 def export_copy(src, title, lang):
     """Chép video thành phẩm ra thư mục của người dùng với tên dễ đọc."""
     out_dir = settings.output_dir()
@@ -118,16 +142,32 @@ def process(jid):
     store.update(jid, status='running', error=None, steps=steps, step=None, progress=0, outputs=[])
     try:
         if job['url']:
-            step('download'); log('Đang tải video...')
-            name, title = P.download(job['url'], d)
-            store.update(jid, title=title, file=name); done += 1
+            step('download')
+            existing = d / job['file'] if job.get('file') else None
+            if existing and existing.is_file() and existing.stat().st_size > 0:
+                name = job['file']  # Thử lại: dùng file đã tải xong, không tải lại
+                log('Dùng lại video đã tải từ lần chạy trước.')
+            else:
+                log('Đang tải video...')
+                name, title = P.download(job['url'], d)
+                store.update(jid, title=title, file=name)
+            done += 1
         else:
             name = job['file']
         source = d / name
 
-        step('transcribe'); log('Đang nhận dạng lời nói (lần đầu có thể mất thời gian tải mô hình)...')
-        segs, src_lang = P.transcribe(source)
-        log(f'Nhận được {len(segs)} câu, ngôn ngữ gốc: {src_lang}')
+        step('transcribe')
+        tkey = _digest({'file': name, 'size': source.stat().st_size,
+                        'whisper': os.environ.get('WHISPER_MODEL', 'small')})
+        cached = _cache_load(d / 'transcript-cache.json', tkey)
+        if cached and cached.get('segs') and cached.get('lang'):
+            segs, src_lang = cached['segs'], cached['lang']
+            log(f'Dùng lại kết quả nhận lời đã lưu: {len(segs)} câu, ngôn ngữ gốc: {src_lang}')
+        else:
+            log('Đang nhận dạng lời nói (lần đầu có thể mất thời gian tải mô hình)...')
+            segs, src_lang = P.transcribe(source)
+            _cache_save(d / 'transcript-cache.json', tkey, {'segs': segs, 'lang': src_lang})
+            log(f'Nhận được {len(segs)} câu, ngôn ngữ gốc: {src_lang}')
         done += 1
 
         outputs = []
@@ -137,8 +177,20 @@ def process(jid):
                 tr = segs
                 log(f'Ngôn ngữ gốc đã là {P.LANG_NAMES[lang]}, bỏ qua bước dịch.')
             else:
-                log(f'Đang dịch sang {P.LANG_NAMES[lang]}...')
-                tr = P.translate(segs, lang, log)
+                # Cache bản dịch theo nội dung gốc + nhà cung cấp/model: Thử lại
+                # sau lỗi lồng tiếng không dịch lại (vừa tốn API vừa đổi nội dung
+                # làm mất cache giọng đọc), đổi model dịch thì tự dịch mới.
+                model_key = '|'.join(os.environ.get(k, '') for k in (
+                    'TRANSLATE_PROVIDER', 'CLAUDE_MODEL', 'GEMINI_MODEL', 'OPENAI_MODEL',
+                    'DEEPSEEK_MODEL', 'OPENROUTER_MODEL', 'CUSTOM_MODEL', 'CUSTOM_BASE_URL'))
+                trkey = _digest({'segs': segs, 'lang': lang, 'models': model_key})
+                tr = _cache_load(d / f'translation-cache-{lang}.json', trkey)
+                if tr and len(tr) == len(segs):
+                    log(f'Dùng lại bản dịch {P.LANG_NAMES[lang]} đã lưu từ lần chạy trước.')
+                else:
+                    log(f'Đang dịch sang {P.LANG_NAMES[lang]}...')
+                    tr = P.translate(segs, lang, log)
+                    _cache_save(d / f'translation-cache-{lang}.json', trkey, tr)
             done += 1
 
             wav = None
