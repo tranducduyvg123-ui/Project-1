@@ -14,7 +14,7 @@ async function api(url, opts) {
   return j;
 }
 
-function toast(text,bad=false){const t=document.createElement('div');t.className='toast'+(bad?' bad':'');t.textContent=text;$('#toasts').append(t);setTimeout(()=>t.remove(),4500);}
+function toast(text,bad=false){const box=$('#toasts');while(box.children.length>=2)box.firstChild.remove();const t=document.createElement('div');t.className='toast'+(bad?' bad':'');t.textContent=text;box.append(t);setTimeout(()=>t.remove(),4500);}
 function fieldError(id,text){const e=$(id);if(e)e.textContent=text||'';}
 async function init() {
   const c = await api('/api/config');
@@ -130,7 +130,7 @@ $('#go').addEventListener('click', async () => {
     }
     $('#links').value = ''; linkState.clear(); selectedFiles.forEach(x=>URL.revokeObjectURL(x.url)); selectedFiles=[]; renderFiles();
     msg.className = 'small ok'; msg.textContent = `Đã thêm ${n} video vào hàng đợi.`; toast(`Đã thêm ${n} video vào hàng đợi.`);
-    poll();
+    poll(); setView('render');
   } catch (e) { msg.className = 'small bad'; msg.textContent = e.message; }
   btn.disabled = false;
 });
@@ -349,12 +349,24 @@ $('#voicePreviewBtn').addEventListener('click',async()=>{const m=$('#voicePrevie
  const a=$('#voicePreviewAudio');a.src=URL.createObjectURL(await r.blob());a.hidden=false;await a.play();m.textContent='Đang phát giọng mẫu.';}
  catch(e){m.textContent=e.message;}});
 
-// DeepSeek layout: topbar views, one-open accordions
+// Final demo layout: vertical nav, per-section panels, smooth no-overlap transitions
+let currentView='source'; const viewScroll={};
 function setView(v){
- document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===v));
- document.querySelectorAll('[data-panel-view]').forEach(el=>{el.hidden=!el.dataset.panelView.split(' ').includes(v);});
- if(v==='rendered'){queueFilter='done';document.querySelectorAll('[data-qfilter]').forEach(x=>x.classList.toggle('sel',x.dataset.qfilter==='done'));lastKey='';poll();}
- if(v==='settings')openSettings();
+ if(v==='settings'){openSettings();return;}
+ viewScroll[currentView]=window.scrollY; currentView=v; document.body.dataset.view=v;
+ document.querySelectorAll('[data-view]').forEach(b=>{const on=b.dataset.view===v;b.classList.toggle('active',on);if(b.hasAttribute('aria-pressed'))b.setAttribute('aria-pressed',on);});
+ document.querySelectorAll('[data-panel-view]').forEach(el=>{const show=el.dataset.panelView.split(' ').includes(v);el.hidden=!show;if(show){el.classList.remove('view-enter');void el.offsetWidth;el.classList.add('view-enter');}});
+ if(v==='rendered'||v==='render'){queueFilter=v==='rendered'?'done':'all';document.querySelectorAll('[data-qfilter]').forEach(x=>x.classList.toggle('sel',x.dataset.qfilter===queueFilter));$('#qTitle').textContent=v==='rendered'?'Đã render':'Hàng đợi';lastKey='';poll();}
+ requestAnimationFrame(()=>window.scrollTo({top:viewScroll[v]||0,behavior:'instant'}));
 }
 document.querySelectorAll('[data-view]').forEach(b=>b.addEventListener('click',()=>setView(b.dataset.view)));
-document.querySelectorAll('details.accordion').forEach(d=>d.addEventListener('toggle',()=>{if(d.open)document.querySelectorAll('details.accordion').forEach(x=>{if(x!==d)x.open=false;});}));
+// One-open accordions without viewport jump: restore the clicked summary position
+document.querySelectorAll('details.accordion>summary').forEach(sum=>sum.addEventListener('click',e=>{
+ const d=sum.parentElement; if(d.open)return;
+ e.preventDefault(); const before=sum.getBoundingClientRect().top;
+ document.querySelectorAll('details.accordion').forEach(x=>{if(x!==d)x.open=false;});
+ d.open=true;
+ requestAnimationFrame(()=>{const delta=sum.getBoundingClientRect().top-before;if(delta)window.scrollBy(0,delta);});
+}));
+$('#ctaDetails').addEventListener('click',()=>{const d=$('#ctaDetail'),on=d.hidden;d.hidden=!on;$('#ctaDetails').setAttribute('aria-expanded',on);});
+setView('source');

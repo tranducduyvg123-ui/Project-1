@@ -18,4 +18,14 @@ for needle in ("'vdt_app.pipeline'","forced vdt_app.pipeline","missing in PYZ"):
 assert "os.path.join(PKG,'pipeline.py')]" not in spec, 'pipeline must not be an Analysis script'
 for name in ('index.html','app.js','style.css','icon.ico'):
     assert (ROOT/name).is_file(), f'missing {name}'
+html=(ROOT/'index.html').read_text(encoding='utf-8')
+nav=[html.index(f'data-view="{v}"') for v in ('source','rendered','render','style','settings')]
+assert nav==sorted(nav) and 'class="sidenav"' in html and 'class="topnav"' not in html, 'vertical nav order changed'
+assert 'data-panel-view="source"' in html and 'id="ctaDetails"' in html and 'id="coverOpacity"' in html
+js=(ROOT/'app.js').read_text(encoding='utf-8')
+for needle in ("function setView(v)","viewScroll","getBoundingClientRect().top-before","setView('render')"):
+    assert needle in js, f'UI guard lost: {needle}'
+css=(ROOT/'style.css').read_text(encoding='utf-8')
+for needle in ('.sidenav{position:sticky','.stylegrid{','.previewwrap{position:sticky','.ctabar{position:sticky','prefers-reduced-motion'):
+    assert needle in css, f'CSS guard lost: {needle}'
 print('ci_check OK')

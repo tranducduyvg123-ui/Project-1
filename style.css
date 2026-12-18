@@ -205,3 +205,66 @@ details.accordion summary{cursor:pointer;font-weight:700}.ctabar{position:sticky
 .vmeta{flex:1;min-width:0;display:grid;gap:3px}.vmeta b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}.vmeta small{color:var(--muted)}
 .vcheck{display:grid;justify-items:center;gap:2px;font-size:11px}.vcheck input{width:18px;height:18px;accent-color:#2dd4bf}.vpreview{text-decoration:none}
 @media(max-width:640px){.vthumb{width:84px;height:48px}}
+
+/* ===== Final demo sync: vertical nav, per-section, no overlap ===== */
+:root{--header-h:64px}
+[hidden]{display:none!important}
+html{scroll-padding-top:calc(var(--header-h) + 12px)}
+body{overflow-x:hidden}
+header{height:var(--header-h);min-height:var(--header-h);padding:8px 16px;flex-wrap:nowrap;overflow:hidden}
+header .brand{flex:none;min-width:0} header h1{white-space:nowrap}
+#summary{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:center;margin:0}
+.settingsbtn{flex:none;white-space:nowrap}
+.shell{display:grid;grid-template-columns:208px minmax(0,1fr);align-items:start}
+.sidenav{position:sticky;top:var(--header-h);height:calc(100vh - var(--header-h));display:flex;flex-direction:column;gap:6px;padding:14px 10px;background:#101722;border-right:1px solid var(--line);overflow-y:auto;z-index:10}
+.sidenav button{width:100%;text-align:left;background:transparent;color:var(--muted);border:1px solid transparent;border-radius:10px;padding:11px 12px;cursor:pointer;font:inherit;line-height:1.35;overflow-wrap:anywhere;transition:background .18s ease,color .18s ease,border-color .18s ease}
+.sidenav button:hover{color:var(--ink);background:rgba(255,255,255,.05)}
+.sidenav button.active{background:rgba(45,212,191,.16);color:var(--accent);border-color:rgba(45,212,191,.45);font-weight:700}
+main{min-width:0;max-width:none;padding:16px 16px 40px}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:14px;align-items:start}
+.leftcol{grid-column:1/-1;min-width:0}
+.add,.stylebox{max-width:1020px;margin-inline:auto}
+body[data-view="rendered"] .queuepanel{grid-column:1/-1}
+body[data-view="rendered"] .qfilters,body[data-view="rendered"] #retryFailed,body[data-view="rendered"] #clearAll{display:none}
+.queuepanel{position:sticky;top:calc(var(--header-h) + 12px);max-height:calc(100vh - var(--header-h) - 24px);overflow:auto;min-width:0}
+.topup{position:sticky;top:calc(var(--header-h) + 12px);max-height:calc(100vh - var(--header-h) - 24px);overflow:auto;min-width:0}
+@keyframes viewEnter{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.view-enter{animation:viewEnter .18s ease}
+#toasts{top:calc(var(--header-h) + 10px);pointer-events:none;max-width:min(360px,calc(100vw - 24px))}
+.toast{pointer-events:none;overflow-wrap:anywhere}
+/* Slim CTA: one row, detail expands inside the bar, never floats over controls */
+.ctabar{position:sticky;bottom:10px;z-index:15;max-width:1020px;margin:12px auto 0;padding:8px 10px;border-radius:12px}
+.ctabar .submit{display:flex;gap:8px;align-items:center;margin:0;flex-wrap:nowrap}
+.ctabar #msg{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ctabar .primary.big{flex:none;width:auto;min-width:210px;height:42px;padding:8px 18px;font-size:15px}
+#ctaDetail{border-bottom:1px solid var(--line);padding:2px 2px 8px;margin-bottom:8px}
+#ctaDetail p{margin:3px 0;overflow-wrap:anywhere}
+/* Sticky preview beside style controls */
+.stylegrid{display:grid;grid-template-columns:minmax(300px,420px) minmax(0,1fr);gap:16px;align-items:start}
+.previewwrap{position:sticky;top:calc(var(--header-h) + 12px);z-index:5;background:var(--surface);padding-bottom:4px;min-width:0}
+.preview{width:100%;max-width:none;margin:8px 0}
+.stylecontrols{min-width:0}
+details.accordion>summary{padding:6px 2px;scroll-margin-top:calc(var(--header-h) + 12px)}
+button,input,select,textarea{max-width:100%}
+.job .top,.qhead,.qtools,.qfilters{flex-wrap:wrap}
+dialog{max-height:calc(100vh - 32px);overflow:auto}
+@media(max-width:1180px){.layout{grid-template-columns:minmax(0,1fr) 280px}}
+@media(max-width:900px){
+ .layout{grid-template-columns:minmax(0,1fr)}
+ .queuepanel,.topup{position:static;max-height:none}
+ .stylegrid{grid-template-columns:minmax(0,1fr)}
+ .preview{width:min(100%,calc(34vh * 16 / 9));margin-inline:auto}
+}
+@media(max-width:760px){
+ .shell{grid-template-columns:92px minmax(0,1fr)}
+ .sidenav{padding:10px 6px}.sidenav button{font-size:12.5px;padding:9px 7px}
+ .tagline,#summary{display:none} main{padding:10px 10px 32px}
+ .ctabar .primary.big{min-width:0;flex:1;padding-inline:10px}
+ .ctabar #msg{display:none}
+ header{padding-inline:10px}.settingsbtn{padding:8px 10px}
+}
+@media(prefers-reduced-motion:reduce){
+ .view-enter{animation:none}
+ .sidenav button,.pfill,.track i{transition:none}
+ html{scroll-behavior:auto}
+}
