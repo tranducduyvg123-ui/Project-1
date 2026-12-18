@@ -194,3 +194,7 @@ details.accordion summary{cursor:pointer;font-weight:700}.ctabar{position:sticky
 .preview{max-height:42vh}.stylebox .grid{grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}
 @media(max-width:1180px){.layout{grid-template-columns:minmax(0,1.3fr) minmax(320px,.9fr)}.queuepanel{position:static;max-height:none}}
 @media(max-width:760px){.layout{grid-template-columns:1fr}main{padding:8px}}
+
+/* High-contrast log */
+.logpanel,#activityLog{background:#070b12!important;color:#e6edf3!important;border:1px solid #334155;border-radius:12px;padding:10px;font-family:Consolas,'Cascadia Mono',monospace;font-size:12.5px;line-height:1.55;max-height:220px;overflow:auto}
+.logline{display:block;white-space:pre-wrap;word-break:break-word;color:#dbeafe}.logline.ok{color:#6ee7b7}.logline.warn{color:#fcd34d}.logline.err{color:#fda4af;font-weight:700}
