@@ -119,23 +119,20 @@
           <div class="covercards" role="radiogroup" aria-label="Kiểu che">
             <button type="button" data-cover="none"><strong>Không che</strong><span>Giữ nguyên text gốc.</span></button>
             <button type="button" data-cover="blur"><strong>Làm mờ (blur)</strong><span>Mờ cả dải đã chọn, vẫn thấy vệt mờ.</span></button>
-            <button type="button" data-cover="black"><strong>Hộp đen</strong><span>Phủ hộp tối cả dải, kém tự nhiên nhất.</span></button>
-            <button type="button" data-cover="noise_inpaint"><strong>Che nhiễu / inpaint <em>MỚI</em></strong><span>Lấp nền xung quanh + hạt nhiễu, mềm mép — như không che.</span></button>
-            <button type="button" data-cover="ocr_bbox" class="wide"><strong>OCR tự dò chữ gốc — che đúng bbox <em>MỚI</em></strong><span>Tự dò từng dòng chữ gốc, chỉ che đúng khung chữ đó — không che cả dải.</span></button>
+            <button type="button" data-cover="ocr_bbox" class="wide"><strong>OCR cao cấp tự dò chữ — làm mờ đúng bbox</strong><span>Tự dò từng dòng chữ gốc, chỉ che đúng khung chữ đó — không che cả dải.</span></button>
           </div>
           <div class="grid">
-            <label class="sr">Cách che <select id="coverMode"><option value="none">Không che</option><option value="noise_inpaint">Che nhiễu / inpaint tự nhiên</option><option value="ocr_bbox">OCR tự dò chữ (chỉ che chỗ chữ)</option><option value="blur" selected>Làm mờ (blur)</option><option value="black">Hộp đen</option></select></label>
+            <label class="sr">Cách che <select id="coverMode"><option value="none">Không che</option><option value="ocr_bbox">OCR tự dò chữ (chỉ che chỗ chữ)</option><option value="blur" selected>Làm mờ (blur)</option></select></label>
             <label>Vùng che <select id="coverRegion"><option value="bottom">Dưới cùng</option><option value="top">Trên cùng</option><option value="custom">Tùy chỉnh</option></select></label>
-            <label>Độ mạnh che nhiễu <span><input id="coverStrength" type="range" min="0" max="100" value="60"> <output id="coverStrengthOut">60%</output></span></label>
+            <label>Độ mạnh làm mờ OCR <span><input id="coverStrength" type="range" min="0" max="100" value="60"> <output id="coverStrengthOut">60%</output></span></label>
             <label>Độ nhạy OCR <span><input id="coverSensitivity" type="range" min="0" max="100" value="70"> <output id="coverSensitivityOut">70%</output></span></label>
           </div>
           <details class="advanced"><summary>Nâng cao</summary><div class="grid">
             <label>Vị trí Y tùy chỉnh (%) <span><input id="coverY" type="range" min="0" max="95" value="82"> <output id="coverYOut">82%</output></span></label>
             <label>Chiều cao vùng (%) <span><input id="coverHeight" type="range" min="4" max="50" value="18"> <output id="coverHeightOut">18%</output></span></label>
-            <label>Độ đục hộp đen <span><input id="coverOpacity" type="range" min="0" max="100" value="85"> <output id="coverOpacityOut">85%</output></span></label>
             <label>Độ mạnh blur <span><input id="coverBlur" type="range" min="1" max="50" value="20"> <output id="coverBlurOut">20</output></span></label>
           </div></details>
-          <p class="small muted">Che nhiễu tự nhiên hơn hộp đen; OCR chỉ che đúng hộp chữ, không dò thấy sẽ lùi về che nhiễu theo vùng.</p>
+          <p class="small muted">Chỉ còn làm mờ vùng thủ công và OCR cao cấp tự dò chữ; OCR không dò thấy sẽ lùi về làm mờ vùng.</p>
         </div>
         <div class="tabpanel" data-panel="preview" hidden>
           <label class="check"><input id="safeZoneToggle" type="checkbox"> Hiện khung vùng an toàn Shorts/Reels/TikTok</label><p class="small muted">Preset nhanh (áp dụng rồi tự mở tab tương ứng)</p>
@@ -144,7 +141,6 @@
             <button type="button" class="ghost" data-preset="yellow">Chữ vàng viền đen</button>
             <button type="button" class="ghost" data-preset="box">Hộp nền đen</button>
             <button type="button" class="ghost" data-preset="blur">Che mờ đáy + phụ đề</button>
-            <button type="button" class="ghost" data-preset="noise">Che nhiễu tự nhiên</button>
             <button type="button" class="ghost" data-preset="ocr">OCR tự dò bbox</button>
           </div>
           <div class="summarybox"><strong>Cấu hình sẽ áp dụng cho tác vụ mới</strong><p id="configSummary" class="small"></p></div>
