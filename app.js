@@ -292,14 +292,12 @@ function updatePreview() {
   if (o.cover_region === 'top') { y = 0; h = 15; }
   cov.style.display = o.cover_mode === 'none' ? 'none' : 'block';
   cov.style.top = y + '%'; cov.style.height = Math.min(h, 100 - y) + '%';
-  cov.style.background = o.cover_mode === 'black' ? `rgba(0,0,0,${o.cover_opacity})`
-    : o.cover_mode === 'noise_inpaint' ? 'repeating-conic-gradient(rgba(255,255,255,.35) 0 .0001turn, rgba(0,0,0,.18) .0002turn)'
-    : o.cover_mode === 'ocr_bbox' ? 'rgba(255,230,0,.18)' : 'rgba(255,255,255,.25)';
+  cov.style.background = o.cover_mode === 'ocr_bbox' ? 'rgba(255,230,0,.18)' : 'rgba(255,255,255,.25)';
   cov.style.border = o.cover_mode === 'ocr_bbox' ? '2px dashed #ffe600' : 'none';
-  cov.style.backdropFilter = (o.cover_mode === 'blur' || o.cover_mode === 'noise_inpaint' || o.cover_mode === 'ocr_bbox')
+  cov.style.backdropFilter = (o.cover_mode === 'blur' || o.cover_mode === 'ocr_bbox')
     ? `blur(${Math.min(o.cover_mode === 'blur' ? o.cover_blur : o.cover_strength / 4, 24)}px)` : 'none';
   $('#ocrBoxes').hidden=o.cover_mode!=='ocr_bbox';
-  const names={none:'không che',blur:'làm mờ',black:'hộp đen',noise_inpaint:'che nhiễu / inpaint',ocr_bbox:'OCR tự dò bbox'};
+  const names={none:'không che',blur:'làm mờ vùng thủ công',ocr_bbox:'OCR cao cấp tự dò chữ'};
   $('#previewState').textContent='Đang xem: che text gốc = '+names[o.cover_mode];
   $('#configSummary').textContent=`Phụ đề: ${o.sub_font} ${o.sub_size}px${o.sub_bold?' đậm':''}, chữ ${o.sub_color.toUpperCase()}, viền ${o.sub_outline_color.toUpperCase()} ${o.sub_outline}px, ${o.sub_box?'có hộp nền':'không hộp nền'}, ${o.sub_position==='top'?'trên':'dưới'}. Che text gốc: ${names[o.cover_mode]}${o.cover_mode==='ocr_bbox'?' (độ nhạy '+o.cover_sensitivity+'%)':''}.`;
 }
@@ -320,7 +318,6 @@ const PRESETS={old:{subSize:16,subColor:'#ffffff',subOutline:1.5,subBold:false,s
 yellow:{subSize:26,subColor:'#ffe600',subOutline:2.5,subBold:true,subBox:false,coverMode:'none'},
 box:{subSize:24,subColor:'#ffffff',subOutline:0,subBold:true,subBox:true,subBoxOpacity:65,coverMode:'none'},
 blur:{subSize:24,subBold:true,coverMode:'blur',coverRegion:'bottom',coverHeight:18},
-noise:{subSize:24,subBold:true,coverMode:'noise_inpaint',coverRegion:'bottom',coverHeight:18,coverStrength:75},
 ocr:{subSize:24,subBold:true,coverMode:'ocr_bbox',coverSensitivity:70}};
 document.addEventListener('click',e=>{const b=e.target.closest('[data-preset]');if(!b)return;const pr=PRESETS[b.dataset.preset];
  Object.entries(pr).forEach(([k,v])=>{const el=$('#'+k);if(!el)return;if(el.type==='checkbox')el.checked=v;else el.value=v;});
