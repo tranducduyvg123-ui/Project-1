@@ -32,12 +32,14 @@ class Options(BaseModel):
     sub_position: Literal['bottom', 'top'] = 'bottom'
     sub_margin_v: int = Field(30, ge=0, le=200)
     # Che chữ/nội dung gốc
-    cover_mode: Literal['none', 'blur', 'black'] = 'none'
+    cover_mode: Literal['none', 'blur', 'black', 'noise_inpaint', 'ocr_bbox'] = 'none'
     cover_region: Literal['bottom', 'top', 'custom'] = 'bottom'
     cover_y: int = Field(82, ge=0, le=95)
     cover_height: int = Field(15, ge=5, le=60)
     cover_opacity: float = Field(0.85, ge=0, le=1)
     cover_blur: int = Field(20, ge=1, le=50)
+    cover_strength: int = Field(60, ge=0, le=100)
+    cover_sensitivity: int = Field(50, ge=0, le=100)
 
 
 def check(o: Options):
