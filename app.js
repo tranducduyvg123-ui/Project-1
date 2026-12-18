@@ -155,7 +155,7 @@ function card(j) {
     ${j.steps.length ? track(j) : ''}<div class="pbar"><div class="pfill ${j.status}" style="width:${j.progress||0}%"></div></div>
     ${j.error ? `<p class="small bad">${esc(j.error)}</p>` : ''}
     ${outs ? `<div class="outs">${outs}</div>` : ''}
-    <details data-id="${j.id}"${open.has(j.id) ? ' open' : ''}><summary>Nhật ký</summary><pre>${esc(j.log.join('\n'))}</pre></details>
+    <details data-id="${j.id}"${open.has(j.id) ? ' open' : ''}><summary>Nhật ký</summary><pre class="logpanel">${j.log.map(line=>`<span class="logline ${/lỗi|thất bại|không/i.test(line)?'err':/hoàn thành|đã lưu|đã dùng/i.test(line)?'ok':/cảnh báo|dự phòng|tự xuất lại/i.test(line)?'warn':'info'}">${esc(line)}</span>`).join('')}</pre></details>
   </article>`;
 }
 
@@ -179,7 +179,7 @@ async function poll() {
   const logs=jobs.flatMap(j=>j.log.slice(-3).map(x=>esc(j.title)+': '+esc(x))).slice(-3);
   $('#activityLog').innerHTML=logs.length?logs.join('<br>'):'Chưa có hoạt động.';
   const shown = queueFilter==='all' ? jobs : jobs.filter(j=>j.status===queueFilter);
-  $('#jobs').innerHTML = shown.length ? shown.map(card).join('') : jobs.length ? '<div class="empty"><strong>Không có mục nào ở bộ lọc này</strong><p>Chọn Tất cả để xem toàn bộ hàng đợi.</p></div>' : '<div class="empty"><div class="emptyicon">▷</div><strong>Hàng đợi đang trống</strong><p>Dán link hoặc chọn file ở cột trái, chọn ngôn ngữ rồi thêm vào hàng đợi.</p></div>';
+  $('#jobs').innerHTML = shown.length ? shown.map(card).join('') : jobs.length ? '<div class="empty"><strong>Không có mục nào ở bộ lọc này</strong></div>' : '<div class="empty"><strong>Hàng đợi đang trống</strong><p>Dán link hoặc chọn file, chọn ngôn ngữ rồi thêm vào hàng đợi.</p></div>'; document.querySelectorAll('.logpanel').forEach(el=>el.scrollTop=el.scrollHeight);
 }
 
 /* ---------- Cài đặt ---------- */
