@@ -33,8 +33,8 @@ VOICE_FALLBACKS = {
 # Edge TTS dễ đóng kết nối với đoạn quá dài và khi gọi dồn dập: chia nhỏ câu,
 # gọi tuần tự từng câu, nghỉ ngắn giữa các lần gọi và chờ giãn dần khi lỗi.
 TTS_CHUNK_CHARS = 220
-TTS_BASE_DELAY = 2.5   # giây; nhân đôi sau mỗi lần lỗi, cộng nhiễu ngẫu nhiên
-TTS_MAX_DELAY = 40.0
+TTS_BASE_DELAY = 0.8   # giây; nhân đôi sau mỗi lần lỗi, cộng nhiễu ngẫu nhiên
+TTS_MAX_DELAY = 3.0
 TTS_PAUSE = 0.35       # nghỉ giữa hai lần gọi dịch vụ thành công
 # Dự phòng khi Edge TTS đóng kết nối bền bỉ (vd giọng ro-RO): gTTS (Google
 # Translate TTS, nhẹ, không cần khóa) hỗ trợ mọi ngôn ngữ trong VOICES.
@@ -452,7 +452,7 @@ def _gtts_chunk(text, lang, out, log, label):
         except Exception as e:
             last = e
             if attempt < attempts:
-                delay = min(20.0, 2.0 * (2 ** (attempt - 1))) * random.uniform(0.75, 1.35)
+                delay = min(3.0, 0.8 * (2 ** (attempt - 1))) * random.uniform(0.75, 1.35)
                 if log:
                     log(f'{label}: gTTS dự phòng lỗi (lần {attempt}/{attempts}), chờ {delay:.0f} giây rồi thử lại.')
                 time.sleep(delay)
@@ -464,7 +464,7 @@ def _gtts_chunk(text, lang, out, log, label):
 
 def _synth_chunk(text, voices, out, tries, log, label, lang=None, prefer_gtts=False, tuning=None):
     """Thử lần lượt các giọng với thời gian chờ nhân đôi + nhiễu ngẫu nhiên."""
-    attempts = int(_env_float('EDGE_TTS_MAX_ATTEMPTS', tries, 1, 8))
+    attempts = int(_env_float('EDGE_TTS_MAX_ATTEMPTS', min(tries, 2), 1, 8))  # 2 failures -> gTTS, no long per-sentence stall
     base = _env_float('EDGE_TTS_BASE_DELAY', TTS_BASE_DELAY, 0.5, 15.0)
     lang = lang or _lang_for_voices(voices)
     if prefer_gtts and lang:  # Edge đã hỏng bền bỉ ở câu trước: khỏi chờ 5 lần/câu
@@ -487,7 +487,8 @@ def _synth_chunk(text, voices, out, tries, log, label, lang=None, prefer_gtts=Fa
                 log(f'{label}: giọng {voice} bị dịch vụ đóng kết nối/lỗi tạm thời '
                     f'(lần {attempt}/{attempts}), chờ {delay:.0f} giây rồi thử giọng {nxt}.')
             time.sleep(delay)
-    if lang:  # Edge hết lượt: chuyển gTTS thay vì hỏng cả job
+    if lang:  # Edge failed twice: switch now and caller keeps gTTS sticky for job
+        if log: log(f'{label}: Edge TTS lỗi {attempts} lần, chuyển sang gTTS dự phòng cho cả job.')
         used = _gtts_chunk(text, lang, out, log, label)
         if used:
             return used
