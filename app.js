@@ -14,6 +14,8 @@ async function api(url, opts) {
   return j;
 }
 
+function toast(text,bad=false){const t=document.createElement('div');t.className='toast'+(bad?' bad':'');t.textContent=text;$('#toasts').append(t);setTimeout(()=>t.remove(),4500);}
+function fieldError(id,text){const e=$(id);if(e)e.textContent=text||'';}
 async function init() {
   const c = await api('/api/config');
   c.langs.forEach(l => { langNames[l.code] = l.name; });
@@ -88,11 +90,11 @@ $('#go').addEventListener('click', async () => {
   const urls = $('#links').value.split('\n').map(s => s.trim()).filter(Boolean);
   const files = selectedFiles;
   msg.className = 'small'; msg.textContent = '';
-  if (!urls.length && !files.length) { msg.className = 'small bad'; msg.textContent = 'Chưa có video nào. Hãy dán ít nhất một link (mỗi dòng một link) hoặc chọn file video từ máy.'; return; }
-  if (!options().langs.length) { msg.className='small bad'; msg.textContent='Hãy chọn ít nhất một ngôn ngữ đầu ra.'; return; }
+  fieldError('#linkError','');fieldError('#langError','');fieldError('#musicError',''); if (!urls.length && !files.length) { fieldError('#linkError','Hãy dán ít nhất một link hoặc chọn file video.'); $('#links').focus(); toast('Chưa có video nguồn.',true); return; }
+  if (!options().langs.length) { fieldError('#langError','Hãy chọn ít nhất một ngôn ngữ đầu ra.'); toast('Chưa chọn ngôn ngữ đầu ra.',true); return; }
   if (!$('#dub').checked && !$('#subs').checked) { msg.className='small bad'; msg.textContent='Hãy bật ít nhất một trong hai: Lồng tiếng AI hoặc Gắn phụ đề.'; return; }
   if ($('#musicEnabled').checked && !$('#musicFile').files.length && !window._musicId) {
-    msg.className = 'small bad'; msg.textContent = 'Đã bật nhạc nền nhưng chưa chọn file nhạc.'; return;
+    fieldError('#musicError','Đã bật nhạc nền nhưng chưa chọn file nhạc.'); toast('Chưa chọn file nhạc nền.',true); return;
   }
   btn.disabled = true;
   try {
@@ -109,7 +111,7 @@ $('#go').addEventListener('click', async () => {
       n += (await api('/api/upload', { method: 'POST', body: fd })).ids.length;
     }
     $('#links').value = ''; selectedFiles=[]; renderFiles();
-    msg.className = 'small ok'; msg.textContent = `Đã thêm ${n} video vào hàng đợi.`;
+    msg.className = 'small ok'; msg.textContent = `Đã thêm ${n} video vào hàng đợi.`; toast(`Đã thêm ${n} video vào hàng đợi.`);
     poll();
   } catch (e) { msg.className = 'small bad'; msg.textContent = e.message; }
   btn.disabled = false;
@@ -135,10 +137,10 @@ function track(j) {
   const cls = k => j.status === 'done' ? 'done'
     : j.status === 'error' ? (idx >= 0 ? (k < idx ? 'done' : k === idx ? 'fail' : '') : '')
     : j.status === 'running' ? (k < idx ? 'done' : k === idx ? 'now' : '') : '';
-  return `<div class="track" aria-hidden="true">${j.steps.map((_, k) => `<div class="${cls(k)}"></div>`).join('')}</div>
-    <div class="labels">${j.steps.map((s, k) => `<span class="${cls(k)}">${STEP[s]}</span>`).join('')}</div>`;
+  return `<div class="track">${j.steps.map((s,k)=>`<div class="${cls(k)}"><i style="width:${j.status==='done'||k<idx?100:k===idx?(j.stage_progress||0):0}%"></i></div>`).join('')}</div><div class="labels">${j.steps.map((s,k)=>`<span class="${cls(k)}">${STEP[s]}<b>${j.status==='done'||k<idx?'100%':k===idx?Math.round(j.stage_progress||0)+'%':'0%'}</b></span>`).join('')}</div>`;
 }
 
+function fmtEta(sec){sec=Math.max(0,Math.round(sec));return sec<60?sec+' giây':Math.floor(sec/60)+' phút '+(sec%60)+' giây';}
 function card(j) {
   const status = { queued: 'Đang chờ', running: 'Đang xử lý', done: 'Hoàn thành', error: 'Lỗi' }[j.status];
   const stCls = j.status === 'error' ? 'bad' : j.status === 'done' ? 'ok' : 'muted';
@@ -147,7 +149,7 @@ function card(j) {
       <button class="ghost" data-act="open" data-id="${j.id}" data-name="${esc(o.name)}">Mở video</button>
       <button class="ghost" data-act="reveal" data-id="${j.id}" data-name="${esc(o.name)}">Hiện trong thư mục</button></span>`).join('');
   return `<article class="job">
-    <div class="top"><div><div class="title">${esc(j.title)}</div><span class="badge st-${j.status}">${status}</span> <span class="small muted">${j.progress||0}%</span></div>
+    <div class="top"><div><div class="title">${esc(j.title)}</div><span class="badge st-${j.status}">${status}</span> <span class="progressnum">${Math.round(j.progress||0)}%</span>${j.status==='running'&&j.step?`<span class="small muted"> · ${STEP[j.step]} ${Math.round(j.stage_progress||0)}%${j.detail?` · ${esc(j.detail.current??'')}/${esc(j.detail.total??'')} ${esc(j.detail.label||'')}`:''}${j.eta_seconds!=null?` · còn khoảng ${fmtEta(j.eta_seconds)}`:''}</span>`:''}</div>
       <div class="acts">${j.status === 'error' || j.status === 'done' ? `<button class="ghost" data-act="retry" data-id="${j.id}">${j.status === 'done' ? 'Chạy lại' : 'Thử lại'}</button>` : ''}
         ${j.status !== 'running' ? `<button class="ghost danger" data-act="del" data-id="${j.id}">Xóa</button>` : ''}</div></div>
     ${j.steps.length ? track(j) : ''}<div class="pbar"><div class="pfill ${j.status}" style="width:${j.progress||0}%"></div></div>
@@ -170,6 +172,12 @@ async function poll() {
   const keepScroll = document.activeElement && document.activeElement.closest('pre');
   if (keepScroll) return;
   $('#queuePills').innerHTML=`<span class="pill">Tổng ${jobs.length}</span><span class="pill">Đang chạy ${c('running')}</span><span class="pill">Đang chờ ${c('queued')}</span><span class="pill">Xong ${c('done')}</span>${c('error')?`<span class="pill bad">Lỗi ${c('error')}</span>`:''}`;
+  const run=jobs.find(j=>j.status==='running');
+  $('#topupBody').innerHTML=`<div class="dash"><span>Chờ<b>${c('queued')}</b></span><span>Đang chạy<b>${c('running')}</b></span><span>Hoàn thành<b>${c('done')}</b></span><span>Lỗi<b>${c('error')}</b></span></div>`+
+   (run?`<p><strong>${esc(run.title)}</strong></p><div class="pbar big"><div class="pfill" style="width:${run.progress||0}%"></div></div><p class="small">${STEP[run.step]||'Đang xử lý'}: <b>${Math.round(run.stage_progress||0)}%</b> · Tổng: <b>${Math.round(run.progress||0)}%</b>${run.detail?`<br>${esc(run.detail.current??'')}/${esc(run.detail.total??'')} ${esc(run.detail.label||'')}`:''}${run.eta_seconds!=null?`<br>Còn khoảng ${fmtEta(run.eta_seconds)}`:''}</p>`:'<p class="small muted">Chưa có tác vụ đang chạy. Cấu hình hiện tại sẽ áp dụng cho tác vụ mới.</p>')+
+   `<p class="small muted">${esc($('#taskSummary').textContent||'')} ${esc($('#providerLine').textContent||'')}</p>`;
+  const logs=jobs.flatMap(j=>j.log.slice(-3).map(x=>esc(j.title)+': '+esc(x))).slice(-3);
+  $('#activityLog').innerHTML=logs.length?logs.join('<br>'):'Chưa có hoạt động.';
   const shown = queueFilter==='all' ? jobs : jobs.filter(j=>j.status===queueFilter);
   $('#jobs').innerHTML = shown.length ? shown.map(card).join('') : jobs.length ? '<div class="empty"><strong>Không có mục nào ở bộ lọc này</strong><p>Chọn Tất cả để xem toàn bộ hàng đợi.</p></div>' : '<div class="empty"><div class="emptyicon">▷</div><strong>Hàng đợi đang trống</strong><p>Dán link hoặc chọn file ở cột trái, chọn ngôn ngữ rồi thêm vào hàng đợi.</p></div>';
 }
@@ -325,3 +333,13 @@ $('#voicePreviewBtn').addEventListener('click',async()=>{const m=$('#voicePrevie
  if(!r.ok)throw new Error((await r.json().catch(()=>({}))).detail||'Không tạo được giọng mẫu.');
  const a=$('#voicePreviewAudio');a.src=URL.createObjectURL(await r.blob());a.hidden=false;await a.play();m.textContent='Đang phát giọng mẫu.';}
  catch(e){m.textContent=e.message;}});
+
+// DeepSeek layout: topbar views, one-open accordions
+function setView(v){
+ document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===v));
+ document.querySelectorAll('[data-panel-view]').forEach(el=>{el.hidden=!el.dataset.panelView.split(' ').includes(v);});
+ if(v==='rendered'){queueFilter='done';document.querySelectorAll('[data-qfilter]').forEach(x=>x.classList.toggle('sel',x.dataset.qfilter==='done'));lastKey='';poll();}
+ if(v==='settings')openSettings();
+}
+document.querySelectorAll('[data-view]').forEach(b=>b.addEventListener('click',()=>setView(b.dataset.view)));
+document.querySelectorAll('details.accordion').forEach(d=>d.addEventListener('toggle',()=>{if(d.open)document.querySelectorAll('details.accordion').forEach(x=>{if(x!==d)x.open=false;});}));
