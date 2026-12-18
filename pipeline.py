@@ -684,7 +684,9 @@ def normalize_render_options(opts=None):
     o['sub_box_opacity'] = _clamp(o['sub_box_opacity'], 0.0, 1.0, 0.6)
     o['sub_position'] = o['sub_position'] if o['sub_position'] in ('bottom', 'top') else 'bottom'
     o['sub_margin_v'] = _clamp(o['sub_margin_v'], 0, 200, 30)
-    o['cover_mode'] = o['cover_mode'] if o['cover_mode'] in ('none', 'blur', 'black', 'noise_inpaint', 'ocr_bbox') else 'none'
+    # Migrate removed modes: black/noise -> manual blur; keep OCR premium.
+    if o['cover_mode'] in ('black','noise_inpaint','noise'): o['cover_mode']='blur'
+    o['cover_mode'] = o['cover_mode'] if o['cover_mode'] in ('none', 'blur', 'ocr_bbox') else 'none'
     o['cover_region'] = o['cover_region'] if o['cover_region'] in ('bottom', 'top', 'custom') else 'bottom'
     o['cover_y'] = _clamp(o['cover_y'], 0, 95, 82)
     o['cover_height'] = _clamp(o['cover_height'], 5, 60, 15)
@@ -729,18 +731,16 @@ def subtitle_style(opts=None):
 STYLE = subtitle_style()
 
 
-def _noise_chain(src, dst, x, y, w, h, o, tag, enable=None):
-    """Che nhiễu/inpaint-like: thu nhỏ-phóng to vùng (lấp chi tiết chữ), blur nhẹ
-    rồi thêm hạt nhiễu để hòa với nền, tự nhiên hơn hộp đen/blur cả dải."""
+def _blur_chain(src, dst, x, y, w, h, o, tag, enable=None):
+    """Làm mờ vùng/bbox bằng thu nhỏ-phóng to + boxblur nhẹ."""
     s = o['cover_strength'] / 100
     radius = max(2, round(4 + s * 26))
-    grain = max(2, round(3 + s * 22))
     shrink = max(4, round(6 + s * 26))
     en = f":enable='between(t,{enable[0]:.2f},{enable[1]:.2f})'" if enable else ''
     return (f"[{src}]split[a{tag}][b{tag}];"
             f"[b{tag}]crop=w='trunc(iw*{w:.4f}/2)*2':h='trunc(ih*{h:.4f}/2)*2':x='trunc(iw*{x:.4f}/2)*2':y='trunc(ih*{y:.4f}/2)*2',"
             f"scale=iw/{shrink}:ih/{shrink}:flags=bilinear,scale=iw*{shrink}:ih*{shrink}:flags=bicubic,"
-            f"boxblur=luma_radius=2:luma_power=1:chroma_radius=1:chroma_power=1,noise=alls={grain}:allf=t+u[c{tag}];"
+            f"boxblur=luma_radius=2:luma_power=1:chroma_radius=1:chroma_power=1[c{tag}];"
             f"[a{tag}][c{tag}]overlay=x='trunc(W*{x:.4f}/2)*2':y='trunc(H*{y:.4f}/2)*2'{en}[{dst}]")
 
 
@@ -846,8 +846,10 @@ def run_unit_checks():
     assert 'volume=0.150' in f and 'afade=t=in' in f and 'afade=t=out:st=7.000' in f and 'sidechaincompress' in f
     assert 'FontName=Arial' in subtitle_style({'sub_font':'Arial','sub_size':24})
     import inspect; assert all('progress' in inspect.signature(f).parameters for f in (download,transcribe,translate,render))
-    nc=_noise_chain('0:v','v0',0,.82,1,.15,normalize_render_options({'cover_strength':100}),'t')
-    assert 'chroma_radius=1' in nc and 'trunc(iw*' in nc and 'luma_radius=30' not in nc
+    nc=_blur_chain('0:v','v0',0,.82,1,.15,normalize_render_options({'cover_strength':100}),'t')
+    assert normalize_render_options({'cover_mode':'black'})['cover_mode']=='blur'
+    assert normalize_render_options({'cover_mode':'noise_inpaint'})['cover_mode']=='blur'
+    assert 'noise=' not in nc and 'chroma_radius=1' in nc and 'trunc(iw*' in nc and 'luma_radius=30' not in nc
     return f"{len(VOICES)} ngôn ngữ × 2 giới × {len(VOICE_PROFILES)} phong cách; nhạc/phụ đề/che chữ đạt"
 
 def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=None, progress=None):
@@ -880,29 +882,25 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
     chains = []
     if cover or srt_name:
         y, h = o['cover_y'] / 100, o['cover_height'] / 100
-        if o['cover_mode'] == 'black':
-            chain = f"[0:v]drawbox=x=0:y=ih*{y:.4f}:w=iw:h=ih*{h:.4f}:color=black@{o['cover_opacity']:.3f}:t=fill[v0]"
-        elif o['cover_mode'] == 'blur':
+        if o['cover_mode'] == 'blur':
             shrink=max(4,min(24,int(o['cover_blur'])))
             chain = (f"[0:v]split[a][b];[b]crop=w=iw:h='trunc(ih*{h:.4f}/2)*2':x=0:y='trunc(ih*{y:.4f}/2)*2',"
                      f"scale='trunc(iw/{shrink}/2)*2':'trunc(ih/{shrink}/2)*2':flags=bilinear,"
                      f"scale='trunc(iw*{shrink}/2)*2':'trunc(ih*{shrink}/2)*2':flags=bicubic,"
                      f"boxblur=luma_radius=2:luma_power=1:chroma_radius=1:chroma_power=1[blurred];"
                      f"[a][blurred]overlay=x=0:y='trunc(H*{y:.4f}/2)*2'[v0]")
-        elif o['cover_mode'] == 'noise_inpaint':
-            chain = _noise_chain('0:v', 'v0', 0, y, 1, h, o, 'r')
         elif o['cover_mode'] == 'ocr_bbox':
             segs = _ocr_segments(job_dir, source_name, o)
             if segs:
                 parts, src = [], '0:v'
                 for i, (t0, t1, bx, by, bw, bh) in enumerate(segs):
                     dst = f'v{i}' if i == len(segs) - 1 else f'm{i}'
-                    parts.append(_noise_chain(src, 'v0' if dst == f'v{len(segs)-1}' else dst,
+                    parts.append(_blur_chain(src, 'v0' if dst == f'v{len(segs)-1}' else dst,
                                               bx, by, bw, bh, o, i, (t0, t1)))
                     src = 'v0' if i == len(segs) - 1 else dst
                 chain = ';'.join(parts)
             else:
-                chain = _noise_chain('0:v', 'v0', 0, y, 1, h, o, 'r')
+                chain = _blur_chain('0:v', 'v0', 0, y, 1, h, o, 'r')
         else:
             chain = '[0:v]null[v0]'
         chain += ";[v0]scale='trunc(iw/2)*2':'trunc(ih/2)*2'[veven]" + (f";[veven]subtitles={srt_name}:force_style='{subtitle_style(o)}'[vout]" if srt_name else ';[veven]null[vout]')
