@@ -78,9 +78,12 @@ def selftest():
     _write_report()
     try:
         from app import pipeline as P
+        import app.jobs, app.main, app.paths, app.settings  # noqa: F401  (bắt lỗi đóng gói thiếu module)
+        lines.append('OK   import app.pipeline/jobs/main/paths/settings')
     except BaseException:
-        lines.append('FAIL import app.pipeline:\n' + traceback.format_exc())
+        lines.append('FAIL import app.*:\n' + traceback.format_exc())
         _write_report(); return 1
+    _write_report()
 
     def check(name, fn):
         try:
