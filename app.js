@@ -209,3 +209,14 @@ document.querySelectorAll('.stylebox input, .stylebox select').forEach(el => el.
 updatePreview();
 
 init();
+
+/* Tabs gọn cho hộp Phụ đề & che text gốc */
+document.querySelectorAll('.tab[data-tab]').forEach(btn => btn.addEventListener('click', () => {
+  document.querySelectorAll('.tab[data-tab]').forEach(b => {
+    const on = b === btn; b.classList.toggle('active', on); b.setAttribute('aria-selected', on);
+  });
+  document.querySelectorAll('.tabpanel[data-panel]').forEach(panel => {
+    panel.hidden = panel.dataset.panel !== btn.dataset.tab;
+  });
+  if (typeof updatePreview === 'function') updatePreview();
+}));
