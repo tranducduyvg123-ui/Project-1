@@ -184,20 +184,108 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
 
 
 # ---------- 6. Render ----------
-STYLE = ("FontName=Arial,FontSize=16,PrimaryColour=&H00FFFFFF&,OutlineColour=&H00000000&,"
-         "BorderStyle=1,Outline=2,Shadow=0,MarginV=30")
+# Tùy chọn phụ đề + che chữ gốc. Mọi giá trị đều qua danh sách trắng/kẹp khoảng
+# ở normalize_render_options() nên không chèn được filter FFmpeg tùy ý.
+SUB_FONTS = ('Arial', 'DejaVu Sans', 'Tahoma', 'Verdana')
+RENDER_DEFAULTS = {
+    'sub_font': 'Arial', 'sub_size': 16, 'sub_color': '#FFFFFF',
+    'sub_outline_color': '#000000', 'sub_outline': 2, 'sub_bold': False,
+    'sub_box': False, 'sub_box_opacity': 0.6,
+    'sub_position': 'bottom', 'sub_margin_v': 30,
+    'cover_mode': 'none', 'cover_region': 'bottom',
+    'cover_y': 82, 'cover_height': 15, 'cover_opacity': 0.85, 'cover_blur': 20,
+}
 
 
-def render(job_dir, source_name, wav_name, srt_name, out_name):
-    """Chạy ffmpeg trong thư mục job và dùng tên file tương đối để khỏi lỗi đường dẫn Windows."""
+def _clamp(v, lo, hi, default):
+    try:
+        return max(lo, min(hi, type(default)(v)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _hex_color(v, default):
+    import re
+    v = str(v or '').strip()
+    return v.upper() if re.fullmatch(r'#[0-9A-Fa-f]{6}', v) else default
+
+
+def normalize_render_options(opts=None):
+    o = {**RENDER_DEFAULTS, **(opts or {})}
+    o['sub_font'] = o['sub_font'] if o['sub_font'] in SUB_FONTS else 'Arial'
+    o['sub_size'] = _clamp(o['sub_size'], 10, 48, 16)
+    o['sub_color'] = _hex_color(o['sub_color'], '#FFFFFF')
+    o['sub_outline_color'] = _hex_color(o['sub_outline_color'], '#000000')
+    o['sub_outline'] = _clamp(o['sub_outline'], 0, 6, 2)
+    o['sub_bold'] = bool(o['sub_bold']); o['sub_box'] = bool(o['sub_box'])
+    o['sub_box_opacity'] = _clamp(o['sub_box_opacity'], 0.0, 1.0, 0.6)
+    o['sub_position'] = o['sub_position'] if o['sub_position'] in ('bottom', 'top') else 'bottom'
+    o['sub_margin_v'] = _clamp(o['sub_margin_v'], 0, 200, 30)
+    o['cover_mode'] = o['cover_mode'] if o['cover_mode'] in ('none', 'blur', 'black') else 'none'
+    o['cover_region'] = o['cover_region'] if o['cover_region'] in ('bottom', 'top', 'custom') else 'bottom'
+    o['cover_y'] = _clamp(o['cover_y'], 0, 95, 82)
+    o['cover_height'] = _clamp(o['cover_height'], 5, 60, 15)
+    o['cover_opacity'] = _clamp(o['cover_opacity'], 0.0, 1.0, 0.85)
+    o['cover_blur'] = _clamp(o['cover_blur'], 1, 50, 20)
+    if o['cover_region'] == 'bottom':
+        o['cover_y'], o['cover_height'] = 82, 18
+    elif o['cover_region'] == 'top':
+        o['cover_y'], o['cover_height'] = 0, 15
+    o['cover_height'] = min(o['cover_height'], 100 - o['cover_y'])
+    return o
+
+
+def _ass_color(hex_color, opacity=1.0):
+    # ASS dùng &HAABBGGRR, alpha 00 = đục, FF = trong suốt.
+    r, g, b = hex_color[1:3], hex_color[3:5], hex_color[5:7]
+    alpha = round((1 - opacity) * 255)
+    return f'&H{alpha:02X}{b}{g}{r}&'
+
+
+def subtitle_style(opts=None):
+    o = normalize_render_options(opts)
+    border = 3 if o['sub_box'] else 1
+    return (f"FontName={o['sub_font']},FontSize={o['sub_size']},"
+            f"PrimaryColour={_ass_color(o['sub_color'])},"
+            f"OutlineColour={_ass_color(o['sub_outline_color'])},"
+            f"BackColour={_ass_color('#000000', o['sub_box_opacity'])},"
+            f"Bold={-1 if o['sub_bold'] else 0},BorderStyle={border},"
+            f"Outline={o['sub_outline']},Shadow=0,"
+            f"Alignment={8 if o['sub_position'] == 'top' else 2},MarginV={o['sub_margin_v']}")
+
+
+STYLE = subtitle_style()
+
+
+def render(job_dir, source_name, wav_name, srt_name, out_name, options=None):
+    """Chạy ffmpeg trong thư mục job; options=None giữ nguyên hành vi cũ."""
+    import re
+    o = normalize_render_options(options)
+    if srt_name and not re.fullmatch(r'[A-Za-z0-9_.-]+', srt_name):
+        raise ValueError('Tên file phụ đề không hợp lệ.')
     cmd = ['ffmpeg', '-y', '-v', 'error', '-i', source_name]
     if wav_name:
         cmd += ['-i', wav_name]
-    cmd += ['-map', '0:v:0'] + (['-map', '1:a:0'] if wav_name else ['-map', '0:a?'])
-    if srt_name:
-        cmd += ['-vf', f"subtitles={srt_name}:force_style='{STYLE}'",
-                '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p']
+    cover = o['cover_mode'] != 'none'
+    if cover or srt_name:
+        y, h = o['cover_y'] / 100, o['cover_height'] / 100
+        if o['cover_mode'] == 'black':
+            chain = f"[0:v]drawbox=x=0:y=ih*{y:.4f}:w=iw:h=ih*{h:.4f}:color=black@{o['cover_opacity']:.3f}:t=fill[v0]"
+        elif o['cover_mode'] == 'blur':
+            chain = (f"[0:v]split[a][b];[b]crop=w=iw:h=ih*{h:.4f}:x=0:y=ih*{y:.4f},"
+                     f"boxblur=luma_radius={o['cover_blur']}:luma_power=2[blurred];"
+                     f"[a][blurred]overlay=x=0:y=H*{y:.4f}[v0]")
+        else:
+            chain = '[0:v]null[v0]'
+        if srt_name:
+            chain += f";[v0]subtitles={srt_name}:force_style='{subtitle_style(o)}'[vout]"
+        else:
+            chain += ';[v0]null[vout]'
+        cmd += ['-filter_complex', chain, '-map', '[vout]']
+        cmd += ['-map', '1:a:0'] if wav_name else ['-map', '0:a?']
+        cmd += ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p']
     else:
+        cmd += ['-map', '0:v:0'] + (['-map', '1:a:0'] if wav_name else ['-map', '0:a?'])
         cmd += ['-c:v', 'copy']
     cmd += (['-c:a', 'aac', '-b:a', '160k'] if wav_name else ['-c:a', 'copy'])
     cmd += ['-shortest', '-movflags', '+faststart', out_name]
