@@ -42,37 +42,48 @@
       <input id="bg" type="range" min="0" max="40" value="12">
 
 
-      <fieldset class="stylebox">
-        <legend>Style phụ đề</legend>
-        <div class="grid">
-          <label>Font chữ <select id="subFont"><option>Arial</option><option>DejaVu Sans</option><option>Tahoma</option><option>Verdana</option></select></label>
-          <label>Cỡ chữ <span><input id="subSize" type="range" min="10" max="48" value="16"> <output id="subSizeOut">16</output></span></label>
-          <label>Màu chữ <input id="subColor" type="color" value="#ffffff"></label>
-          <label>Màu viền <input id="subOutlineColor" type="color" value="#000000"></label>
-          <label>Độ dày viền <span><input id="subOutline" type="range" min="0" max="6" value="2"> <output id="subOutlineOut">2</output></span></label>
-          <label>Vị trí <select id="subPosition"><option value="bottom">Dưới</option><option value="top">Trên</option></select></label>
-          <label>Khoảng cách mép <span><input id="subMarginV" type="range" min="0" max="200" value="30"> <output id="subMarginVOut">30</output></span></label>
-          <label class="check"><input id="subBold" type="checkbox"> Chữ đậm</label>
-          <label class="check"><input id="subBox" type="checkbox"> Nền hộp sau chữ</label>
-          <label>Độ đục nền <span><input id="subBoxOpacity" type="range" min="0" max="100" value="60"> <output id="subBoxOpacityOut">60%</output></span></label>
+      <fieldset class="stylebox combined">
+        <legend>Phụ đề &amp; che text gốc</legend>
+        <div class="tabs" role="tablist" aria-label="Phụ đề và che text gốc">
+          <button type="button" class="tab active" data-tab="sub" role="tab" aria-selected="true">Phụ đề</button>
+          <button type="button" class="tab" data-tab="cover" role="tab" aria-selected="false">Che text gốc</button>
+          <button type="button" class="tab" data-tab="preview" role="tab" aria-selected="false">Xem trước</button>
         </div>
-        <div id="subPreview" class="preview" aria-label="Xem trước phụ đề"><span id="subPreviewText">Đây là phụ đề mẫu — Xin chào!</span><div id="coverPreview"></div></div>
-      </fieldset>
-
-      <fieldset class="stylebox">
-        <legend>Che text / nội dung gốc</legend>
-        <div class="grid">
-          <label>Cách che <select id="coverMode"><option value="none">Không che</option><option value="blur">Làm mờ (blur)</option><option value="black">Hộp đen</option><option value="noise_inpaint">Che nhiễu / inpaint tự nhiên (theo vùng)</option><option value="ocr_bbox">OCR tự dò chữ, chỉ che đúng chỗ chữ</option></select></label>
-          <label>Vùng che <select id="coverRegion"><option value="bottom">Dưới cùng</option><option value="top">Trên cùng</option><option value="custom">Tùy chỉnh</option></select></label>
-          <label>Vị trí Y tùy chỉnh (%) <span><input id="coverY" type="range" min="0" max="95" value="82"> <output id="coverYOut">82%</output></span></label>
-          <label>Chiều cao vùng (%) <span><input id="coverHeight" type="range" min="5" max="60" value="15"> <output id="coverHeightOut">15%</output></span></label>
-          <label>Độ đục hộp đen <span><input id="coverOpacity" type="range" min="0" max="100" value="85"> <output id="coverOpacityOut">85%</output></span></label>
-          <label>Độ mạnh che nhiễu/inpaint <span><input id="coverStrength" type="range" min="0" max="100" value="60"> <output id="coverStrengthOut">60%</output></span></label>
-          <label>Độ nhạy OCR dò chữ <span><input id="coverSensitivity" type="range" min="0" max="100" value="50"> <output id="coverSensitivityOut">50%</output></span></label>
-          <p class="small muted">Che nhiễu lấp chữ bằng nền xung quanh + hạt nhiễu nên tự nhiên hơn hộp đen. OCR chỉ che đúng hộp chữ theo thời gian; nếu không dò thấy chữ sẽ tự lùi về che nhiễu theo vùng đã chọn. Xem trước chỉ minh họa vùng, kết quả thật do FFmpeg/OCR xử lý khi xuất.</p>
-          <label>Độ mạnh blur <span><input id="coverBlur" type="range" min="1" max="50" value="20"> <output id="coverBlurOut">20</output></span></label>
+        <div class="tabpanel" data-panel="sub">
+          <div class="grid">
+            <label>Font chữ <select id="subFont"><option>Arial</option><option>DejaVu Sans</option><option>Tahoma</option><option>Verdana</option></select></label>
+            <label>Cỡ chữ <span><input id="subSize" type="range" min="10" max="48" value="16"> <output id="subSizeOut">16</output></span></label>
+            <label>Màu chữ <input id="subColor" type="color" value="#ffffff"></label>
+            <label>Vị trí <select id="subPosition"><option value="bottom">Dưới</option><option value="top">Trên</option></select></label>
+          </div>
+          <details class="advanced"><summary>Nâng cao</summary><div class="grid">
+            <label>Màu viền <input id="subOutlineColor" type="color" value="#000000"></label>
+            <label>Độ dày viền <span><input id="subOutline" type="range" min="0" max="6" value="2"> <output id="subOutlineOut">2</output></span></label>
+            <label>Khoảng cách mép <span><input id="subMarginV" type="range" min="0" max="200" value="30"> <output id="subMarginVOut">30</output></span></label>
+            <label class="check"><input id="subBold" type="checkbox"> Chữ đậm</label>
+            <label class="check"><input id="subBox" type="checkbox"> Nền hộp sau chữ</label>
+            <label>Độ đục nền <span><input id="subBoxOpacity" type="range" min="0" max="100" value="60"> <output id="subBoxOpacityOut">60%</output></span></label>
+          </div></details>
         </div>
-        <p class="small muted">Vùng dưới/trên dùng sẵn; chọn Tùy chỉnh để chỉnh Y và chiều cao. Xem vùng che trong khung xem trước ở trên.</p>
+        <div class="tabpanel" data-panel="cover" hidden>
+          <div class="grid">
+            <label>Cách che <select id="coverMode"><option value="none">Không che</option><option value="noise_inpaint">Che nhiễu / inpaint tự nhiên</option><option value="ocr_bbox">OCR tự dò chữ (chỉ che chỗ chữ)</option><option value="blur">Làm mờ (blur)</option><option value="black">Hộp đen</option></select></label>
+            <label>Vùng che <select id="coverRegion"><option value="bottom">Dưới cùng</option><option value="top">Trên cùng</option><option value="custom">Tùy chỉnh</option></select></label>
+            <label>Độ mạnh che nhiễu <span><input id="coverStrength" type="range" min="0" max="100" value="60"> <output id="coverStrengthOut">60%</output></span></label>
+            <label>Độ nhạy OCR <span><input id="coverSensitivity" type="range" min="0" max="100" value="50"> <output id="coverSensitivityOut">50%</output></span></label>
+          </div>
+          <details class="advanced"><summary>Nâng cao</summary><div class="grid">
+            <label>Vị trí Y tùy chỉnh (%) <span><input id="coverY" type="range" min="0" max="95" value="82"> <output id="coverYOut">82%</output></span></label>
+            <label>Chiều cao vùng (%) <span><input id="coverHeight" type="range" min="5" max="60" value="15"> <output id="coverHeightOut">15%</output></span></label>
+            <label>Độ đục hộp đen <span><input id="coverOpacity" type="range" min="0" max="100" value="85"> <output id="coverOpacityOut">85%</output></span></label>
+            <label>Độ mạnh blur <span><input id="coverBlur" type="range" min="1" max="50" value="20"> <output id="coverBlurOut">20</output></span></label>
+          </div></details>
+          <p class="small muted">Che nhiễu tự nhiên hơn hộp đen; OCR chỉ che đúng hộp chữ, không dò thấy sẽ lùi về che nhiễu theo vùng.</p>
+        </div>
+        <div class="tabpanel" data-panel="preview" hidden>
+          <div id="subPreview" class="preview" aria-label="Xem trước phụ đề"><span id="subPreviewText">Đây là phụ đề mẫu — Xin chào!</span><div id="coverPreview"></div></div>
+          <p class="small muted">Xem trước minh họa; kết quả thật do FFmpeg/OCR xử lý khi xuất.</p>
+        </div>
       </fieldset>
 
       <div class="submit">
