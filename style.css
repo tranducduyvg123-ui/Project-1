@@ -163,3 +163,34 @@ dialog{width:min(94vw,540px);border-radius:16px}.dlghead{display:flex;justify-co
 .job{box-shadow:0 1px 2px rgba(16,28,38,.05)}
 @media(prefers-color-scheme:dark){.job{background:#12151c}.add,.queuepanel,.stylebox,.ctabar{background:#181c26;border-color:rgba(255,255,255,.08)}}
 @media(max-width:900px){.previewwrap{top:64px}.ctabar{bottom:8px}}
+
+/* DeepSeek dark utility layout */
+:root{--bg:#0d1117;--surface:#151b24;--ink:#e8eef5;--muted:#9fb0c0;--line:#2a3542;--accent:#2dd4bf;--ok:#34d399;--bad:#fb7185;color-scheme:dark}
+body{background:var(--bg);color:var(--ink)} header{position:sticky;top:0;z-index:20;background:#101722;border-bottom:1px solid var(--line);display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+.topnav{display:flex;gap:6px;flex-wrap:wrap}.topnav button{background:transparent;color:var(--muted);border:1px solid transparent;border-radius:999px;padding:8px 12px;cursor:pointer}
+.topnav button.active{background:rgba(45,212,191,.16);color:var(--accent);border-color:rgba(45,212,191,.45);font-weight:700}
+.layout{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(320px,.9fr) 300px;gap:16px;align-items:start}
+section,.topup,.stylebox{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:16px}
+.topup{position:sticky;top:84px}.dash{display:grid;grid-template-columns:1fr 1fr;gap:8px}.dash span{background:#0f1620;border:1px solid var(--line);border-radius:12px;padding:10px;color:var(--muted)}.dash b{display:block;color:var(--ink);font-size:22px}
+#toasts{position:fixed;top:76px;right:18px;z-index:100;display:grid;gap:8px}.toast{background:#12332f;color:#d7fff7;border:1px solid #2dd4bf;border-radius:12px;padding:11px 14px;box-shadow:0 12px 32px rgba(0,0,0,.4)}.toast.bad{background:#3b1620;border-color:var(--bad);color:#ffe4e9}
+.field-error{color:var(--bad);font-size:13px;min-height:0;margin:4px 0}.field-error:empty{display:none}
+input,select,textarea{background:#0f1620;color:var(--ink);border:1px solid var(--line);border-radius:10px} button{border-radius:10px}
+.primary{background:var(--accent);color:#04211d;font-weight:800;border:0}.ghost{background:transparent;color:var(--ink);border:1px solid var(--line)}button:disabled{opacity:.4;cursor:not-allowed}
+.track div{overflow:hidden;background:#263241}.track i{display:block;height:100%;background:var(--accent);transition:width .4s}.track .done i{background:var(--ok)}.track .fail i{background:var(--bad)}
+.labels span{display:flex;flex-direction:column;gap:1px}.labels b{font-variant-numeric:tabular-nums;color:inherit}.progressnum{color:var(--accent);font-weight:800;font-variant-numeric:tabular-nums}
+.pbar{background:#263241}.pbar.big{height:12px}.job{border:1px solid var(--line);border-radius:14px;padding:12px;margin:10px 0;background:#111923}
+@media(max-width:1180px){.layout{grid-template-columns:1fr 1fr}.topup{grid-column:1/-1;position:static}}
+@media(max-width:760px){.layout{grid-template-columns:1fr}.topnav{order:3;width:100%;overflow:auto;flex-wrap:nowrap}}
+
+/* Compact tabbed workspace: no long left scroll */
+main{max-width:none;padding:14px}.layout{grid-template-columns:minmax(520px,1.5fr) minmax(360px,1fr) 300px;gap:12px}
+.leftcol{min-width:0}.add,.stylebox{padding:14px}.add h2,.queuepanel h2,.topup h2{margin:0 0 10px}
+.add textarea{height:74px}.langs{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:6px}
+.opts,.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px}
+details.accordion{border:1px solid var(--line);border-radius:12px;padding:9px 11px;margin:8px 0;background:#101722}
+details.accordion summary{cursor:pointer;font-weight:700}.ctabar{position:sticky;bottom:12px;z-index:15;background:rgba(16,23,34,.96);border:1px solid var(--line);border-radius:14px;padding:10px;margin-top:10px;box-shadow:0 14px 36px rgba(0,0,0,.35)}
+.submit{display:flex;gap:10px;align-items:center}.submit .primary{flex:1;padding:12px}
+.queuepanel{max-height:calc(100vh - 110px);overflow:auto;position:sticky;top:84px}.qfilters,.qtools{position:sticky;top:0;background:var(--surface);z-index:2;padding:4px 0}
+.preview{max-height:42vh}.stylebox .grid{grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}
+@media(max-width:1180px){.layout{grid-template-columns:minmax(0,1.3fr) minmax(320px,.9fr)}.queuepanel{position:static;max-height:none}}
+@media(max-width:760px){.layout{grid-template-columns:1fr}main{padding:8px}}
