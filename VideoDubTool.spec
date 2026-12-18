@@ -19,7 +19,11 @@ _explicit=['vdt_app','vdt_app.paths','vdt_app.settings','vdt_app.pipeline','vdt_
 for _m in _explicit:
     _spec=importlib.util.find_spec(_m); print('[spec] find_spec',_m,'->',None if _spec is None else _spec.origin)
     if _spec is None: raise SystemExit(f'[spec] khong tim thay {_m} tren sys.path={sys.path}')
-hidden = sorted(set(hidden)|set(_explicit)); print('[spec] Analysis hiddenimports vdt_app:', [h for h in hidden if h.startswith('vdt_app')])
+# Hidden imports must be finalized BEFORE Analysis() runs: PyInstaller
+# resolves them during Analysis construction; mutating them afterwards
+# would have no effect on the PYZ.
+HIDDENIMPORTS = sorted(set(hidden)|set(_explicit))
+print('[spec] Analysis hiddenimports vdt_app:', [h for h in HIDDENIMPORTS if h.startswith('vdt_app')])
 def _norm(p): return str(p).replace('\\','/').strip('/').lower()
 def _is_pkg_file(src,dest):
     s,d=_norm(src),_norm(dest)
@@ -29,7 +33,7 @@ _x='.exe' if sys.platform=='win32' else ''
 binaries += [(f'build/bin/ffmpeg{_x}','bin'),(f'build/bin/ffprobe{_x}','bin')]
 _excludes=['tkinter','matplotlib','scipy','pandas','IPython','pytest','PyQt5','PyQt6','PySide2','PySide6']; print('[spec] Analysis excludes:',_excludes)
 assert not any(e=='vdt_app' or e.startswith('vdt_app.') for e in _excludes)
-a=Analysis([os.path.join(ROOT,'desktop.py')],pathex=[ROOT],binaries=binaries,datas=datas,hiddenimports=list(hidden),excludes=_excludes)
+a=Analysis([os.path.join(ROOT,'desktop.py')],pathex=[ROOT],binaries=binaries,datas=datas,hiddenimports=HIDDENIMPORTS,excludes=_excludes)
 _before=len(a.datas); a.datas=[e for e in a.datas if not _is_pkg_file(e[1],e[0])]; a.binaries=[e for e in a.binaries if not _is_pkg_file(e[1],e[0])]
 print(f'[spec] removed {_before-len(a.datas)} package data entries')
 _pure=sorted({e[0] for e in a.pure if e[0].startswith('vdt_app')}); print('[spec] vdt_app in PYZ:',_pure)
