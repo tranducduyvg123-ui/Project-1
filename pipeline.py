@@ -92,13 +92,14 @@ def run(cmd, cwd=None):
 
 
 # ---------- 1. Tải ----------
-def download(url, job_dir):
+def download(url, job_dir, progress=None):
     import yt_dlp
     opts = {
         'outtmpl': str(Path(job_dir) / 'source.%(ext)s'),
         'format': 'bv*[height<=1080]+ba/b[height<=1080]/b',
         'merge_output_format': 'mp4',
         'noplaylist': True, 'quiet': True, 'no_warnings': True,
+        'progress_hooks': [lambda d: progress and progress(min(1,(d.get('downloaded_bytes') or 0)/max(1,d.get('total_bytes') or d.get('total_bytes_estimate') or 1)), d.get('downloaded_bytes'), d.get('total_bytes') or d.get('total_bytes_estimate'), 'byte đã tải')] if progress else [],
     }
     with yt_dlp.YoutubeDL(opts) as y:
         info = y.extract_info(url, download=True)
@@ -113,7 +114,7 @@ _model = None
 _model_name = None
 
 
-def transcribe(path):
+def transcribe(path, progress=None):
     global _model, _model_name
     from faster_whisper import WhisperModel
     name = os.environ.get('WHISPER_MODEL', 'small')
@@ -121,7 +122,10 @@ def transcribe(path):
         _model = WhisperModel(name, device='cpu', compute_type='int8')
         _model_name = name
     it, info = _model.transcribe(str(path), vad_filter=True, beam_size=5)
-    segs = [{'start': float(s.start), 'end': float(s.end), 'text': s.text.strip()} for s in it if s.text.strip()]
+    segs=[]
+    for seg in it:
+        if seg.text.strip(): segs.append({'start': float(seg.start), 'end': float(seg.end), 'text': seg.text.strip()})
+        if progress and getattr(info,'duration',0): progress(min(1,float(seg.end)/info.duration), round(float(seg.end),1), round(float(info.duration),1), 'giây đã nhận lời')
     if not segs:
         raise RuntimeError('Không nhận ra lời nói nào trong video.')
     return segs, info.language
@@ -225,7 +229,7 @@ def provider_generate(system, payload, max_tokens=4096):
 
 
 
-def translate(segs, target_code, log):
+def translate(segs, target_code, log, progress=None):
     system = (
         f"Bạn là biên dịch phụ đề video. Dịch từng câu sang {LANG_NAMES[target_code]}. "
         "Đầu vào là mảng JSON gồm các phần tử {i, sec, t}: i là số thứ tự, sec là thời lượng giây, t là câu gốc. "
@@ -253,6 +257,7 @@ def translate(segs, target_code, log):
         if by is None:
             raise RuntimeError('Không dịch được: kết quả trả về sai định dạng nhiều lần.')
         out += [{**s, 'text': by[i]} for i, s in enumerate(batch)]
+        if progress: progress(len(out)/max(1,len(segs)), len(out), len(segs), 'câu đã dịch')
     return out
 
 
@@ -591,8 +596,7 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
     for i, s in enumerate(segs):
         text = re.sub(r'\s+', ' ', str(s['text'] or '')).strip()
         if not re.search(r'[^\W_]', text, re.UNICODE):
-            log(f'Lồng tiếng {i + 1}/{len(segs)} câu: bỏ qua câu chỉ có dấu câu.')
-            continue
+            log(f'Lồng tiếng {i + 1}/{len(segs)} câu: bỏ qua câu chỉ có dấu câu.'); tick(i+1,len(segs)); continue
         digest = hashlib.sha256(f"tts-v3|{lang}|{gender}|{voice_profile}|{tuning}|{text}".encode('utf-8')).hexdigest()[:16]
         clip = cache_dir / f'tts_{lang}_{i:04d}_{digest}.mp3'
         was_cached = _valid_audio(clip)
@@ -628,7 +632,7 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         mix[st:end] += a[:end - st]
         log(f'Lồng tiếng {i + 1}/{len(segs)} câu'
             + (' (dùng lại bản đã tạo trước đó)' if was_cached else ''))
-        tick()
+        tick(i+1,len(segs))
     if reused:
         log(f'Đã dùng lại {reused}/{len(segs)} câu giọng đọc đã tạo từ lần chạy trước.')
     peak = float(np.abs(mix).max())
@@ -841,9 +845,10 @@ def run_unit_checks():
     f=music_audio_filter({'music_enabled':True,'music_volume':0.15,'music_fade_in':2,'music_fade_out':3,'music_ducking':True},10,1,2)
     assert 'volume=0.150' in f and 'afade=t=in' in f and 'afade=t=out:st=7.000' in f and 'sidechaincompress' in f
     assert 'FontName=Arial' in subtitle_style({'sub_font':'Arial','sub_size':24})
+    import inspect; assert all('progress' in inspect.signature(f).parameters for f in (download,transcribe,translate,render))
     return f"{len(VOICES)} ngôn ngữ × 2 giới × {len(VOICE_PROFILES)} phong cách; nhạc/phụ đề/che chữ đạt"
 
-def render(job_dir, source_name, wav_name, srt_name, out_name, options=None):
+def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, progress=None):
     """Chạy ffmpeg trong thư mục job; options=None giữ nguyên hành vi cũ.
 
     Nhạc nền (music_enabled + music_file trong thư mục job): lặp tới hết video,
@@ -912,4 +917,18 @@ def render(job_dir, source_name, wav_name, srt_name, out_name, options=None):
         cmd += ['-filter_complex', ';'.join(chains)]
     cmd += ['-map', vmap, '-map', amap] + vcodec + acodec
     cmd += ['-shortest', '-movflags', '+faststart', out_name]
-    run(cmd, cwd=job_dir)
+    if not progress:
+        run(cmd, cwd=job_dir); return
+    dur=max(0.5,duration(Path(job_dir)/source_name)); cmd[1:1]=['-progress','pipe:1','-nostats']
+    flags=subprocess.CREATE_NO_WINDOW if sys.platform=='win32' else 0
+    proc=subprocess.Popen(cmd,cwd=job_dir,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,creationflags=flags)
+    err=[]
+    import threading; threading.Thread(target=lambda: err.append(proc.stderr.read()),daemon=True).start()
+    for line in proc.stdout:
+        if line.startswith('out_time_ms='):
+            try:
+                sec=int(line.split('=',1)[1])/1e6; progress(min(1,sec/dur),round(min(sec,dur),1),round(dur,1),'giây video đã xuất')
+            except Exception: pass
+    proc.wait()
+    if proc.returncode: raise RuntimeError((err[0] if err else '')[-700:] or 'Xuất video thất bại')
+    progress(1,round(dur,1),round(dur,1),'giây video đã xuất')
