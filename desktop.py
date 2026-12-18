@@ -13,7 +13,9 @@ def _safe_utf8_stdio():
 
 _safe_utf8_stdio()
 
-from app import paths
+import importlib
+_PKG = 'vdt_app' if getattr(sys, 'frozen', False) else 'app'
+paths = importlib.import_module(_PKG + '.paths')
 
 paths.setup_logging()
 import logging  # noqa: E402
@@ -38,7 +40,7 @@ def free_port():
 
 def start_server():
     import uvicorn
-    from app.main import app
+    app = importlib.import_module(_PKG + '.main').app
     port = free_port()
     server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=port, log_config=None, access_log=False))
     threading.Thread(target=server.run, daemon=True).start()
@@ -77,11 +79,11 @@ def selftest():
             state['ok'] = False
     _write_report()
     try:
-        from app import pipeline as P
-        import app.jobs, app.main, app.paths, app.settings  # noqa: F401  (bắt lỗi đóng gói thiếu module)
-        lines.append('OK   import app.pipeline/jobs/main/paths/settings')
+        P = importlib.import_module(_PKG + '.pipeline')
+        for _m in ('jobs','main','paths','settings'): importlib.import_module(_PKG + '.' + _m)
+        lines.append(f'OK   import {_PKG}.pipeline/jobs/main/paths/settings')
     except BaseException:
-        lines.append('FAIL import app.*:\n' + traceback.format_exc())
+        lines.append(f'FAIL import {_PKG}.*:\n' + traceback.format_exc())
         _write_report(); return 1
     _write_report()
 
@@ -100,7 +102,7 @@ def selftest():
     check('ffprobe', lambda: run_text('ffprobe', '-version').splitlines()[0])
     check('ffmpeg có bộ lọc phụ đề (libass)', lambda: 'subtitles' in run_text('ffmpeg', '-hide_banner', '-filters') or 1 / 0)
     check('ffmpeg có bộ mã hóa libx264', lambda: 'libx264' in run_text('ffmpeg', '-hide_banner', '-encoders') or 1 / 0)
-    check('giao diện', lambda: str(paths.BASE / 'app' / 'static' / 'index.html') if (paths.BASE / 'app' / 'static' / 'index.html').is_file() else 1 / 0)
+    check('giao diện', lambda: str(paths.BASE / 'static' / 'index.html') if (paths.BASE / 'static' / 'index.html').is_file() else (str(paths.BASE / 'app' / 'static' / 'index.html') if (paths.BASE / 'app' / 'static' / 'index.html').is_file() else 1 / 0))
     for mod in ['faster_whisper', 'ctranslate2', 'av', 'onnxruntime', 'tokenizers', 'huggingface_hub',
                 'yt_dlp', 'edge_tts', 'gtts', 'anthropic', 'numpy', 'uvicorn', 'fastapi', 'multipart']:
         check('thư viện ' + mod, lambda m=mod: getattr(__import__(m), '__version__', 'đã nạp'))
@@ -129,7 +131,7 @@ def selftest():
         return f"{(d / 'o.mp4').stat().st_size} byte"
     check('catalog giọng đúng ngôn ngữ + nhạc/phụ đề/che chữ', P.run_unit_checks)
     def options_validation():
-        from app.main import Options
+        Options = importlib.import_module(_PKG + '.main').Options
         Options(voice_profile='cinematic', voice_rate=10)
         for bad in ({'voice_profile':'bad'}, {'voice_rate':999}, {'music_volume':2}, {'cover_mode':'bad'}):
             try: Options(**bad)
@@ -185,7 +187,7 @@ def main():
     log.info('Máy chủ chạy tại %s', url)
     try:
         import webview
-        from app import jobs
+        jobs = importlib.import_module(_PKG + '.jobs')
         api = DesktopApi()
         win = webview.create_window('Video Dub Tool', url, width=1120, height=840, min_size=(780, 560), js_api=api)
         api._window = win
