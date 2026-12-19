@@ -83,6 +83,7 @@ class Store:
 
 
 store = Store()
+_PROCESS_LOCK = threading.Lock()  # RAM thấp: tuyệt đối một job nặng tại một thời điểm
 
 
 def _digest(obj):
@@ -246,7 +247,8 @@ def worker():
     while True:
         jid = store.q.get()
         try:
-            process(jid)
+            with _PROCESS_LOCK:
+                process(jid)
         except Exception as e:  # không để luồng xử lý chết
             try:
                 store.update(jid, status='error', error=str(e)[:700])

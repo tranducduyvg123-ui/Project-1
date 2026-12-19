@@ -45,7 +45,7 @@
 
       <label for="exportSpeed">Tốc độ xuất video</label>
       <select id="exportSpeed"><option value="fast">Nhanh — ưu tiên tốc độ</option><option value="balanced" selected>Cân bằng — khuyến nghị</option><option value="quality">Chất lượng — chậm hơn</option></select>
-      <p class="small muted">Tự dùng GPU (NVENC/QuickSync/AMF) nếu máy hỗ trợ, lỗi sẽ tự lùi về CPU. Không đốt phụ đề và không che chữ thì copy stream, không encode lại.</p>
+      <p class="small muted">Ưu tiên GPU NVIDIA NVENC, lỗi tự lùi QuickSync/AMF rồi CPU; chạy một job nặng tại một thời điểm để tiết kiệm RAM. Không đốt phụ đề và không che chữ thì copy stream, không encode lại.</p>
       <p class="grouplabel">Chế độ xử lý</p><div class="opts modecards">
         <label class="check"><input id="dub" type="checkbox" checked> Lồng tiếng AI</label>
         <label class="check"><input id="subs" type="checkbox" checked> Gắn phụ đề</label>

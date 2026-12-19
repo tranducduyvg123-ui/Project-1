@@ -30,4 +30,5 @@ css=(ROOT/'style.css').read_text(encoding='utf-8')
 for needle in ('.sidenav{position:sticky','.stylegrid{','.previewwrap{position:sticky','.ctabar{position:static;width:100%;max-width:none','prefers-reduced-motion'):
     assert needle in css, f'CSS guard lost: {needle}'
 assert '.add,.stylebox{width:100%;max-width:none' in css and 'data-panel-view="source render"' in html, 'PC full-width layout lost'
+assert '_PROCESS_LOCK' in (ROOT/'jobs.py').read_text(encoding='utf-8'), 'single heavy job lock lost'
 print('ci_check OK')
