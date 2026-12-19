@@ -58,6 +58,7 @@ class Options(BaseModel):
     music_fade_in: float = Field(2.0, ge=0, le=15)
     music_fade_out: float = Field(3.0, ge=0, le=15)
     music_ducking: bool = True
+    export_speed: Literal['fast', 'balanced', 'quality'] = 'balanced'
 
 
 def check(o: Options):

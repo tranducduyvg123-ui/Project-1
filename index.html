@@ -43,6 +43,9 @@
         <p class="small muted">Mỗi video × mỗi ngôn ngữ sẽ thành một tác vụ riêng trong hàng đợi.</p>
       </fieldset>
 
+      <label for="exportSpeed">Tốc độ xuất video</label>
+      <select id="exportSpeed"><option value="fast">Nhanh — ưu tiên tốc độ</option><option value="balanced" selected>Cân bằng — khuyến nghị</option><option value="quality">Chất lượng — chậm hơn</option></select>
+      <p class="small muted">Tự dùng GPU (NVENC/QuickSync/AMF) nếu máy hỗ trợ, lỗi sẽ tự lùi về CPU. Không đốt phụ đề và không che chữ thì copy stream, không encode lại.</p>
       <p class="grouplabel">Chế độ xử lý</p><div class="opts modecards">
         <label class="check"><input id="dub" type="checkbox" checked> Lồng tiếng AI</label>
         <label class="check"><input id="subs" type="checkbox" checked> Gắn phụ đề</label>

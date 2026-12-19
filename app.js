@@ -57,7 +57,7 @@ function options() {
     music_volume: Number($('#musicVolume').value) / 100,
     music_fade_in: Number($('#musicFadeIn').value) || 0,
     music_fade_out: Number($('#musicFadeOut').value) || 0,
-    music_ducking: $('#musicDucking').checked
+    music_ducking: $('#musicDucking').checked, export_speed: $('#exportSpeed').value
   };
 }
 

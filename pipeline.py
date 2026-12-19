@@ -658,6 +658,7 @@ RENDER_DEFAULTS = {
     'cover_strength': 60, 'cover_sensitivity': 50,
     'music_enabled': False, 'music_volume': 0.15, 'music_fade_in': 2.0,
     'music_fade_out': 3.0, 'music_ducking': True, 'music_file': '',
+    'export_speed': 'balanced', 'export_encoder': 'auto',
 }
 
 
@@ -707,6 +708,8 @@ def normalize_render_options(opts=None):
     o['music_ducking'] = bool(o.get('music_ducking', True))
     mf = str(o.get('music_file') or '')
     o['music_file'] = mf if re.fullmatch(r'music\.(mp3|wav|m4a|ogg|flac)', mf) else ''
+    o['export_speed'] = o.get('export_speed') if o.get('export_speed') in ('fast','balanced','quality') else 'balanced'
+    o['export_encoder'] = o.get('export_encoder') if o.get('export_encoder') in ('auto','cpu') else 'auto'
     return o
 
 
@@ -831,6 +834,86 @@ def music_audio_filter(o, dur, main_idx, music_idx):
         chain+=';[maina][mus]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]'
     return chain
 
+
+EXPORT_ENCODERS = ('h264_nvenc', 'h264_qsv', 'h264_amf', 'libx264')
+_ENCODER_CACHE = None
+
+def _probe_encoder(name):
+    """Encoder có trong ffmpeg chưa chắc dùng được (thiếu GPU/driver): thử encode thật 3 khung."""
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
+    cmd = ['ffmpeg','-hide_banner','-loglevel','error','-f','lavfi','-i',
+           'testsrc=size=256x144:rate=10','-frames:v','3','-c:v',name,
+           '-pix_fmt','nv12' if name != 'libx264' else 'yuv420p','-f','null','-']
+    try:
+        return subprocess.run(cmd,capture_output=True,timeout=10,creationflags=flags).returncode == 0
+    except Exception:
+        return False
+
+def available_video_encoders(force=False):
+    """NVENC -> QuickSync -> AMF -> libx264; kết quả cache trong tiến trình."""
+    global _ENCODER_CACHE
+    if _ENCODER_CACHE is not None and not force:
+        return list(_ENCODER_CACHE)
+    try:
+        listed = run(['ffmpeg','-hide_banner','-encoders']).decode('utf-8','replace')
+    except Exception:
+        listed = ''
+    candidates = [e for e in EXPORT_ENCODERS if e in listed]
+    # Cache kết quả probe theo file ffmpeg để lần mở app sau không thử GPU lại.
+    import tempfile
+    cache_file = Path(tempfile.gettempdir()) / 'video-dub-tool-encoders.json'
+    try:
+        exe = __import__('shutil').which('ffmpeg') or 'ffmpeg'
+        stamp = f"{exe}:{Path(exe).stat().st_mtime_ns if Path(exe).exists() else 0}"
+        cached = json.loads(cache_file.read_text(encoding='utf-8'))
+        if cached.get('stamp') == stamp and isinstance(cached.get('encoders'), list):
+            found = [e for e in cached['encoders'] if e in EXPORT_ENCODERS]
+            _ENCODER_CACHE = found or ['libx264']
+            return list(_ENCODER_CACHE)
+    except Exception:
+        stamp = ''
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=max(1,len(candidates))) as pool:
+        ok = list(pool.map(_probe_encoder, candidates))
+    found = [e for e,good in zip(candidates,ok) if good]
+    try:
+        cache_file.write_text(json.dumps({'stamp':stamp,'encoders':found}), encoding='utf-8')
+    except Exception:
+        pass
+    if 'libx264' not in found:
+        found.append('libx264')  # fallback cuối; lỗi thật sẽ hiện ở render
+    _ENCODER_CACHE = found
+    return list(found)
+
+def choose_video_encoder(options=None):
+    o = normalize_render_options(options)
+    if o['export_encoder'] == 'cpu':
+        return 'libx264'
+    return available_video_encoders()[0]
+
+def video_codec_args(encoder, speed='balanced'):
+    """Cân bằng giữ nguyên chất lượng cũ trên CPU (veryfast/CRF20)."""
+    speed = speed if speed in ('fast','balanced','quality') else 'balanced'
+    if encoder == 'h264_nvenc':
+        preset,cq = {'fast':('p2','24'),'balanced':('p4','21'),'quality':('p6','19')}[speed]
+        return ['-c:v',encoder,'-preset',preset,'-rc','vbr','-cq',cq,'-b:v','0','-pix_fmt','nv12']
+    if encoder == 'h264_qsv':
+        preset,q = {'fast':'veryfast','balanced':'medium','quality':'slow'}[speed], {'fast':'24','balanced':'21','quality':'19'}[speed]
+        return ['-c:v',encoder,'-preset',preset,'-global_quality',q,'-pix_fmt','nv12']
+    if encoder == 'h264_amf':
+        quality,qp = {'fast':('speed','26'),'balanced':('balanced','23'),'quality':('quality','20')}[speed]
+        return ['-c:v',encoder,'-usage','transcoding','-quality',quality,'-rc','cqp','-qp_i',qp,'-qp_p',qp,'-pix_fmt','nv12']
+    preset,crf = {'fast':('ultrafast','23'),'balanced':('veryfast','20'),'quality':('medium','18')}[speed]
+    return ['-c:v','libx264','-preset',preset,'-crf',crf,'-threads','0','-pix_fmt','yuv420p']
+
+def _video_size(path):
+    try:
+        out = run(['ffprobe','-v','error','-select_streams','v:0','-show_entries','stream=width,height','-of','csv=p=0',str(path)]).decode().strip()
+        w,h = out.split(',')[:2]; return int(w),int(h)
+    except Exception:
+        return None
+
+
 def run_unit_checks():
     """Kiểm tra hồi quy không cần mạng: catalog giọng, tuning, nhạc, phụ đề/che chữ."""
     validate_voice_catalog()
@@ -850,10 +933,13 @@ def run_unit_checks():
     nc=_blur_chain('0:v','v0',0,.82,1,.15,normalize_render_options({'cover_strength':100}),'t')
     assert normalize_render_options({'cover_mode':'black'})['cover_mode']=='blur'
     assert normalize_render_options({'cover_mode':'noise_inpaint'})['cover_mode']=='blur'
+    assert normalize_render_options({'export_speed':'bad'})['export_speed']=='balanced'
+    assert video_codec_args('libx264','balanced')[1:6]==['libx264','-preset','veryfast','-crf','20']
+    assert 'h264_nvenc' in video_codec_args('h264_nvenc','fast') and 'h264_qsv' in video_codec_args('h264_qsv','quality') and 'h264_amf' in video_codec_args('h264_amf','balanced')
     assert 'noise=' not in nc and 'chroma_radius=1' in nc and 'trunc(iw*' in nc and 'luma_radius=30' not in nc
     return f"{len(VOICES)} ngôn ngữ × 2 giới × {len(VOICE_PROFILES)} phong cách; nhạc/phụ đề/che chữ đạt"
 
-def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=None, progress=None):
+def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=None, progress=None, log=None, encoder=None):
     """Chạy ffmpeg trong thư mục job; options=None giữ nguyên hành vi cũ.
 
     Nhạc nền (music_enabled + music_file trong thư mục job): lặp tới hết video,
@@ -868,7 +954,8 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
                  and (Path(job_dir) / o['music_file']).is_file())
     if o['music_enabled'] and not music:
         raise RuntimeError('Đã bật nhạc nền nhưng không tìm thấy file nhạc. Hãy chọn lại file nhạc.')
-    cmd = ['ffmpeg', '-y', '-v', 'error', '-i', source_name]
+    threads = max(1, min(8, os.cpu_count() or 1))
+    cmd = ['ffmpeg', '-y', '-v', 'error', '-threads', '0', '-filter_complex_threads', str(threads), '-i', source_name]
     main_idx = None
     if wav_name:
         cmd += ['-i', wav_name]; main_idx = 1
@@ -904,10 +991,16 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
                 chain = _blur_chain('0:v', 'v0', 0, y, 1, h, o, 'r')
         else:
             chain = '[0:v]null[v0]'
-        chain += ";[v0]scale='trunc(iw/2)*2':'trunc(ih/2)*2'[veven]" + (f";[veven]subtitles={srt_name}:force_style='{subtitle_style(o)}'[vout]" if srt_name else ';[veven]null[vout]')
+        size = _video_size(Path(job_dir) / source_name)
+        if size and size[0] % 2 == 0 and size[1] % 2 == 0:
+            chain += f";[v0]subtitles={srt_name}:force_style='{subtitle_style(o)}'[vout]" if srt_name else ';[v0]null[vout]'
+        else:
+            chain += ";[v0]scale='trunc(iw/2)*2':'trunc(ih/2)*2'[veven]" + (f";[veven]subtitles={srt_name}:force_style='{subtitle_style(o)}'[vout]" if srt_name else ';[veven]null[vout]')
         chains.append(chain)
-        vmap, vcodec = '[vout]', ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p']
+        encoder = encoder or choose_video_encoder(o)
+        vmap, vcodec = '[vout]', video_codec_args(encoder, o['export_speed'])
     else:
+        encoder = 'copy'
         vmap, vcodec = '0:v:0', ['-c:v', 'copy']
     if music:
         dur = max(0.5, duration(Path(job_dir) / source_name))
@@ -920,34 +1013,60 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
     if chains:
         cmd += ['-filter_complex', ';'.join(chains)]
     cmd += ['-map', vmap, '-map', amap] + vcodec + acodec
-    cmd += ['-shortest', '-movflags', '+faststart', out_name]
-    if not progress:
+    # Không +faststart: tránh ghi lại toàn file sau encode; MP4 vẫn phát/tải lên bình thường.
+    cmd += ['-shortest', out_name]
+    if log:
+        mode = {'fast':'Nhanh','balanced':'Cân bằng','quality':'Chất lượng'}[o['export_speed']]
+        log(f"Xuất video một lượt: encoder={encoder}, chế độ={mode}, luồng lọc={threads}" + (' (copy stream, không encode lại).' if encoder=='copy' else '.'))
+    if not progress and not log:
         run(cmd, cwd=job_dir); return
     dur=max(0.5,duration(Path(job_dir)/source_name)); cmd[1:1]=['-progress','pipe:1','-nostats']
     flags=subprocess.CREATE_NO_WINDOW if sys.platform=='win32' else 0
     proc=subprocess.Popen(cmd,cwd=job_dir,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,creationflags=flags)
     err=[]
     import threading; threading.Thread(target=lambda: err.append(proc.stderr.read()),daemon=True).start()
+    stats={}; started=time.time(); last_log=started
     for line in proc.stdout:
+        if '=' in line:
+            k,v=line.strip().split('=',1); stats[k]=v
         if line.startswith('out_time_ms='):
             try:
-                sec=int(line.split('=',1)[1])/1e6; progress(min(1,sec/dur),round(min(sec,dur),1),round(dur,1),'giây video đã xuất')
+                sec=int(line.split('=',1)[1])/1e6
+                if progress: progress(min(1,sec/dur),round(min(sec,dur),1),round(dur,1),'giây video đã xuất')
+                if log and time.time()-last_log >= 10:
+                    last_log=time.time(); log(f"Đang xuất: {stats.get('fps') if stats.get('fps') not in (None,'0.00') else '?'} fps, tốc độ {stats.get('speed','?')}, khung {stats.get('frame','?')}.")
             except Exception: pass
     proc.wait()
     if proc.returncode: raise RuntimeError((err[0] if err else '')[-700:] or 'Xuất video thất bại')
-    progress(1,round(dur,1),round(dur,1),'giây video đã xuất')
+    if progress: progress(1,round(dur,1),round(dur,1),'giây video đã xuất')
+    if log:
+        elapsed=max(0.01,time.time()-started); frames=int(stats.get('frame') or 0)
+        log(f"Xuất xong: {frames/elapsed:.1f} fps, tốc độ {stats.get('speed','?')}, {elapsed:.1f} giây.")
 
 
 def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, progress=None, log=None):
-    try:
-        return _render_once(job_dir, source_name, wav_name, srt_name, out_name, options, progress)
-    except Exception as e:
-        o=normalize_render_options(options)
-        if o['cover_mode']=='none':
-            raise RuntimeError('Xuất video thất bại. Hãy thử lại; nếu vẫn lỗi, đổi kiểu che text gốc hoặc tắt che text.') from e
-        if log: log('Bộ lọc che text gốc không tương thích với kích thước video, tự xuất lại không che text gốc.')
-        o['cover_mode']='none'
+    """Một lượt encode; GPU lỗi -> CPU cùng cấu hình; filter che lỗi -> tắt che.
+    Không đốt phụ đề và không che chữ thì _render_once copy stream video."""
+    o = normalize_render_options(options)
+    needs_encode = bool(srt_name or o['cover_mode'] != 'none')
+    chosen = choose_video_encoder(o) if needs_encode else 'copy'
+    attempts = [(o['cover_mode'], chosen)]
+    if needs_encode and chosen != 'libx264':
+        attempts.append((o['cover_mode'], 'libx264'))
+    if o['cover_mode'] != 'none':
+        attempts.append(('none', chosen))
+        if chosen != 'libx264':
+            attempts.append(('none', 'libx264'))
+    seen=set(); last=None
+    for i,(cover_mode,encoder) in enumerate(attempts):
+        if (cover_mode,encoder) in seen: continue
+        seen.add((cover_mode,encoder))
+        oo=dict(o); oo['cover_mode']=cover_mode
         try:
-            return _render_once(job_dir, source_name, wav_name, srt_name, out_name, o, progress)
-        except Exception as e2:
-            raise RuntimeError('Xuất video thất bại cả khi đã tắt che text gốc. Hãy thử lại hoặc chọn video khác.') from e2
+            return _render_once(job_dir, source_name, wav_name, srt_name, out_name, oo, progress, log=log, encoder=encoder)
+        except Exception as e:
+            last=e
+            if log and i < len(attempts)-1:
+                nxt=attempts[i+1]
+                log(f"Xuất bằng {encoder} chưa được, tự thử lại ({'tắt che text gốc, ' if nxt[0]=='none' and cover_mode!='none' else ''}encoder={nxt[1]}).")
+    raise RuntimeError('Xuất video thất bại. Hãy thử lại; nếu vẫn lỗi, đổi kiểu che text gốc hoặc tắt che text.') from last
