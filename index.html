@@ -257,13 +257,15 @@
 
       <label for="wm">Mô hình nhận dạng lời nói</label>
       <select id="wm">
+        <option value="large-v3-turbo">large-v3-turbo: nhanh + chính xác, đa ngôn ngữ, nên dùng (khoảng 1,62 GB)</option>
+        <option value="distil-large-v3">distil-large-v3: rất nhanh, CHỈ tiếng Anh (khoảng 1,52 GB)</option>
         <option value="tiny">tiny: rất nhanh, kém chính xác (khoảng 75 MB)</option>
         <option value="base">base: nhanh (khoảng 145 MB)</option>
-        <option value="small">small: cân bằng, nên dùng (khoảng 480 MB)</option>
-        <option value="medium">medium: chính xác hơn, chậm (khoảng 1,5 GB)</option>
-        <option value="large-v3">large-v3: chính xác nhất, rất chậm (khoảng 3 GB)</option>
+        <option value="small">small: nhẹ, cân bằng khi không có GPU (khoảng 480 MB)</option>
+        <option value="medium">medium: chính xác hơn small (khoảng 1,5 GB)</option>
+        <option value="large-v3">large-v3: chính xác nhất, chậm hơn turbo (khoảng 3,1 GB)</option>
       </select>
-      <p class="small muted">Mô hình được tải về một lần ở lần dùng đầu tiên, cần có mạng.</p>
+      <p class="small muted">Mô hình được tải về một lần ở lần dùng đầu tiên, cần có mạng. App tự dùng GPU NVIDIA (CUDA int8_float16) nếu khả dụng, nếu không sẽ chuyển CPU int8.</p>
 
       <div class="providerFields" data-provider="anthropic" hidden>
         <label for="cm">Mô hình dịch (Claude)</label>

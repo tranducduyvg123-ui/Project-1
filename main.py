@@ -123,7 +123,7 @@ def get_settings():
 
 class SettingsIn(BaseModel):
     api_key: Optional[str] = None  # None: giữ nguyên, chuỗi rỗng: xóa khóa
-    whisper_model: Literal['tiny', 'base', 'small', 'medium', 'large-v3'] = 'small'
+    whisper_model: Literal['large-v3-turbo', 'distil-large-v3', 'tiny', 'base', 'small', 'medium', 'large-v3'] = 'large-v3-turbo'
     provider: Literal['anthropic', 'gemini', 'openai', 'deepseek', 'openrouter', 'custom'] = 'anthropic'
     gemini_api_key: Optional[str] = None
     openai_api_key: Optional[str] = None

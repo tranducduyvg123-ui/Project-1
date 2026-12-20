@@ -32,4 +32,11 @@ for needle in ('.sidenav{position:sticky','.stylegrid{','.previewwrap{position:s
     assert needle in css, f'CSS guard lost: {needle}'
 assert '.add,.stylebox{width:100%;max-width:none' in css and 'data-panel-view="source render"' in html, 'PC full-width layout lost'
 assert '_PROCESS_LOCK' in (ROOT/'jobs.py').read_text(encoding='utf-8'), 'single heavy job lock lost'
+_pipe=(ROOT/'pipeline.py').read_text(encoding='utf-8')
+for needle in ("'large-v3-turbo', 'distil-large-v3'","'int8_float16'","_register_cuda_dll_dirs","_asr_unit_check"):
+    assert needle in _pipe, f'ASR GPU guard lost: {needle}'
+assert "device='cpu', compute_type='int8'" not in _pipe, 'ASR forced back to CPU-only'
+assert 'large-v3-turbo' in html and 'distil-large-v3' in html and 'CHỈ tiếng Anh' in html
+assert 'nvidia-cudnn-cu12==9.2.1.18' in (ROOT/'requirements.txt').read_text(encoding='utf-8')
+assert 'cudnn_ops64_9.dll' in spec and 'cublas64_12.dll' in spec
 print('ci_check OK')

@@ -2,7 +2,13 @@ fastapi>=0.110
 uvicorn[standard]>=0.29
 python-multipart>=0.0.9
 yt-dlp
-faster-whisper>=1.0
+faster-whisper>=1.1,<2
+# CUDA 12 runtime for CTranslate2 on Windows; only inference DLLs are bundled
+# by VideoDubTool.spec. Pinned to versions with win_amd64 wheels and broad
+# driver compatibility. Non-Windows installs keep the CPU fallback.
+nvidia-cuda-runtime-cu12==12.4.127; sys_platform == "win32"
+nvidia-cublas-cu12==12.4.5.8; sys_platform == "win32"
+nvidia-cudnn-cu12==9.2.1.18; sys_platform == "win32"
 edge-tts>=7.4.1
 anthropic>=0.40
 numpy>=1.26

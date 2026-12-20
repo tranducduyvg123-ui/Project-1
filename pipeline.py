@@ -110,25 +110,171 @@ def download(url, job_dir, progress=None):
 
 
 # ---------- 2. Nhận lời ----------
+# faster-whisper/CTranslate2 is already the ASR engine. The old code forced
+# CPU int8, so an NVIDIA laptop never used its GPU. Turbo is the recommended
+# multilingual model (809M params, ~1.62 GB download): near large-v3 accuracy
+# with a 4-layer decoder. distil-large-v3 (~1.52 GB) is English-only.
+WHISPER_MODELS = ('large-v3-turbo', 'distil-large-v3', 'tiny', 'base',
+                  'small', 'medium', 'large-v3')
 _model = None
-_model_name = None
+_model_key = None
+_cuda_dll_handles = []
+_cuda_dll_dirs = []
 
 
-def transcribe(path, progress=None):
-    global _model, _model_name
+def _register_cuda_dll_dirs():
+    """Make bundled/system CUDA 12 + cuDNN 9 DLLs discoverable on Windows.
+
+    CTranslate2 dynamically loads cublas64_12.dll/cudnn*_9.dll; having an
+    NVIDIA driver alone is not enough. The Windows build bundles only the
+    inference DLLs under nvidia/<lib>/bin. Source installs can use the
+    nvidia-*-cu12 pip packages or a system CUDA installation on PATH.
+    Registration is idempotent and harmless when no DLLs are present.
+    """
+    global _cuda_dll_handles, _cuda_dll_dirs
+    if sys.platform != 'win32' or _cuda_dll_dirs:
+        return list(_cuda_dll_dirs)
+    roots = []
+    for base in (getattr(sys, '_MEIPASS', ''), str(Path(sys.executable).parent),
+                 str(Path(sys.executable).parent / '_internal')):
+        if base:
+            roots.append(Path(base))
+    try:
+        import importlib.util
+        for pkg in ('nvidia.cublas', 'nvidia.cudnn', 'nvidia.cuda_runtime'):
+            spec = importlib.util.find_spec(pkg)
+            for loc in (getattr(spec, 'submodule_search_locations', None) or []):
+                roots.append(Path(loc).parent.parent)
+    except Exception:
+        pass
+    candidates = []
+    for root in roots:
+        candidates += [root / 'nvidia' / 'cublas' / 'bin',
+                       root / 'nvidia' / 'cudnn' / 'bin',
+                       root / 'nvidia' / 'cuda_runtime' / 'bin', root]
+    # A system CUDA/cuDNN install already on PATH remains usable.
+    candidates += [Path(x) for x in os.environ.get('PATH', '').split(os.pathsep) if x]
+    seen = set()
+    for cand in candidates:
+        try:
+            key = str(cand.resolve()).lower()
+        except Exception:
+            key = str(cand).lower()
+        if key in seen or not cand.is_dir():
+            continue
+        seen.add(key)
+        names = {x.name.lower() for x in cand.glob('*.dll')}
+        if not names.intersection({'cublas64_12.dll', 'cudnn64_9.dll',
+                                   'cudnn_ops64_9.dll', 'cudart64_12.dll'}):
+            continue
+        try:
+            _cuda_dll_handles.append(os.add_dll_directory(str(cand)))
+        except Exception:
+            pass
+        _cuda_dll_dirs.append(str(cand))
+    if _cuda_dll_dirs:
+        os.environ['PATH'] = os.pathsep.join(_cuda_dll_dirs + [os.environ.get('PATH', '')])
+    return list(_cuda_dll_dirs)
+
+
+def _asr_attempts(name, cuda_count=0, supported=()):
+    """Ordered (device, compute_type) attempts; pure for unit tests.
+
+    int8_float16 keeps turbo/distil/large comfortably inside a 4 GB laptop
+    GPU (RTX 3050 Ti) and 8 GB system RAM. float16 is the CUDA fallback.
+    CPU int8 is always last, preserving the previous behaviour.
+    """
+    attempts = []
+    if cuda_count:
+        supported = set(supported or ())
+        for compute in ('int8_float16', 'float16'):
+            if not supported or compute in supported:
+                attempts.append(('cuda', compute))
+    attempts.append(('cpu', 'int8'))
+    return attempts
+
+
+def _is_cuda_failure(exc):
+    text = f'{type(exc).__name__}: {exc}'.lower()
+    return isinstance(exc, MemoryError) or any(x in text for x in (
+        'cuda', 'cublas', 'cudnn', 'cudart', 'out of memory', 'gpu',
+        'library cublas', 'could not locate cudnn', 'no kernel image'))
+
+
+def _load_whisper_model(name, device, compute_type):
+    global _model, _model_key
+    key = (name, device, compute_type)
+    if _model is not None and _model_key == key:
+        return _model
+    # Release the previous model first: keeping e.g. small+turbo resident is
+    # wasteful on 8 GB RAM / 4 GB VRAM.
+    _model = None; _model_key = None
+    import gc; gc.collect()
     from faster_whisper import WhisperModel
-    name = os.environ.get('WHISPER_MODEL', 'small')
-    if _model is None or _model_name != name:
-        _model = WhisperModel(name, device='cpu', compute_type='int8')
-        _model_name = name
-    it, info = _model.transcribe(str(path), vad_filter=True, beam_size=5)
-    segs=[]
-    for seg in it:
-        if seg.text.strip(): segs.append({'start': float(seg.start), 'end': float(seg.end), 'text': seg.text.strip()})
-        if progress and getattr(info,'duration',0): progress(min(1,float(seg.end)/info.duration), round(float(seg.end),1), round(float(info.duration),1), 'giây đã nhận lời')
-    if not segs:
-        raise RuntimeError('Không nhận ra lời nói nào trong video.')
-    return segs, info.language
+    kwargs = {'device': device, 'compute_type': compute_type, 'num_workers': 1}
+    if device == 'cpu':
+        # i7-11800H has 8 physical cores; cap threads to limit RAM/heat.
+        kwargs['cpu_threads'] = max(1, min(8, os.cpu_count() or 4))
+    _model = WhisperModel(name, **kwargs)
+    _model_key = key
+    return _model
+
+
+def transcribe(path, progress=None, log=None):
+    global _model, _model_key
+    name = os.environ.get('WHISPER_MODEL', 'large-v3-turbo')
+    if name not in WHISPER_MODELS:
+        name = 'large-v3-turbo'
+    _register_cuda_dll_dirs()
+    cuda_count, supported = 0, ()
+    try:
+        import ctranslate2
+        cuda_count = int(ctranslate2.get_cuda_device_count())
+        if cuda_count:
+            supported = ctranslate2.get_supported_compute_types('cuda')
+    except Exception:
+        cuda_count, supported = 0, ()
+    attempts = _asr_attempts(name, cuda_count, supported)
+    last_cuda_error = None
+    for idx, (device, compute_type) in enumerate(attempts):
+        try:
+            if log:
+                where = 'GPU NVIDIA CUDA' if device == 'cuda' else 'CPU'
+                log(f'Nhận dạng bằng {name} trên {where} ({compute_type})...')
+            model = _load_whisper_model(name, device, compute_type)
+            # Sequential VAD + beam 5 is deliberate for dubbing: batched
+            # inference is faster in bulk but returns ~30 s segments and
+            # drops temperature/context safeguards, hurting subtitle timing.
+            it, info = model.transcribe(
+                str(path), vad_filter=True,
+                vad_parameters={'min_silence_duration_ms': 700},
+                beam_size=5, without_timestamps=False,
+                language='en' if name == 'distil-large-v3' else None)
+            segs = []
+            for seg in it:
+                if seg.text.strip():
+                    segs.append({'start': float(seg.start), 'end': float(seg.end),
+                                 'text': seg.text.strip()})
+                if progress and getattr(info, 'duration', 0):
+                    progress(min(1, float(seg.end) / info.duration),
+                             round(float(seg.end), 1),
+                             round(float(info.duration), 1),
+                             'giây đã nhận lời')
+            if not segs:
+                raise RuntimeError('Không nhận ra lời nói nào trong video.')
+            return segs, ('en' if name == 'distil-large-v3' else info.language)
+        except Exception as exc:
+            # Only CUDA/library/OOM failures fall back. Download, decode and
+            # no-speech errors would fail identically on CPU and must surface.
+            if device == 'cuda' and idx < len(attempts) - 1 and _is_cuda_failure(exc):
+                last_cuda_error = exc
+                _model = None; _model_key = None
+                import gc; gc.collect()
+                if log:
+                    log('GPU CUDA không dùng được, tự chuyển sang CPU int8...')
+                continue
+            raise
+    raise RuntimeError(f'Không khởi tạo được nhận dạng lời nói: {last_cuda_error}')
 
 
 # ---------- 3. Dịch ----------
@@ -1505,6 +1651,7 @@ def run_unit_checks():
     assert video_codec_args('libx264','balanced')[1:6]==['libx264','-preset','veryfast','-crf','20']
     _tts_fallback_unit_check()
     _watchdog_unit_check()
+    _asr_unit_check()
     assert '-surfaces' in video_codec_args('h264_nvenc','fast') and '-async_depth' in video_codec_args('h264_qsv','fast')
     assert 'h264_nvenc' in video_codec_args('h264_nvenc','fast') and 'h264_qsv' in video_codec_args('h264_qsv','quality') and 'h264_amf' in video_codec_args('h264_amf','balanced')
     assert 'noise=' not in nc and 'chroma_radius=1' in nc and 'iw/' not in nc and 'trunc(iw*' not in nc
@@ -1556,6 +1703,60 @@ def run_unit_checks():
     finally:
         globals().update(_saved)
     return f"{len(VOICES)} ngôn ngữ × 2 giới × {len(VOICE_PROFILES)} phong cách; nhạc/phụ đề/che chữ/tỉ lệ khung đạt"
+
+
+def _asr_unit_check():
+    """Model/device selection and CUDA->CPU fallback without downloading."""
+    assert WHISPER_MODELS[:2] == ('large-v3-turbo', 'distil-large-v3')
+    assert _asr_attempts('large-v3-turbo', 1, {'int8_float16', 'float16'}) == [
+        ('cuda', 'int8_float16'), ('cuda', 'float16'), ('cpu', 'int8')]
+    assert _asr_attempts('small', 0, ()) == [('cpu', 'int8')]
+    assert _asr_attempts('large-v3', 1, {'float16'}) == [
+        ('cuda', 'float16'), ('cpu', 'int8')]
+    assert _is_cuda_failure(RuntimeError('Library cublas64_12.dll is not found'))
+    assert not _is_cuda_failure(RuntimeError('Không nhận ra lời nói nào'))
+    # Fake model: CUDA load fails, CPU succeeds; distil forces English.
+    saved = {k: globals()[k] for k in ('_load_whisper_model', '_register_cuda_dll_dirs',
+                                       '_model', '_model_key')}
+    old_env = os.environ.get('WHISPER_MODEL')
+    calls = []
+    class _Seg:
+        start, end, text = 0.0, 1.0, 'hello'
+    class _Info:
+        duration, language = 1.0, 'en'
+    class _Fake:
+        def transcribe(self, path, **kwargs):
+            calls.append(kwargs)
+            return iter([_Seg()]), _Info()
+    def fake_load(name, device, compute):
+        calls.append((name, device, compute))
+        if device == 'cuda':
+            raise RuntimeError('Could not locate cudnn_ops64_9.dll')
+        return _Fake()
+    try:
+        globals()['_register_cuda_dll_dirs'] = lambda: []
+        globals()['_load_whisper_model'] = fake_load
+        # Pretend CUDA exists by monkeypatching attempts through env-independent
+        # path: temporarily replace _asr_attempts as transcribe resolves it.
+        saved_attempts = globals()['_asr_attempts']
+        globals()['_asr_attempts'] = lambda *a, **k: [
+            ('cuda', 'int8_float16'), ('cpu', 'int8')]
+        try:
+            os.environ['WHISPER_MODEL'] = 'distil-large-v3'
+            segs, lang = transcribe('x.mp4')
+        finally:
+            globals()['_asr_attempts'] = saved_attempts
+        assert lang == 'en' and segs[0]['text'] == 'hello'
+        assert calls[0] == ('distil-large-v3', 'cuda', 'int8_float16')
+        assert calls[1] == ('distil-large-v3', 'cpu', 'int8')
+        assert calls[2]['language'] == 'en' and calls[2]['vad_filter'] is True
+        assert calls[2]['beam_size'] == 5
+    finally:
+        globals().update(saved)
+        if old_env is None:
+            os.environ.pop('WHISPER_MODEL', None)
+        else:
+            os.environ['WHISPER_MODEL'] = old_env
 
 
 def _tts_fallback_unit_check():

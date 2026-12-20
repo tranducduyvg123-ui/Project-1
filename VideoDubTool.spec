@@ -33,6 +33,31 @@ def _pkg_data(src,dest):
 datas=[x for x in datas if not _pkg_data(*x)]; binaries=[x for x in binaries if not _pkg_data(*x)]
 _x='.exe' if sys.platform=='win32' else ''
 binaries+=[(f'build/bin/ffmpeg{_x}','bin'),(f'build/bin/ffprobe{_x}','bin')]
+# Bundle only CUDA 12/cuDNN 9 *inference* DLLs for faster-whisper GPU mode.
+# collect_all('nvidia...') would add headers/docs and *_train* DLLs (hundreds
+# of MB unused). pipeline._register_cuda_dll_dirs() looks in nvidia/<lib>/bin.
+if sys.platform=='win32':
+    import importlib.util as _ilu
+    _cuda_wanted={
+      'nvidia.cublas':('cublas','cublas64_12.dll','cublasLt64_12.dll'),
+      'nvidia.cudnn':('cudnn','cudnn64_9.dll','cudnn_adv64_9.dll',
+                      'cudnn_cnn64_9.dll','cudnn_engines_precompiled64_9.dll',
+                      'cudnn_engines_runtime_compiled64_9.dll',
+                      'cudnn_graph64_9.dll','cudnn_heuristic64_9.dll',
+                      'cudnn_ops64_9.dll'),
+      'nvidia.cuda_runtime':('cuda_runtime','cudart64_12.dll'),
+    }
+    for _pkg,_names in _cuda_wanted.items():
+        _spec=_ilu.find_spec(_pkg)
+        _locs=list(getattr(_spec,'submodule_search_locations',None) or [])
+        if not _locs: raise SystemExit(f'[spec] missing CUDA package {_pkg}; install requirements.txt')
+        _bin=os.path.join(_locs[0],'bin')
+        for _name in _names[1:]:
+            _src=os.path.join(_bin,_name)
+            if not os.path.isfile(_src): raise SystemExit(f'[spec] missing CUDA DLL {_src}')
+            binaries.append((_src,f'nvidia/{_names[0]}/bin'))
+    print('[spec] bundled CUDA inference DLLs:',len([b for b in binaries if b[1].startswith('nvidia/')]))
+
 a=Analysis([os.path.join(ROOT,'desktop.py')],pathex=[ROOT],binaries=binaries,datas=datas,
            hiddenimports=sorted(set(hidden)),
            excludes=['tkinter','matplotlib','scipy','pandas','IPython','pytest','PyQt5','PyQt6','PySide2','PySide6'])

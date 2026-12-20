@@ -193,14 +193,14 @@ def process(jid):
 
         step('transcribe')
         tkey = _digest({'file': name, 'size': source.stat().st_size,
-                        'whisper': os.environ.get('WHISPER_MODEL', 'small')})
+                        'whisper': os.environ.get('WHISPER_MODEL', 'large-v3-turbo'), 'asr_backend': 'fw-cuda-auto-v2'})
         cached = _cache_load(d / 'transcript-cache.json', tkey)
         if cached and cached.get('segs') and cached.get('lang'):
             segs, src_lang = cached['segs'], cached['lang']
             log(f'Dùng lại kết quả nhận lời đã lưu: {len(segs)} câu, ngôn ngữ gốc: {src_lang}')
         else:
             log('Đang nhận dạng lời nói (lần đầu có thể mất thời gian tải mô hình)...')
-            segs, src_lang = P.transcribe(source, progress=cb('transcribe'))
+            segs, src_lang = P.transcribe(source, progress=cb('transcribe'), log=log)
             _cache_save(d / 'transcript-cache.json', tkey, {'segs': segs, 'lang': src_lang})
             log(f'Nhận được {len(segs)} câu, ngôn ngữ gốc: {src_lang}')
         finish('transcribe')

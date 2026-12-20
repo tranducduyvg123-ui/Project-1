@@ -5,11 +5,11 @@ from pathlib import Path
 from . import paths
 
 FILE = paths.DATA_DIR / 'config.json'
-WHISPER_MODELS = ['tiny', 'base', 'small', 'medium', 'large-v3']
+WHISPER_MODELS = ['large-v3-turbo', 'distil-large-v3', 'tiny', 'base', 'small', 'medium', 'large-v3']
 PROVIDERS = ('anthropic', 'gemini', 'openai', 'deepseek', 'openrouter', 'custom')
 DEFAULTS = {'provider': 'anthropic', 'api_key': '', 'gemini_api_key': '', 'openai_api_key': '',
             'deepseek_api_key': '', 'openrouter_api_key': '', 'custom_api_key': '',
-            'whisper_model': 'small', 'claude_model': 'claude-sonnet-5-5',
+            'whisper_model': 'large-v3-turbo', 'claude_model': 'claude-sonnet-5-5',
             'gemini_model': 'gemini-2.5-flash', 'openai_model': 'gpt-4o-mini',
             'deepseek_model': 'deepseek-chat', 'openrouter_model': 'openai/gpt-4o-mini',
             'custom_model': '', 'custom_base_url': '', 'output_dir': ''}

@@ -14,7 +14,7 @@
 ## Dùng lần đầu
 1. Cài và mở Video Dub Tool. Hộp **Cài đặt** tự hiện: dán khóa API Anthropic (console.anthropic.com), bấm **Kiểm tra khóa**, rồi **Lưu**.
 2. Dán link hoặc chọn file, chọn ngôn ngữ, bấm **Thêm vào hàng đợi**.
-3. Lần xử lý đầu tiên, app tải mô hình nhận dạng lời nói (khoảng 480 MB với `small`), cần có mạng. Từ lần sau không tải lại.
+3. Lần xử lý đầu tiên, app tải mô hình nhận dạng lời nói (mặc định `large-v3-turbo`, khoảng 1,62 GB; có thể chọn `small` khoảng 480 MB trong Cài đặt), cần có mạng. Từ lần sau không tải lại.
 4. Video xong nằm trong thư mục `Documents\VideoDubTool` (đổi được trong Cài đặt). Mỗi video có nút **Mở video** và **Hiện trong thư mục**.
 
 Dữ liệu, mô hình và nhật ký lỗi (`app.log`) nằm trong `%LOCALAPPDATA%\VideoDubTool`. Khóa API lưu ở `config.json` trong thư mục đó, dạng chữ thường, chỉ tài khoản Windows của bạn truy cập được theo mặc định.
@@ -26,7 +26,7 @@ Dữ liệu, mô hình và nhật ký lỗi (`app.log`) nằm trong `%LOCALAPPDA
 - Kiểm thử phần lõi từ mã nguồn: `pip install -r requirements.txt -r requirements-dev.txt`, rồi `python tests/test_app.py`.
 
 ## Cách hoạt động
-Tải (yt-dlp) → nhận lời (faster-whisper, chạy trên CPU) → dịch (Claude) → giọng đọc (Microsoft Edge TTS, miễn phí, cần mạng) → xuất video (ffmpeg, đi kèm sẵn trong app).
+Tải (yt-dlp) → nhận lời (faster-whisper; tự dùng GPU NVIDIA CUDA `int8_float16` nếu khả dụng, nếu không chuyển CPU `int8`) → dịch (Claude) → giọng đọc (Microsoft Edge TTS, miễn phí, cần mạng) → xuất video (ffmpeg, đi kèm sẵn trong app).
 Giọng đọc tự tăng tốc tối đa 1.5x để khớp từng câu, tiếng gốc được hạ nhỏ theo thanh trượt.
 
 ## Giới hạn của bản này
@@ -39,4 +39,4 @@ Giọng đọc tự tăng tốc tối đa 1.5x để khớp từng câu, tiếng
 Chỉ xử lý video bạn sở hữu hoặc được phép sử dụng.
 
 ## Giấy phép thành phần
-Bản đóng gói kèm ffmpeg (bản GPL của BtbN/FFmpeg-Builds). Nếu bạn phân phối app cho người khác, hãy tuân theo giấy phép của ffmpeg.
+Bản đóng gói kèm ffmpeg (bản GPL của BtbN/FFmpeg-Builds) và các DLL suy luận CUDA 12/cuDNN 9 của NVIDIA để nhận dạng bằng GPU. Nếu bạn phân phối app cho người khác, hãy tuân theo giấy phép của ffmpeg và điều khoản NVIDIA.
