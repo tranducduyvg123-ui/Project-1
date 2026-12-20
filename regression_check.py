@@ -652,6 +652,75 @@ def check_performance_pipeline_regressions():
         assert needle in pipeline_src, needle
 
 
+def check_hidden_console_subprocesses():
+    """Packaged GUI must never flash black console windows on rerun.
+
+    Audit every direct subprocess call in the shipped Python modules.  The
+    only exceptions are the explicit user-requested GUI openers in
+    main.open_path (Explorer/open/xdg-open); ffmpeg/ffprobe and every other
+    console child must pass hidden_subprocess_kwargs().  A Popen wrapper in
+    pipeline additionally covers library-internal children such as yt-dlp's
+    ffmpeg post-processing.
+    """
+    hidden = P.hidden_subprocess_kwargs('win32')
+    assert hidden['creationflags'] & 0x08000000  # CREATE_NO_WINDOW
+    assert hidden['startupinfo'].dwFlags & 0x00000001  # STARTF_USESHOWWINDOW
+    assert hidden['startupinfo'].wShowWindow == 0  # SW_HIDE
+    assert P.hidden_subprocess_kwargs('linux') == {}
+
+    applied = P._apply_hidden_console(
+        {'creationflags': 0x00000010 | 0x00000200},  # NEW_CONSOLE | NEW_PROCESS_GROUP
+        (['ffmpeg', '-version'],), platform='win32')
+    assert not applied['creationflags'] & 0x00000010
+    assert applied['creationflags'] & 0x08000000
+    assert applied['creationflags'] & 0x00000200
+    assert applied['startupinfo'].wShowWindow == 0
+    visible = {'creationflags': 0}
+    assert P._apply_hidden_console(
+        visible, (['explorer', '/select,C:/video.mp4'],), platform='win32') == visible
+
+    pipeline_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
+    for needle in ('def hidden_subprocess_kwargs', 'CREATE_NO_WINDOW',
+                   'STARTF_USESHOWWINDOW', 'SW_HIDE',
+                   '_install_hidden_console_popen()', '_vdt_hidden_console'):
+        assert needle in pipeline_src, f'hidden-console guard lost: {needle}'
+    spec = (ROOT / 'VideoDubTool.spec').read_text(encoding='utf-8')
+    assert 'console=False' in spec, 'packaged app must remain a GUI executable'
+
+    process_calls = {'Popen', 'run', 'call', 'check_call', 'check_output'}
+    for filename in ('desktop.py', 'pipeline.py', 'jobs.py', 'main.py',
+                     'paths.py', 'settings.py'):
+        tree = ast.parse((ROOT / filename).read_text(encoding='utf-8'),
+                         filename=filename)
+
+        def visit(node, function_name=''):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                function_name = node.name
+            if (isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == 'subprocess'
+                    and node.func.attr in process_calls):
+                keywords = {kw.arg for kw in node.keywords}
+                unpacks_hidden = any(
+                    kw.arg is None and isinstance(kw.value, ast.Call)
+                    and ((isinstance(kw.value.func, ast.Name)
+                          and kw.value.func.id == 'hidden_subprocess_kwargs')
+                         or (isinstance(kw.value.func, ast.Attribute)
+                             and kw.value.func.attr == 'hidden_subprocess_kwargs'))
+                    for kw in node.keywords)
+                explicit_hidden = {'creationflags', 'startupinfo'} <= keywords
+                visible_gui = (
+                    filename == 'main.py' and function_name == 'open_path')
+                assert unpacks_hidden or explicit_hidden or visible_gui, (
+                    f'{filename}:{node.lineno} subprocess.{node.func.attr} '
+                    'would flash a console window on Windows')
+            for child in ast.iter_child_nodes(node):
+                visit(child, function_name)
+
+        visit(tree)
+
+
 CHECKS = (
     ('provider test-key contract (6 providers)', check_provider_generate_and_test_key_contract),
     ('provider translation integration (6 providers)', check_provider_translation_all_providers),
@@ -665,6 +734,7 @@ CHECKS = (
     ('packaged app endpoint smoke contract', check_packaged_smoke_contract),
     ('performance: parallel translation/TTS, OCR cache, stage timing',
      check_performance_pipeline_regressions),
+    ('hidden Windows console for every subprocess', check_hidden_console_subprocesses),
 )
 
 

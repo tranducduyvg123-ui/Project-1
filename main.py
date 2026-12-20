@@ -338,7 +338,7 @@ def upload_music(file: UploadFile = File(...)):
         probe = subprocess.run(
             ['ffprobe', '-v', 'error', '-select_streams', 'a', '-show_entries',
              'stream=codec_type', '-of', 'csv=p=0', str(dst)],
-            capture_output=True, timeout=30)
+            capture_output=True, timeout=30, **P.hidden_subprocess_kwargs())
         if b'audio' not in probe.stdout:
             raise HTTPException(400, 'File không chứa âm thanh hợp lệ.')
     except HTTPException:
@@ -730,7 +730,7 @@ def job_thumbnail(jid: str):
             if Path(o.get('path','')).is_file(): src=Path(o['path']); break
         if src is None and j.get('file') and (d/j['file']).is_file(): src=d/j['file']
         if src is None: raise HTTPException(404,'Chưa có thumbnail.')
-        r=subprocess.run(['ffmpeg','-y','-v','error','-ss','1','-i',str(src),'-frames:v','1','-vf','scale=320:-2',str(thumb)],capture_output=True,timeout=30)
+        r=subprocess.run(['ffmpeg','-y','-v','error','-ss','1','-i',str(src),'-frames:v','1','-vf','scale=320:-2',str(thumb)],capture_output=True,timeout=30,**P.hidden_subprocess_kwargs())
         if r.returncode or not thumb.is_file(): raise HTTPException(404,'Không tạo được thumbnail.')
     return FileResponse(thumb, media_type='image/jpeg')
 @app.delete('/api/jobs/{jid}')

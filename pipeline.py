@@ -82,9 +82,99 @@ LANG_NAMES = {
 }
 
 
+class _HiddenStartupInfo:
+    """Fallback used only by cross-platform regression tests."""
+
+    def __init__(self):
+        self.dwFlags = 0
+        self.wShowWindow = 0
+
+
+def hidden_subprocess_kwargs(platform=None):
+    """Kwargs that keep console child processes invisible on Windows.
+
+    The packaged app is a GUI executable (PyInstaller ``console=False``), so
+    every console child (ffmpeg/ffprobe and helpers spawned by libraries)
+    would otherwise allocate a new black console window.  CREATE_NO_WINDOW
+    prevents that allocation; STARTUPINFO/SW_HIDE is belt-and-braces for
+    children that still create a window.
+    """
+    if (platform or sys.platform) != 'win32':
+        return {}
+    startupinfo = getattr(subprocess, 'STARTUPINFO', _HiddenStartupInfo)()
+    startupinfo.dwFlags |= getattr(subprocess, 'STARTF_USESHOWWINDOW', 0x00000001)
+    startupinfo.wShowWindow = getattr(subprocess, 'SW_HIDE', 0)
+    return {
+        'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000),
+        'startupinfo': startupinfo,
+    }
+
+
+# GUI programs the user explicitly asked to see must not inherit SW_HIDE.
+_VISIBLE_GUI_COMMANDS = {
+    'explorer', 'explorer.exe', 'chrome', 'chrome.exe', 'msedge', 'msedge.exe',
+    'firefox', 'firefox.exe', 'browser', 'browser.exe', 'coccoc', 'coccoc.exe',
+}
+
+
+def _subprocess_command_name(args):
+    command = args[0] if args else ''
+    if isinstance(command, (list, tuple)):
+        command = command[0] if command else ''
+    return os.path.basename(str(command)).lower()
+
+
+def _apply_hidden_console(kwargs, args=(), platform=None):
+    """Return kwargs with hidden-console settings, preserving caller options."""
+    if (platform or sys.platform) != 'win32':
+        return kwargs
+    if _subprocess_command_name(args) in _VISIBLE_GUI_COMMANDS:
+        return kwargs
+    hidden = hidden_subprocess_kwargs(platform)
+    flags = int(kwargs.get('creationflags') or 0)
+    # CREATE_NEW_CONSOLE would defeat CREATE_NO_WINDOW; this app never wants
+    # a visible child console, including helpers spawned inside yt-dlp.
+    flags &= ~getattr(subprocess, 'CREATE_NEW_CONSOLE', 0x00000010)
+    kwargs['creationflags'] = flags | hidden['creationflags']
+    startupinfo = kwargs.get('startupinfo') or hidden['startupinfo']
+    startupinfo.dwFlags |= getattr(subprocess, 'STARTF_USESHOWWINDOW', 0x00000001)
+    startupinfo.wShowWindow = getattr(subprocess, 'SW_HIDE', 0)
+    kwargs['startupinfo'] = startupinfo
+    return kwargs
+
+
+def _install_hidden_console_popen():
+    """Hide consoles for subprocesses spawned by dependencies too.
+
+    Direct calls below pass hidden_subprocess_kwargs() explicitly.  This
+    wrapper covers library-internal calls (notably yt-dlp's ffmpeg
+    post-processing) that the app cannot annotate at the call site.
+    """
+    if sys.platform != 'win32' or getattr(subprocess.Popen, '_vdt_hidden_console', False):
+        return
+    original_popen = subprocess.Popen
+
+    def hidden_popen(*args, **kwargs):
+        # Normalize the two positional slots some libraries may use, so
+        # injecting keyword arguments cannot create duplicate values.
+        args = list(args)
+        if len(args) > 13:
+            kwargs.setdefault('creationflags', args.pop(13))
+        if len(args) > 12:
+            kwargs.setdefault('startupinfo', args.pop(12))
+        return original_popen(*args, **_apply_hidden_console(kwargs, args))
+
+    hidden_popen._vdt_hidden_console = True
+    hidden_popen._vdt_original = original_popen
+    subprocess.Popen = hidden_popen
+
+
+_install_hidden_console_popen()
+
+
 def run(cmd, cwd=None):
-    flags = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0  # không nháy cửa sổ đen
-    p = subprocess.run(cmd, cwd=cwd, capture_output=True, creationflags=flags)
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True,
+                       **hidden_subprocess_kwargs())
     if p.returncode:
         raise RuntimeError(p.stderr.decode('utf-8', 'replace')[-700:] or 'Lệnh thất bại')
     return p.stdout
@@ -2341,7 +2431,8 @@ def _scene_cut_times(job_dir, source_name, timeout=600):
         proc = subprocess.run(
             ['ffmpeg', '-v', 'info', '-i', source_name, '-vf',
              "select='gt(scene,0.35)',showinfo", '-an', '-f', 'null', '-'],
-            cwd=job_dir, capture_output=True, timeout=max(5.0, float(timeout)))
+            cwd=job_dir, capture_output=True, timeout=max(5.0, float(timeout)),
+            **hidden_subprocess_kwargs())
         text = proc.stderr.decode('utf-8', 'replace')
     except Exception:
         return ()
@@ -2707,11 +2798,10 @@ def _scan_preview_thumbnails(frame, boxes, o, out_before, out_after):
     from PIL import Image
     with Image.open(frame) as image:
         size = image.size
-    flags = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
     before = subprocess.run(
         ['ffmpeg', '-y', '-v', 'error', '-i', str(frame),
          '-vf', 'scale=480:-2', '-frames:v', '1', '-q:v', '4', str(out_before)],
-        capture_output=True, timeout=60, creationflags=flags)
+        capture_output=True, timeout=60, **hidden_subprocess_kwargs())
     if before.returncode or not Path(out_before).is_file():
         raise RuntimeError('Không tạo được thumbnail gốc từ khung đã quét.')
     if boxes:
@@ -2724,7 +2814,7 @@ def _scan_preview_thumbnails(frame, boxes, o, out_before, out_after):
         ['ffmpeg', '-y', '-v', 'error', '-i', str(frame),
          '-filter_complex', graph, '-map', '[vout]',
          '-frames:v', '1', '-q:v', '4', str(out_after)],
-        capture_output=True, timeout=60, creationflags=flags)
+        capture_output=True, timeout=60, **hidden_subprocess_kwargs())
     if after.returncode or not Path(out_after).is_file():
         # Preview must not fake the result: surface the failure.
         raise RuntimeError('Không tạo được thumbnail Smart Blur từ khung đã quét.')
@@ -2757,13 +2847,12 @@ def ocr_scan_video(source, work_dir, options=None, progress=None, timeout=None):
     shutil.rmtree(frames_dir, ignore_errors=True); frames_dir.mkdir()
     emit('extracting', 8, 'Đang trích khung hình mẫu…')
     remaining = max(10.0, deadline - time.monotonic())
-    flags = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
     try:
         proc = subprocess.run(
             ['ffmpeg', '-y', '-v', 'error', '-i', str(source),
              '-vf', f'fps=1/{interval:.3f},scale=960:-2,setsar=1', '-q:v', '4',
              str(frames_dir / '%05d.jpg')],
-            capture_output=True, timeout=remaining, creationflags=flags)
+            capture_output=True, timeout=remaining, **hidden_subprocess_kwargs())
     except subprocess.TimeoutExpired:
         raise OcrScanTimeout('Trích khung hình quá thời gian cho phép. Hãy bấm Quét lại.')
     if proc.returncode:
@@ -2893,11 +2982,10 @@ _ENCODER_CACHE = None
 
 def _probe_encoder(name):
     """Encoder có trong ffmpeg chưa chắc dùng được (thiếu GPU/driver): thử encode thật 3 khung."""
-    flags = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
     cmd = ['ffmpeg','-hide_banner','-loglevel','error','-f','lavfi','-i',
            'testsrc=size=256x144:rate=10','-frames:v','3'] + video_codec_args(name) + ['-f','null','-']
     try:
-        return subprocess.run(cmd,capture_output=True,timeout=10,creationflags=flags).returncode == 0
+        return subprocess.run(cmd,capture_output=True,timeout=10,**hidden_subprocess_kwargs()).returncode == 0
     except Exception:
         return False
 
@@ -3578,9 +3666,8 @@ def _run_ffmpeg_progress(cmd, cwd, dur, progress=None, log=None, encoder='ffmpeg
     """
     import queue, threading
     from collections import deque
-    flags=subprocess.CREATE_NO_WINDOW if sys.platform=='win32' else 0
     proc=subprocess.Popen(cmd,cwd=cwd,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-                          text=True,creationflags=flags)
+                          text=True,**hidden_subprocess_kwargs())
     lines=queue.Queue(); errors=deque(maxlen=40)
     def pump(stream, sink):
         try:

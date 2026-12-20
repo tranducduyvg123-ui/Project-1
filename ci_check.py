@@ -98,4 +98,11 @@ for needle in ("'sub_font': 'Arial Narrow'","'sub_scale_x': 82",'ScaleX=','Borde
     assert needle in _pipe, f'default subtitle preset pipeline lost: {needle}'
 _reg=(ROOT/'regression_check.py').read_text(encoding='utf-8')
 assert 'SKIP regression: parallel TTS benchmark (numpy not installed yet)' in _reg, 'pre-dependency numpy skip lost'
+# Packaged GUI reruns must not flash black console windows for ffmpeg/ffprobe
+# or library-internal helpers (yt-dlp post-processing).
+for needle in ('def hidden_subprocess_kwargs','CREATE_NO_WINDOW','STARTF_USESHOWWINDOW','SW_HIDE','_install_hidden_console_popen()'):
+    assert needle in _pipe, f'hidden-console pipeline guard lost: {needle}'
+assert 'console=False' in spec, 'packaged GUI console=False lost'
+assert 'check_hidden_console_subprocesses' in _reg, 'hidden-console regression audit lost'
+assert _main.count('**P.hidden_subprocess_kwargs()') >= 2, 'main ffmpeg/ffprobe hidden-console kwargs lost'
 print('ci_check OK')
