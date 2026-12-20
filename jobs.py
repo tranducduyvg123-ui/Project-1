@@ -130,7 +130,7 @@ def _stage_budgets(duration_seconds):
             'translate': 30 if dur > 60 else 15,
             'dub': 60 if dur > 60 else 30,
             'render': 110 if dur > 60 else 45,
-            'ocr_background': 90 if dur > 60 else 45,
+            'ocr_background': min(150, max(60, dur * 0.9)) if dur > 60 else 45,
             'total': 300,
         }
     return {'download': 60, 'transcribe': dur * 0.35, 'translate': 60,
@@ -299,19 +299,22 @@ def process(jid):
             # Overlap them instead of discovering OCR only at render time.
             ocr_started = time.monotonic()
             ocr_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='vdt-ocr')
+            ocr_deadline = ocr_started + budgets.get('ocr_background', 90)
             def _ocr_then_inpaint():
                 # Chain inpainting right after OCR in the background so the
                 # render stage does not wait for either: both overlap
                 # ASR/translation/TTS (GPU/network bound).
                 segs = P.ocr_segments_cached(
                     d, name, dict(o),
-                    lambda m: store.log(jid, '[ocr nền] ' + str(m)))
+                    lambda m: store.log(jid, '[ocr nền] ' + str(m)),
+                    deadline=ocr_deadline)
                 cleaned = None
                 if segs:
                     try:
                         cleaned = P.inpaint_ocr_source(
                             d, name, segs, dict(o),
-                            log=lambda m: store.log(jid, '[che text nền] ' + str(m)))
+                            log=lambda m: store.log(jid, '[che text nền] ' + str(m)),
+                            deadline=ocr_deadline)
                     except Exception:
                         cleaned = None
                 return segs, cleaned
@@ -376,6 +379,10 @@ def process(jid):
                 try:
                     segs, cleaned = ocr_future.result()
                     render_options['_ocr_segments'] = segs
+                    # Background already attempted inpaint once; render must
+                    # never retry it (that retry added ~3 minutes and made
+                    # a 9m01 job). Blur chain is the fallback instead.
+                    render_options['_disable_inpaint'] = True
                     if cleaned:
                         # Pre-cleaned source: render skips cover entirely.
                         render_options['_cleaned_source'] = cleaned

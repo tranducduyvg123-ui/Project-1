@@ -2697,6 +2697,7 @@ LAMA_MODEL_SHA256 = '1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4e
 LAMA_SECONDS_PER_PLATE = 1.8
 _LAMA_SESSION = None
 _LAMA_SESSION_TRIED = False
+_LAMA_DOWNLOAD_THREAD = None
 
 
 def _glyph_components(cv2, np, cand, h, w):
@@ -2846,12 +2847,25 @@ def _ensure_lama_model(log=None, allow_download=True):
 
 
 def _lama_session(log=None, allow_download=True):
-    global _LAMA_SESSION, _LAMA_SESSION_TRIED
+    global _LAMA_SESSION, _LAMA_SESSION_TRIED, _LAMA_DOWNLOAD_THREAD
     if _LAMA_SESSION is not None:
         return _LAMA_SESSION
-    if _LAMA_SESSION_TRIED and not allow_download:
+    # Never block a job on the 208 MB first download: it once pushed OCR
+    # background to 5m17 and the whole job to 9m01. Download in a daemon
+    # thread; this job uses Telea+quality-gate blur, the next gets LaMa.
+    _path = _lama_model_path()
+    if allow_download and not (_path.is_file() and _path.stat().st_size == LAMA_MODEL_BYTES):
+        if _LAMA_DOWNLOAD_THREAD is None or not _LAMA_DOWNLOAD_THREAD.is_alive():
+            import threading
+            _LAMA_DOWNLOAD_THREAD = threading.Thread(
+                target=lambda: _ensure_lama_model(log=log, allow_download=True),
+                daemon=True, name='vdt-lama-download')
+            _LAMA_DOWNLOAD_THREAD.start()
+            if log:
+                log('LaMa chưa có trên máy: tải nền 208 MB cho lần chạy sau; '
+                    'lần này che text bằng Telea để giữ mục tiêu 5 phút.')
         return None
-    model = _ensure_lama_model(log=log, allow_download=allow_download)
+    model = _ensure_lama_model(log=log, allow_download=False)
     _LAMA_SESSION_TRIED = True
     if model is None:
         return None
@@ -2945,7 +2959,7 @@ def _plate_key(box):
             tuple((round(a, 2), round(b, 2)) for a, b in _box_intervals(box)))
 
 
-def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None):
+def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None, deadline=None):
     """One LaMa clean plate per tracked segment, within time budget.
 
     Plates are prioritised by covered duration; segments beyond the
@@ -2966,7 +2980,10 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None):
             if b - a >= 0.4:
                 segments.append((b - a, a, b, box))
     segments.sort(key=lambda item: -item[0])
-    max_plates = max(0, int(budget * 0.55 / LAMA_SECONDS_PER_PLATE))
+    plate_window = budget * 0.45
+    if deadline is not None:
+        plate_window = min(plate_window, max(0.0, deadline - time.monotonic()) * 0.45)
+    max_plates = max(0, int(plate_window / LAMA_SECONDS_PER_PLATE))
     segments = segments[:max_plates]
     if not segments:
         return {}
@@ -2974,9 +2991,16 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None):
     plates = {}
     started = time.monotonic()
     try:
+        per_plate = LAMA_SECONDS_PER_PLATE
         for _span, a, b, box in segments:
-            if time.monotonic() - started > budget * 0.6:
+            # Adaptive: measured plate cost on this machine (CPU contention
+            # with ASR/TTS makes the 1.8s estimate optimistic) decides
+            # whether another plate fits before the hard deadline.
+            if time.monotonic() - started + per_plate > plate_window:
                 break
+            if deadline is not None and time.monotonic() + per_plate > deadline:
+                break
+            plate_started = time.monotonic()
             cap.set(cv2.CAP_PROP_POS_MSEC, (a + b) / 2 * 1000)
             ok, frame = cap.read()
             if not ok or frame is None:
@@ -2995,6 +3019,7 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None):
                 clean = _lama_inpaint_roi(session, cv2, np, roi, mask)
             except Exception:
                 break
+            per_plate = max(per_plate, time.monotonic() - plate_started)
             plates.setdefault(_plate_key(box), []).append(
                 {'a': a, 'b': b, 'rect': (x0, y0, x1, y1),
                  'clean': clean, 'mask': mask, 'ref': roi.copy()})
@@ -3126,7 +3151,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
 
 
 def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
-                       log=None, progress=None):
+                       log=None, progress=None, deadline=None):
     """Pre-pass: reconstruct glyph pixels, return cleaned file name or None.
 
     Streams decode -> glyph inpaint -> fast intermediate encode (NVENC when
@@ -3155,7 +3180,17 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
     fps = float(meta.get('fps') or 30.0)
     if not size or fps <= 0 or fps > 120:
         return None
+    entry_started = time.monotonic()
     budget = _inpaint_budget_seconds(dur)
+    if deadline is not None:
+        # Hard wall-clock cap for OCR+inpaint combined, counted from job
+        # start by the caller -- plates/download included, not after them.
+        budget = min(budget, max(0.0, deadline - entry_started))
+    if budget < 8:
+        if log:
+            log('OCR nền đã dùng gần hết ngân sách thời gian; bỏ qua inpaint, '
+                'dùng che mờ đúng vùng chữ để giữ mục tiêu 5 phút.')
+        return None
     predicted = _inpaint_predicted_seconds(dur, fps, size, boxes)
     if predicted > budget:
         if log:
@@ -3164,6 +3199,12 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
         return None
     out_name = _inpaint_cache_name(job_dir, source_name, boxes, o)
     out_path = job / out_name
+    shared = _shared_cache_dir() / out_name
+    if not out_path.is_file() and shared.is_file() and shared.stat().st_size > 0:
+        try:
+            import shutil as _sh; _sh.copy2(shared, out_path)
+        except Exception:
+            pass
     if out_path.is_file() and out_path.stat().st_size > 0:
         if log:
             log('Dùng lại video đã che text tự nhiên (inpaint) từ lần chạy trước.')
@@ -3193,11 +3234,11 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
     plates = {}
     try:
         plates = _build_lama_plates(job_dir, source_name, boxes, (w, h),
-                                    budget, log=log)
+                                    budget, log=log, deadline=deadline)
     except Exception:
         plates = {}
     state = {'lama_plates': plates}
-    done, inpainted, started = 0, 0, time.monotonic()
+    done, inpainted, started = 0, 0, entry_started  # budget counts plates too
     try:
         while True:
             raw = decode.stdout.read(frame_bytes)
@@ -3262,6 +3303,10 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
                 'không để chữ gốc hiện lên video.')
         return None
     tmp.replace(out_path)
+    try:
+        import shutil as _sh; _sh.copy2(out_path, _shared_cache_dir() / out_name)
+    except Exception:
+        pass
     if log:
         log(f'Đã che text tự nhiên bằng tái tạo nền (inpaint {inpainted} lượt vùng chữ, '
             f'LaMa {int(quality.get("lama") or 0)} lượt, kiểm tra chất lượng '
@@ -3341,13 +3386,33 @@ def _ocr_sample_interval(duration_seconds):
     return max(1.5, dur / 200.0)
 
 
-def _ocr_cache_key(job_dir, source_name, o):
-    source = Path(job_dir) / source_name
+def _shared_cache_dir():
+    local = os.environ.get('LOCALAPPDATA')
+    base = Path(local) / 'VideoDubTool' if local else Path.home() / '.cache' / 'video-dub-tool'
+    path = base / 'cache' / 'inpaint'
     try:
-        stat = source.stat()
-        fingerprint = f'{source_name}|{stat.st_size}|{stat.st_mtime_ns}'
-    except OSError:
-        fingerprint = str(source_name)
+        path.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    return path
+
+
+def _content_fingerprint(path):
+    try:
+        size = Path(path).stat().st_size
+        digest = hashlib.sha256(str(size).encode())
+        with open(path, 'rb') as fh:
+            for offset in (0, max(0, size // 2 - 131072), max(0, size - 262144)):
+                fh.seek(offset); digest.update(fh.read(262144))
+        return digest.hexdigest()
+    except Exception:
+        return str(path)
+
+
+def _ocr_cache_key(job_dir, source_name, o):
+    # Content fingerprint (not name/mtime) so reruns and duplicate jobs
+    # reuse OCR instead of rescanning for minutes.
+    fingerprint = _content_fingerprint(Path(job_dir) / source_name)
     relevant = {k: o.get(k) for k in (
         'cover_sensitivity', 'cover_padding')}
     return hashlib.sha256(json.dumps(
@@ -3355,7 +3420,7 @@ def _ocr_cache_key(job_dir, source_name, o):
         sort_keys=True).encode('utf-8')).hexdigest()
 
 
-def ocr_segments_cached(job_dir, source_name, options=None, log=None):
+def ocr_segments_cached(job_dir, source_name, options=None, log=None, deadline=None):
     """OCR boxes with a per-job cache; safe to run in a background thread."""
     o = normalize_render_options(options)
     cache = Path(job_dir) / 'ocr-cache.json'
@@ -3368,7 +3433,7 @@ def ocr_segments_cached(job_dir, source_name, options=None, log=None):
             return [tuple(box) for box in data['boxes']]
     except Exception:
         pass
-    boxes = _ocr_segments(job_dir, source_name, o, log=log)
+    boxes = _ocr_segments(job_dir, source_name, o, log=log, deadline=deadline)
     try:
         tmp = cache.with_suffix('.tmp')
         tmp.write_text(json.dumps({'key': key, 'boxes': boxes}), encoding='utf-8')
@@ -3378,7 +3443,7 @@ def ocr_segments_cached(job_dir, source_name, options=None, log=None):
     return boxes
 
 
-def _ocr_segments(job_dir, source_name, o, log=None):
+def _ocr_segments(job_dir, source_name, o, log=None, deadline=None):
     """Detect persistent text lines; return timed, sanitized OCR boxes."""
     import glob, os, shutil
     from concurrent.futures import ThreadPoolExecutor
@@ -3400,7 +3465,7 @@ def _ocr_segments(job_dir, source_name, o, log=None):
                  '-vf', f'fps=1/{interval:.3f},scale=960:-2,setsar=1', '-q:v', '4',
                  str(work / '%05d.jpg')], cwd=job_dir)
             frames = sorted(glob.glob(str(work / '*.jpg')))
-            raw = _detect_ocr_raw(frames, interval, dur, o, log=log)
+            raw = _detect_ocr_raw(frames, interval, dur, o, log=log, deadline=deadline)
             cuts = cuts_future.result()
         return _cluster_ocr_detections(raw, interval, dur, max_boxes=_ocr_max_boxes(dur),
                                        scene_cuts=cuts)
@@ -3502,7 +3567,8 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
     raw_by_index = {}
     zone_hits = {'top': 0, 'bottom': 0}
     for i in range(probe):
-        _scan_deadline_check(deadline)
+        if deadline is not None and time.monotonic() > deadline:
+            break
         t0 = i * interval
         try:
             dets = _rapidocr_detect_frame(
@@ -3529,7 +3595,8 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
         log(f'OCR: chữ gốc nằm ở vùng {zones[0]}, bỏ lượt quét vùng còn lại để tăng tốc.')
 
     def detect(i):
-        _scan_deadline_check(deadline)
+        if deadline is not None and time.monotonic() > deadline:
+            return i, []  # hard cap: keep partial detections, stop scanning
         t0 = i * interval
         try:
             return i, _rapidocr_detect_frame(

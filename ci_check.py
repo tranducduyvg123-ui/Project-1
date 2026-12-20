@@ -111,3 +111,17 @@ assert 'console=False' in spec, 'packaged GUI console=False lost'
 assert 'check_hidden_console_subprocesses' in _reg, 'hidden-console regression audit lost'
 assert _main.count('**P.hidden_subprocess_kwargs()') >= 2, 'main ffmpeg/ffprobe hidden-console kwargs lost'
 print('ci_check OK')
+
+# ocr-hard-deadline guards (9m01 regression: OCR bg 5m17 + render retry)
+def _ocr_deadline_guards():
+    import pathlib as _pl
+    pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
+    jobs = _pl.Path('jobs.py').read_text('utf-8') if _pl.Path('jobs.py').exists() else ''
+    if pipe:
+        assert '_LAMA_DOWNLOAD_THREAD' in pipe and 'tải nền 208 MB' in pipe
+        assert 'entry_started' in pipe and 'deadline=deadline' in pipe
+        assert 'hard cap: keep partial detections' in pipe
+    if jobs:
+        assert "render_options['_disable_inpaint'] = True" in jobs
+        assert 'ocr_deadline' in jobs
+_ocr_deadline_guards()
