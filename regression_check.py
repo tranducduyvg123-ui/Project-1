@@ -487,6 +487,11 @@ def check_ui_ids_handlers_and_api_contract():
         ('POST', '/api/jobs/{jid}/retry'), ('POST', '/api/jobs/{jid}/pause'),
         ('POST', '/api/jobs/{jid}/resume'), ('POST', '/api/jobs/{jid}/cancel'),
         ('GET', '/api/jobs/{jid}/thumbnail'), ('DELETE', '/api/jobs/{jid}'),
+        ('POST', '/api/local-preview'), ('GET', '/api/local-preview/{pid}'),
+        ('POST', '/api/local-preview/{pid}/proxy'),
+        ('GET', '/api/local-preview/{pid}/thumb'),
+        ('GET', '/api/local-preview/{pid}/original'),
+        ('GET', '/api/local-preview/{pid}/proxy'),
         ('POST', '/api/open'),
     }
     assert required_routes <= routes, sorted(required_routes - routes)
@@ -504,6 +509,26 @@ def check_ui_ids_handlers_and_api_contract():
                    '_cookie_source_default', '_model_not_empty', 'max_tokens=64'):
         assert needle in main_src, f'empty-settings test-key guard lost: {needle}'
     assert "cookie_profile: $('#cookieProfile').value || 'Default'" in js
+
+    # Preview modal regression: HEVC black picture + dialog overflow/clipped controls.
+    css = (ROOT / 'style.css').read_text(encoding='utf-8')
+    for needle in ('dialog.video-preview-dialog{', 'width:min(94vw,960px)',
+                   'dialog.video-preview-dialog video{', 'width:100%',
+                   'object-fit:contain', 'max-height:calc(100vh - 150px)'):
+        assert needle in css, f'preview modal CSS lost: {needle}'
+    assert 'width:min(80vw,900px)' not in js, 'video must not overflow its dialog'
+    for needle in ('canvasIsBlack', 'backendPreview', 'waitProxy', 'openVideoPreview',
+                   '/api/local-preview', 'needsProxy', 'stopVideoPreview',
+                   'previewingFile===x', "addEventListener('cancel',stop)",
+                   "addEventListener('pagehide',stopVideoPreview)"):
+        assert needle in js, f'preview codec fallback lost: {needle}'
+    assert 'v.pause()' in js and "v.removeAttribute('src')" in js and 'v.load()' in js
+    assert 'URL.revokeObjectURL(x.url)' in js
+    assert not P.preview_playable('.mp4', 'hevc', 'aac')
+    assert P.preview_playable('.mp4', 'h264', 'aac')
+    main_src2 = (ROOT / 'main.py').read_text(encoding='utf-8')
+    for needle in ('make_preview_thumbnail', 'make_preview_proxy', 'probe_media'):
+        assert needle in main_src2, f'preview backend lost: {needle}'
 
 
 def check_packaged_smoke_contract():

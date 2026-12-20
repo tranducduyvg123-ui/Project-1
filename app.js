@@ -100,18 +100,124 @@ function renderFiles(){
  updateCounts();
  if (typeof updatePreview === 'function') updatePreview();
 }
-async function probeFile(x){const v=document.createElement('video');v.muted=true;v.playsInline=true;v.preload='metadata';v.src=x.url;await new Promise(r=>{v.onloadedmetadata=r;v.onerror=r;setTimeout(r,4000);});x.duration=v.duration;x.width=v.videoWidth;x.height=v.videoHeight;try{v.currentTime=Math.min(1,(v.duration||2)/10);await new Promise(r=>{v.onseeked=r;v.onerror=r;setTimeout(r,3000);});const c=document.createElement('canvas');c.width=320;c.height=Math.max(90,Math.round(320*(v.videoHeight||9)/(v.videoWidth||16)));c.getContext('2d').drawImage(v,0,0,c.width,c.height);x.thumb=c.toDataURL('image/jpeg',.72);}catch{}renderFiles();}
+function canvasIsBlack(c){try{const d=c.getContext('2d').getImageData(0,0,c.width,c.height).data;let sum=0,n=0;for(let i=0;i<d.length;i+=64){sum+=d[i]+d[i+1]+d[i+2];n++;}return !n||sum/(n*3)<8;}catch{return false;}}
+async function backendPreview(x){
+ if(x.previewId||x.previewPending)return x.previewInfo||null;
+ x.previewPending=true;
+ try{
+  const form=new FormData();form.append('file',x.file);
+  const r=await fetch('/api/local-preview',{method:'POST',body:form});
+  const info=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(info.detail||'Không tạo được bản xem trước.');
+  x.previewId=info.id;x.previewInfo=info;
+  if(info.thumb_url)x.thumb=info.thumb_url;
+  if(info.duration)x.duration=info.duration;
+  if(info.width){x.width=info.width;x.height=info.height;}
+  renderFiles();
+  return info;
+ }catch(e){x.previewError=e.message;return null;}
+ finally{x.previewPending=false;}
+}
+async function waitProxy(x,onStatus){
+ let info=x.previewInfo||await backendPreview(x);
+ while(info&&!info.video_url&&info.status!=='error'){
+  if(onStatus)onStatus('Codec video không phát trực tiếp được, đang tạo bản xem trước H.264…');
+  await new Promise(r=>setTimeout(r,1500));
+  const r=await fetch('/api/local-preview/'+info.id);
+  info=await r.json().catch(()=>null);
+  x.previewInfo=info;
+  if(info&&info.thumb_url&&x.thumb!==info.thumb_url){x.thumb=info.thumb_url;renderFiles();}
+ }
+ if(info&&info.status==='error')throw new Error(info.error||'Không tạo được bản xem trước.');
+ return info;
+}
+async function probeFile(x){
+ const v=document.createElement('video');v.muted=true;v.playsInline=true;v.preload='metadata';v.src=x.url;
+ await new Promise(r=>{v.onloadedmetadata=r;v.onerror=r;setTimeout(r,4000);});
+ x.duration=v.duration;x.width=v.videoWidth;x.height=v.videoHeight;
+ let black=!v.videoWidth;
+ if(v.videoWidth){
+  for(const frac of [0.1,0.25,0.5]){
+   try{
+    v.currentTime=Math.min(Math.max(0.1,(v.duration||2)*frac),(v.duration||2)-0.05);
+    await new Promise(r=>{v.onseeked=r;v.onerror=r;setTimeout(r,3000);});
+    const c=document.createElement('canvas');c.width=320;c.height=Math.max(90,Math.round(320*(v.videoHeight||9)/(v.videoWidth||16)));
+    c.getContext('2d').drawImage(v,0,0,c.width,c.height);
+    if(!canvasIsBlack(c)){x.thumb=c.toDataURL('image/jpeg',.72);black=false;break;}
+    black=true;
+   }catch{black=true;}
+  }
+ }
+ renderFiles();
+ // HEVC & friends: metadata/audio load but picture stays black in WebView2.
+ // Ask the backend (FFmpeg) for a real thumbnail + H.264 proxy instead.
+ if(black){x.needsProxy=true;backendPreview(x);}
+}
 function addFiles(list){[...list].filter(f=>f.type.startsWith('video/')||/\.(mp4|mov|mkv|webm|avi)$/i.test(f.name)).forEach(f=>{if(!selectedFiles.some(x=>x.file.name===f.name&&x.file.size===f.size)){const x={file:f,selected:true,url:URL.createObjectURL(f),thumb:'',duration:NaN,width:0,height:0};selectedFiles.push(x);probeFile(x);}});renderFiles();}
 $('#files').addEventListener('change',()=>{addFiles($('#files').files);$('#files').value='';});
 document.addEventListener('click',e=>{
- const rm=e.target.closest('[data-rmfile]');if(rm){const x=selectedFiles.splice(Number(rm.dataset.rmfile),1)[0];if(x)URL.revokeObjectURL(x.url);renderFiles();return;}
+ const rm=e.target.closest('[data-rmfile]');if(rm){const x=selectedFiles.splice(Number(rm.dataset.rmfile),1)[0];
+  if(x){if(previewingFile===x){const d=$('#videoPreview');stopVideoPreview();if(d&&d.open)d.close();}
+   URL.revokeObjectURL(x.url);}renderFiles();return;}
  const all=e.target.closest('[data-selectall]');if(all){const v=all.dataset.selectall==='1';selectedFiles.forEach(x=>x.selected=v);linkState.forEach((_,k)=>linkState.set(k,v));renderFiles();return;}
- const pv=e.target.closest('[data-previewfile]');if(pv){const x=selectedFiles[Number(pv.dataset.previewfile)];if(x){let d=$('#videoPreview');if(!d){d=document.createElement('dialog');d.id='videoPreview';d.innerHTML='<button type="button" class="ghost" onclick="this.parentElement.close()">Đóng</button><video controls style="width:min(80vw,900px);max-height:75vh"></video>';document.body.append(d);}d.querySelector('video').src=x.url;d.showModal();}}
+ const pv=e.target.closest('[data-previewfile]');if(pv){const x=selectedFiles[Number(pv.dataset.previewfile)];if(x)openVideoPreview(x);}
 });
 document.addEventListener('change',e=>{
  const fc=e.target.closest('[data-filecheck]');if(fc){selectedFiles[Number(fc.dataset.filecheck)].selected=fc.checked;renderFiles();}
  const lc=e.target.closest('[data-linkcheck]');if(lc){linkState.set(lc.dataset.linkcheck,lc.checked);renderFiles();}
 });
+
+let previewingFile=null;
+function stopVideoPreview(){
+ const d=$('#videoPreview');if(!d)return;
+ const v=d.querySelector('#vpVideo');
+ if(v){try{v.pause();}catch{} v.onloadedmetadata=null;v.onerror=null;
+  v.removeAttribute('src');v.removeAttribute('poster');v.load();}
+ previewingFile=null;
+}
+function ensureVideoPreviewDialog(){
+ let d=$('#videoPreview');
+ if(d)return d;
+ d=document.createElement('dialog');d.id='videoPreview';d.className='video-preview-dialog';
+ d.innerHTML='<div class="vp-head"><b id="vpTitle"></b><button type="button" class="ghost" id="vpClose">Đóng</button></div>'
+  +'<video id="vpVideo" controls playsinline preload="metadata"></video>'
+  +'<p id="vpStatus" class="small muted" role="status"></p>';
+ document.body.append(d);
+ const stop=stopVideoPreview;
+ d.querySelector('#vpClose').addEventListener('click',()=>d.close());
+ d.addEventListener('close',stop);
+ d.addEventListener('cancel',stop);
+ d.addEventListener('click',e=>{if(e.target===d)d.close();});
+ return d;
+}
+async function openVideoPreview(x){
+ previewingFile=x;
+ const d=ensureVideoPreviewDialog(),v=d.querySelector('#vpVideo'),st=d.querySelector('#vpStatus');
+ d.querySelector('#vpTitle').textContent=x.file.name;
+ st.textContent='';
+ if(!d.open)d.showModal();
+ const play=src=>{v.src=src;v.load();v.play().catch(()=>{});};
+ if(x.needsProxy||x.previewId){
+  st.textContent='Đang chuẩn bị bản xem trước…';
+  try{const info=await waitProxy(x,m=>{st.textContent=m;});st.textContent='';play(info.video_url);}
+  catch(e){st.textContent=e.message;}
+  return;
+ }
+ let fellBack=false;
+ v.onerror=async()=>{
+  if(fellBack)return;fellBack=true;x.needsProxy=true;
+  st.textContent='Trình phát không hỗ trợ codec này, đang tạo bản xem trước H.264…';
+  try{const info=await waitProxy(x,m=>{st.textContent=m;});st.textContent='';play(info.video_url);}
+  catch(e){st.textContent=e.message;}
+ };
+ v.onloadedmetadata=()=>{
+  if(!v.videoWidth&&v.onerror)v.onerror();
+ };
+ play(x.url);
+}
+
+window.addEventListener('pagehide',stopVideoPreview);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stopVideoPreview();});
 const dz=$('#dropzone');
 ['dragenter','dragover'].forEach(ev=>dz.addEventListener(ev,e=>{e.preventDefault();dz.classList.add('drag');}));
 ['dragleave','drop'].forEach(ev=>dz.addEventListener(ev,e=>{e.preventDefault();dz.classList.remove('drag');}));

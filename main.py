@@ -622,6 +622,112 @@ def cancel_job(jid: str):
     try: jobs.store.request_cancel(jid)
     except ValueError as e: raise HTTPException(409, str(e))
     return {'ok': True}
+# ---------- xem trước file local: thumbnail + proxy khi codec không phát được ----------
+_PREVIEW_EXTS = {'.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'}
+_preview_state = {}
+_preview_lock = threading.Lock()
+
+def _preview_dir(pid):
+    if not re.fullmatch(r'[a-f0-9]{16}', pid or ''):
+        raise HTTPException(404, 'Không tìm thấy bản xem trước.')
+    return paths.DATA_DIR / 'previews' / pid
+
+def _preview_info(pid):
+    d = _preview_dir(pid)
+    meta_file = d / 'meta.json'
+    if not meta_file.is_file():
+        raise HTTPException(404, 'Không tìm thấy bản xem trước.')
+    meta = json.loads(meta_file.read_text(encoding='utf-8'))
+    with _preview_lock:
+        state = dict(_preview_state.get(pid) or {})
+    proxy = d / 'proxy.mp4'
+    status = state.get('status') or ('ready' if proxy.is_file() else
+                                     'original' if meta.get('playable') else 'pending')
+    return {
+        'id': pid, 'name': meta.get('name', ''), 'duration': meta.get('duration', 0),
+        'width': meta.get('width', 0), 'height': meta.get('height', 0),
+        'vcodec': meta.get('vcodec', ''), 'playable': bool(meta.get('playable')),
+        'status': status, 'error': state.get('error', ''),
+        'thumb_url': f'/api/local-preview/{pid}/thumb' if (d / 'thumb.jpg').is_file() else '',
+        'video_url': (f'/api/local-preview/{pid}/proxy' if proxy.is_file()
+                      else f'/api/local-preview/{pid}/original' if meta.get('playable') else ''),
+    }
+
+def _start_preview_proxy(pid):
+    d = _preview_dir(pid)
+    with _preview_lock:
+        if (_preview_state.get(pid) or {}).get('status') == 'transcoding':
+            return
+        _preview_state[pid] = {'status': 'transcoding', 'error': ''}
+    def work():
+        try:
+            meta = json.loads((d / 'meta.json').read_text(encoding='utf-8'))
+            P.make_preview_proxy(d / meta['source'], d / 'proxy.mp4')
+            with _preview_lock:
+                _preview_state[pid] = {'status': 'ready', 'error': ''}
+        except Exception as exc:  # surfaced to the UI, never a black modal
+            with _preview_lock:
+                _preview_state[pid] = {'status': 'error',
+                                       'error': 'Không tạo được bản xem trước: ' + str(exc)[:200]}
+    threading.Thread(target=work, daemon=True).start()
+
+@app.post('/api/local-preview')
+def local_preview(file: UploadFile = File(...)):
+    ext = Path(file.filename or '').suffix.lower()
+    if ext not in _PREVIEW_EXTS:
+        raise HTTPException(400, 'Định dạng video chưa hỗ trợ xem trước.')
+    pid = uuid.uuid4().hex[:16]
+    d = paths.DATA_DIR / 'previews' / pid
+    d.mkdir(parents=True, exist_ok=True)
+    src = d / ('source' + ext)
+    with src.open('wb') as out:
+        shutil.copyfileobj(file.file, out)
+    info = P.probe_media(src)
+    playable = P.preview_playable(ext, info.get('vcodec'), info.get('acodec'))
+    meta = {'name': file.filename or '', 'source': src.name, 'playable': playable, **info}
+    (d / 'meta.json').write_text(json.dumps(meta), encoding='utf-8')
+    try:
+        P.make_preview_thumbnail(src, d / 'thumb.jpg', info.get('duration', 0))
+    except Exception:
+        pass
+    if not playable:
+        _start_preview_proxy(pid)
+    return _preview_info(pid)
+
+@app.get('/api/local-preview/{pid}')
+def local_preview_status(pid: str):
+    return _preview_info(pid)
+
+@app.post('/api/local-preview/{pid}/proxy')
+def local_preview_force_proxy(pid: str):
+    _preview_info(pid)  # 404 when unknown
+    if not (_preview_dir(pid) / 'proxy.mp4').is_file():
+        _start_preview_proxy(pid)
+    return _preview_info(pid)
+
+@app.get('/api/local-preview/{pid}/thumb')
+def local_preview_thumb(pid: str):
+    thumb = _preview_dir(pid) / 'thumb.jpg'
+    if not thumb.is_file():
+        raise HTTPException(404, 'Chưa có thumbnail.')
+    return FileResponse(thumb, media_type='image/jpeg')
+
+@app.get('/api/local-preview/{pid}/original')
+def local_preview_original(pid: str):
+    d = _preview_dir(pid)
+    meta = json.loads((d / 'meta.json').read_text(encoding='utf-8'))
+    src = d / meta['source']
+    if not src.is_file():
+        raise HTTPException(404, 'Không tìm thấy file gốc.')
+    return FileResponse(src)
+
+@app.get('/api/local-preview/{pid}/proxy')
+def local_preview_proxy_file(pid: str):
+    proxy = _preview_dir(pid) / 'proxy.mp4'
+    if not proxy.is_file():
+        raise HTTPException(404, 'Bản xem trước chưa sẵn sàng.')
+    return FileResponse(proxy, media_type='video/mp4')
+
 @app.get('/api/jobs/{jid}/thumbnail')
 def job_thumbnail(jid: str):
     j=jobs.store.get(jid)

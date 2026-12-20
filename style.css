@@ -432,3 +432,13 @@ main{padding-bottom:18px}.layout{gap:12px}
 .ocr-beforeafter img{width:100%;height:auto;display:block;border-radius:8px}
 .ocr-beforeafter figcaption{font-size:12px;margin-top:4px;opacity:.85}
 @media(max-width:640px){.ocr-beforeafter{grid-template-columns:1fr}}
+
+/* Video preview modal: dialog owns the width, video never overflows it */
+dialog.video-preview-dialog{box-sizing:border-box;width:min(94vw,960px);max-width:94vw;max-height:calc(100vh - 32px);margin:auto;padding:14px;overflow:hidden}
+dialog.video-preview-dialog::backdrop{background:rgba(2,6,12,.72)}
+.vp-head{display:flex;align-items:center;gap:12px;margin-bottom:10px}
+.vp-head b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.vp-head button{flex:none}
+dialog.video-preview-dialog video{display:block;box-sizing:border-box;width:100%;max-width:100%;height:auto;max-height:calc(100vh - 150px);object-fit:contain;background:#000;border-radius:10px}
+dialog.video-preview-dialog #vpStatus{margin:8px 2px 0;min-height:1.2em}
+@media(max-width:640px){dialog.video-preview-dialog{width:96vw;max-width:96vw;padding:10px}dialog.video-preview-dialog video{max-height:calc(100vh - 140px)}}

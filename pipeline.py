@@ -3100,9 +3100,102 @@ def _compat_api_unit_check():
             else: os.environ[k] = v
 
 
+# ---------- Local preview: codec fallback + thumbnail ----------
+_PREVIEW_CONTAINERS = {'.mp4', '.m4v', '.mov', '.webm'}
+_PREVIEW_VCODECS = {'h264', 'vp8', 'vp9', 'av1'}
+_PREVIEW_ACODECS = {'', 'aac', 'mp3', 'opus', 'vorbis'}
+
+def preview_playable(ext, vcodec, acodec=''):
+    """True only when Chromium/WebView2 can be expected to show picture+sound.
+
+    HEVC/H.265 (common in Douyin/short-drama MP4s) decodes audio+duration in
+    WebView2 but leaves a black picture, so it must go through the proxy.
+    """
+    return (str(ext or '').lower() in _PREVIEW_CONTAINERS
+            and str(vcodec or '').lower() in _PREVIEW_VCODECS
+            and str(acodec or '').lower() in _PREVIEW_ACODECS)
+
+def probe_media(path):
+    """ffprobe summary: duration/size/codecs; {} when unreadable."""
+    try:
+        out = run(['ffprobe', '-v', 'error', '-show_entries',
+                   'stream=codec_type,codec_name,width,height:format=duration',
+                   '-of', 'json', str(path)])
+        data = json.loads(out.decode('utf-8', 'replace') if isinstance(out, bytes) else out)
+    except Exception:
+        return {}
+    info = {'duration': 0.0, 'width': 0, 'height': 0, 'vcodec': '', 'acodec': ''}
+    try:
+        info['duration'] = float((data.get('format') or {}).get('duration') or 0)
+    except (TypeError, ValueError):
+        pass
+    for st in data.get('streams') or []:
+        if st.get('codec_type') == 'video' and not info['vcodec']:
+            info['vcodec'] = st.get('codec_name') or ''
+            info['width'] = int(st.get('width') or 0)
+            info['height'] = int(st.get('height') or 0)
+        elif st.get('codec_type') == 'audio' and not info['acodec']:
+            info['acodec'] = st.get('codec_name') or ''
+    return info
+
+def make_preview_thumbnail(src, dst, duration=0):
+    """Extract a representative (non-black) frame with FFmpeg.
+
+    Tries several timestamps and keeps the largest JPEG: a black/fade frame
+    compresses far smaller than a real scene, so size is a cheap proxy.
+    """
+    src, dst = Path(src), Path(dst)
+    dur = float(duration or 0)
+    stamps = [dur * f for f in (0.1, 0.25, 0.5, 0.05)] if dur > 2 else [0.5, 0.0]
+    best = None
+    for i, ts in enumerate(stamps):
+        tmp = dst.with_name(f'{dst.stem}-{i}{dst.suffix}')
+        try:
+            run(['ffmpeg', '-y', '-v', 'error', '-ss', f'{max(0.0, ts):.3f}',
+                 '-i', str(src), '-frames:v', '1',
+                 '-vf', 'scale=480:-2', '-q:v', '4', str(tmp)])
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            continue
+        if tmp.is_file() and tmp.stat().st_size > 0:
+            if best is None or tmp.stat().st_size > best.stat().st_size:
+                if best is not None:
+                    best.unlink(missing_ok=True)
+                best = tmp
+            else:
+                tmp.unlink(missing_ok=True)
+    if best is None:
+        return False
+    best.replace(dst)
+    return dst.is_file()
+
+def make_preview_proxy(src, dst):
+    """Transcode an unplayable source to a small H.264/AAC MP4 preview."""
+    src, dst = Path(src), Path(dst)
+    tmp = dst.with_name(dst.stem + '.part.mp4')
+    run(['ffmpeg', '-y', '-v', 'error', '-i', str(src),
+         '-vf', "scale='min(854,iw)':-2", '-c:v', 'libx264', '-preset', 'veryfast',
+         '-crf', '23', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k',
+         '-movflags', '+faststart', str(tmp)])
+    if not tmp.is_file() or tmp.stat().st_size == 0:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError('Không tạo được bản xem trước.')
+    tmp.replace(dst)
+    return dst
+
+def _preview_unit_check():
+    assert preview_playable('.mp4', 'h264', 'aac')
+    assert preview_playable('.webm', 'vp9', 'opus')
+    assert not preview_playable('.mp4', 'hevc', 'aac')   # black picture in WebView2
+    assert not preview_playable('.mkv', 'h264', 'aac')
+    assert not preview_playable('.mp4', 'h264', 'ac3')
+    assert not preview_playable('.mp4', '', '')
+
+
 def run_unit_checks():
     """Kiểm tra hồi quy không cần mạng: catalog giọng, tuning, nhạc, phụ đề/che chữ."""
     validate_voice_catalog()
+    _preview_unit_check()
     for lang in VOICES:
         for gender in ('female','male'):
             for profile in VOICE_PROFILES:
