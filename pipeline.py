@@ -1689,8 +1689,8 @@ def _numeric_box(box, size):
     """Fraction box -> even pixel box clamped inside the probed source frame."""
     x, y, w, h = [float(v) for v in box]
     sw, sh = int(size[0]), int(size[1])
-    px = min(max(0, int(x * sw / 2) * 2), max(0, sw - 4))
-    py = min(max(0, int(y * sh / 2) * 2), max(0, sh - 4))
+    px = min(max(0, int((x * sw + 1e-6) / 2) * 2), max(0, sw - 4))
+    py = min(max(0, int((y * sh + 1e-6) / 2) * 2), max(0, sh - 4))
     pw = min(_even_at_least(w * sw, 4), sw - px)
     ph = min(_even_at_least(h * sh, 4), sh - py)
     if pw % 2: pw -= 1
@@ -2278,7 +2278,7 @@ def _blurred_cover_chain(src, dst, boxes, o, size, tag='c', use_enable=True, ocr
         if use_enable:
             intervals = _coalesce_intervals(_box_intervals(box), max_intervals=40)
             expr = '+'.join(f'between(t,{a:.2f},{max(a,b):.2f})' for a, b in intervals)
-            enable = f":enable='{expr}'"
+            enable = f":enable='{expr}'" if expr else ''
         parts.append(f'[{current}][{patch}]overlay=x={x}:y={y}{enable}[{out}]')
         current = out
     return ';'.join(parts)
@@ -2542,7 +2542,7 @@ def run_unit_checks():
         'cover_x':30,'cover_width':20})
     assert (_preset['cover_x'],_preset['cover_width']) == (0,100)
     _manual_chain = _blur_chain('vsrc','v0',.125,.7,.55,.2,
-        normalize_render_options({'cover_mode':'blur','cover_region':'custom','cover_blur':35,'cover_opacity':.6}),'manualtest',(1280,720))
+        normalize_render_options({'cover_mode':'blur','cover_region':'custom','cover_blur':35,'cover_opacity':.6}),'manualtest',size=(1280,720))
     assert 'overlay=x=160:y=504' in _manual_chain and 'colorchannelmixer=aa=0.600' in _manual_chain
     assert normalize_render_options({'export_speed':'bad'})['export_speed']=='balanced'
     ao=normalize_render_options({'aspect_ratio':'9/16','aspect_mode':'crop','aspect_offset_x':999,'aspect_offset_y':-999})
