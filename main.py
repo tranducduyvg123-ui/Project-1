@@ -65,6 +65,10 @@ class Options(BaseModel):
     cover_strength: int = Field(60, ge=0, le=100)
     cover_sensitivity: int = Field(50, ge=0, le=100)
     cover_padding: int = Field(100, ge=0, le=200)
+    ocr_ai_fallback: bool = False
+    ocr_ai_provider: Literal['gemini', 'openrouter'] = 'gemini'
+    ocr_ai_max_frames: int = Field(12, ge=1, le=30)
+    ocr_ai_model: str = Field('', max_length=80)
     # Nhạc nền (mặc định tắt = hành vi cũ)
     music_enabled: bool = False
     music_id: Optional[str] = Field(None, pattern=r'^[a-f0-9]{16}$')

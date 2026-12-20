@@ -68,6 +68,8 @@ function options() {
     cover_width: Number($('#coverWidth').value), cover_height: Number($('#coverHeight').value),
     cover_opacity: Number($('#coverOpacity').value) / 100, cover_blur: Number($('#coverBlur').value),
     cover_strength: Number($('#coverStrength').value), cover_sensitivity: Number($('#coverSensitivity').value), cover_padding: Number($('#coverPadding').value),
+    ocr_ai_fallback: $('#ocrAiFallback').checked, ocr_ai_provider: $('#ocrAiProvider').value,
+    ocr_ai_max_frames: Number($('#ocrAiMaxFrames').value),
     music_enabled: $('#musicEnabled').checked, music_id: window._musicId || null,
     music_volume: Number($('#musicVolume').value) / 100,
     music_fade_in: Number($('#musicFadeIn').value) || 0,
@@ -450,7 +452,7 @@ function updatePreview() {
     ['subLetterSpacing','subLetterSpacingOut',''],['subLineSpacing','subLineSpacingOut',''],
     ['subBoxOpacity','subBoxOpacityOut','%'],['coverX','coverXOut','%'],['coverY','coverYOut','%'],['coverWidth','coverWidthOut','%'],['coverHeight','coverHeightOut','%'],
     ['coverOpacity','coverOpacityOut','%'],['coverBlur','coverBlurOut',''],
-    ['coverStrength','coverStrengthOut','%'],['coverSensitivity','coverSensitivityOut','%'],['coverPadding','coverPaddingOut','%'],
+    ['coverStrength','coverStrengthOut','%'],['coverSensitivity','coverSensitivityOut','%'],['coverPadding','coverPaddingOut','%'],['ocrAiMaxFrames','ocrAiMaxFramesOut',''],
     ['aspectOffsetX','aspectOffsetXOut',''],['aspectOffsetY','aspectOffsetYOut','']];
   pairs.forEach(([i,o,s]) => { $('#'+o).textContent = $('#'+i).value + s; });
   const txt = $('#subPreviewText'), o = options();
