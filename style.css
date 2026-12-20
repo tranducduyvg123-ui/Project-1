@@ -376,3 +376,10 @@ main{padding-bottom:18px}.layout{gap:12px}
 @media(max-width:1280px){.stylegrid{grid-template-columns:minmax(260px,340px) minmax(0,1fr)}}
 @media(max-width:1024px){.stylegrid{grid-template-columns:minmax(0,1fr)}.previewwrap{position:static}.preview{width:min(100%,calc(38vh * 16 / 9))}}
 @media(max-width:640px){.tabpanel .grid{grid-template-columns:minmax(0,1fr)}.tab{font-size:12px;padding-inline:2px}.preset-reset{margin-left:0}.origbot{bottom:25%}}
+
+/* Typography phụ đề: B/I/U + độ đậm/bóng/giãn */
+.typo-toggles{display:flex;flex-wrap:wrap;gap:6px;align-content:start}
+.typo-toggles .typo{display:inline-flex;align-items:center;gap:5px;padding:6px 10px;border:1px solid var(--line,rgba(255,255,255,.14));border-radius:999px;cursor:pointer}
+.typo-toggles .typo:has(input:checked){border-color:#2dd4bf;background:rgba(45,212,191,.14)}
+#subFont{font-size:14px}
+#fontHint{display:block;margin-top:4px}

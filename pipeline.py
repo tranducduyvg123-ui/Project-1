@@ -1283,10 +1283,110 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
 # ---------- 6. Render ----------
 # Tùy chọn phụ đề + che chữ gốc. Mọi giá trị đều qua danh sách trắng/kẹp khoảng
 # ở normalize_render_options() nên không chèn được filter FFmpeg tùy ý.
-SUB_FONTS = ('Arial', 'DejaVu Sans', 'Tahoma', 'Verdana')
+# Font phổ biến trên Windows, đều có dấu Romania (ă â î ș ț) + tiếng Việt.
+# Danh sách này là gợi ý an toàn khi không dò được font hệ thống; font thật
+# trên máy người dùng được bổ sung bởi available_subtitle_fonts().
+SUB_FONTS = (
+    'Arial', 'Segoe UI', 'Tahoma', 'Verdana', 'Calibri', 'Cambria',
+    'Candara', 'Constantia', 'Corbel', 'Georgia', 'Trebuchet MS',
+    'Times New Roman', 'Courier New', 'Consolas', 'Comic Sans MS',
+    'Franklin Gothic Medium', 'Lucida Sans Unicode', 'Microsoft Sans Serif',
+    'Palatino Linotype', 'Book Antiqua', 'Century Gothic', 'Garamond',
+    'Impact', 'Arial Black', 'Bahnschrift', 'Ebrima', 'Leelawadee UI',
+    'Segoe UI Semibold', 'Segoe UI Light', 'Calibri Light', 'Cambria Math',
+    'DejaVu Sans', 'DejaVu Serif', 'Noto Sans', 'Roboto', 'Open Sans',
+    'Montserrat', 'Inter', 'Lato', 'Poppins', 'Source Sans Pro',
+)
+# Font ký hiệu/icon không đọc được phụ đề: không bao giờ đưa vào danh sách.
+_FONT_DENY = ('wingdings', 'webdings', 'marlett', 'symbol', 'ms outlook',
+              'ms reference specialty', 'bookshelf symbol', 'mt extra',
+              'holomdl2 assets', 'segoe mdl2 assets', 'segoe fluent icons')
+_FONT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 .&'_-]{0,63}$")
+_FONT_STYLE_SUFFIX = re.compile(
+    r'\s+(bold italic|bold|italic|oblique|regular|medium|semibold|demi|'
+    r'light|thin|black|heavy|condensed|narrow|book|roman)$', re.I)
+
+
+def _font_family_from_name(raw):
+    """'Arial Bold (TrueType)' / 'segoeuib.ttf' -> 'Arial' / None nếu không an toàn."""
+    name = re.sub(r'\s*\((?:true|open)type\)\s*$', '', str(raw or '').strip(), flags=re.I)
+    name = re.sub(r'\.(ttf|otf|ttc)$', '', name, flags=re.I)
+    # Tên file kiểu Arial-Bold / SegoeUI-Semibold: tách hậu tố kiểu chữ.
+    if ' ' not in name and '-' in name:
+        name = name.replace('-', ' ')
+    prev = None
+    while prev != name:
+        prev = name
+        name = _FONT_STYLE_SUFFIX.sub('', name).strip()
+    name = re.sub(r'\s+', ' ', name)
+    if not _FONT_NAME_RE.fullmatch(name):
+        return None
+    if any(d in name.lower() for d in _FONT_DENY):
+        return None
+    return name
+
+
+def _discover_system_fonts():
+    found = set()
+    if os.name == 'nt':
+        try:
+            import winreg
+            for hive, key in ((winreg.HKEY_LOCAL_MACHINE,
+                               r'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts'),
+                              (winreg.HKEY_CURRENT_USER,
+                               r'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts')):
+                try:
+                    with winreg.OpenKey(hive, key) as k:
+                        for i in range(winreg.QueryInfoKey(k)[1]):
+                            fam = _font_family_from_name(winreg.EnumValue(k, i)[0])
+                            if fam:
+                                found.add(fam)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+        dirs = [Path(os.environ.get('WINDIR', r'C:\Windows')) / 'Fonts',
+                Path(os.environ.get('LOCALAPPDATA', '')) / 'Microsoft' / 'Windows' / 'Fonts']
+    else:
+        dirs = [Path('/usr/share/fonts'), Path('/usr/local/share/fonts'),
+                Path.home() / '.fonts', Path.home() / '.local/share/fonts']
+    for d in dirs:
+        try:
+            for f in d.rglob('*'):
+                if f.suffix.lower() in ('.ttf', '.otf', '.ttc'):
+                    fam = _font_family_from_name(f.stem)
+                    if fam:
+                        found.add(fam)
+        except OSError:
+            pass
+    return found
+
+
+def available_subtitle_fonts():
+    """Font gợi ý (đã kiểm dấu Romania/Việt) + font thật trên máy, đã lọc an toàn.
+
+    Trả [{'name':..., 'source':'curated'|'system'}]; font gợi ý đứng trước.
+    Tên font luôn qua regex trắng nên không chèn được filter FFmpeg.
+    """
+    system = _discover_system_fonts()
+    out = [{'name': f, 'source': 'curated'} for f in SUB_FONTS]
+    seen = {f.lower() for f in SUB_FONTS}
+    for fam in sorted(system, key=str.lower):
+        if fam.lower() not in seen:
+            seen.add(fam.lower())
+            out.append({'name': fam, 'source': 'system'})
+    return out[:600]
+
+
+def _sanitize_font(value):
+    name = re.sub(r'\s+', ' ', str(value or '').strip())
+    return name if _FONT_NAME_RE.fullmatch(name) else 'Arial'
 RENDER_DEFAULTS = {
     'sub_font': 'Arial', 'sub_size': 16, 'sub_color': '#FFFFFF',
     'sub_outline_color': '#000000', 'sub_outline': 2, 'sub_bold': False,
+    'sub_italic': False, 'sub_underline': False, 'sub_weight': 400,
+    'sub_shadow': 0, 'sub_shadow_color': '#000000',
+    'sub_letter_spacing': 0, 'sub_line_spacing': 1.15,
     'sub_box': False, 'sub_box_opacity': 0.6,
     'sub_position': 'bottom', 'sub_margin_v': 30,
     'cover_mode': 'none', 'cover_region': 'bottom',
@@ -1383,12 +1483,23 @@ def aspect_fit_warning(source_size, options=None):
 
 def normalize_render_options(opts=None):
     o = {**RENDER_DEFAULTS, **(opts or {})}
-    o['sub_font'] = o['sub_font'] if o['sub_font'] in SUB_FONTS else 'Arial'
+    o['sub_font'] = _sanitize_font(o.get('sub_font'))
     o['sub_size'] = _clamp(o['sub_size'], 10, 48, 16)
     o['sub_color'] = _hex_color(o['sub_color'], '#FFFFFF')
     o['sub_outline_color'] = _hex_color(o['sub_outline_color'], '#000000')
     o['sub_outline'] = _clamp(o['sub_outline'], 0, 6, 2)
     o['sub_bold'] = bool(o['sub_bold']); o['sub_box'] = bool(o['sub_box'])
+    o['sub_italic'] = bool(o.get('sub_italic'))
+    o['sub_underline'] = bool(o.get('sub_underline'))
+    o['sub_weight'] = int(round(_clamp(o.get('sub_weight', 400), 100, 900, 400) / 100.0)) * 100
+    # Nút Đậm và thanh độ đậm là hai mặt của một giá trị: giữ chúng khớp nhau.
+    if o['sub_bold'] and o['sub_weight'] < 600:
+        o['sub_weight'] = 700
+    o['sub_bold'] = o['sub_weight'] >= 600
+    o['sub_shadow'] = _clamp(o.get('sub_shadow', 0), 0, 8, 0)
+    o['sub_shadow_color'] = _hex_color(o.get('sub_shadow_color'), '#000000')
+    o['sub_letter_spacing'] = _clamp(o.get('sub_letter_spacing', 0), -2, 10, 0)
+    o['sub_line_spacing'] = _clamp(o.get('sub_line_spacing', 1.15), 0.9, 2.0, 1.15)
     o['sub_box_opacity'] = _clamp(o['sub_box_opacity'], 0.0, 1.0, 0.6)
     o['sub_position'] = o['sub_position'] if o['sub_position'] in ('bottom', 'top') else 'bottom'
     o['sub_margin_v'] = _clamp(o['sub_margin_v'], 0, 200, 30)
@@ -1448,17 +1559,122 @@ def subtitle_style(opts=None, output_size=None):
     margin_x = max(8, round(width * 0.04))
     margin_v = max(0, round(o['sub_margin_v'] * height / 288.0))
     outline = max(0, round(o['sub_outline'] * scale))
+    shadow = max(0, round(o['sub_shadow'] * scale))
+    spacing = round(o['sub_letter_spacing'] * scale, 1)
+    # BorderStyle=3: BackColour là nền hộp. BorderStyle=1: BackColour là màu bóng.
+    back = (_ass_color('#000000', o['sub_box_opacity']) if o['sub_box']
+            else _ass_color(o['sub_shadow_color'], 0.65 if shadow else 0))
     return (f"PlayResX={width},PlayResY={height},FontName={o['sub_font']},FontSize={font_size},"
             f"PrimaryColour={_ass_color(o['sub_color'])},"
             f"OutlineColour={_ass_color(o['sub_outline_color'])},"
-            f"BackColour={_ass_color('#000000', o['sub_box_opacity'])},"
-            f"Bold={-1 if o['sub_bold'] else 0},BorderStyle={border},"
-            f"Outline={outline},Shadow=0,WrapStyle=0,"
+            f"BackColour={back},"
+            f"Bold={-1 if o['sub_bold'] else 0},Italic={-1 if o['sub_italic'] else 0},"
+            f"Underline={-1 if o['sub_underline'] else 0},Spacing={spacing},"
+            f"BorderStyle={border},Outline={outline},Shadow={shadow},WrapStyle=0,"
             f"Alignment={8 if o['sub_position'] == 'top' else 2},"
             f"MarginL={margin_x},MarginR={margin_x},MarginV={margin_v}")
 
 
 STYLE = subtitle_style()
+
+
+def _ass_time(t):
+    cs = int(round(max(0.0, float(t)) * 100))
+    return f'{cs // 360000}:{cs // 6000 % 60:02}:{cs // 100 % 60:02}.{cs % 100:02}'
+
+
+def _parse_srt(text):
+    segs = []
+    for block in re.split(r'\n\s*\n', str(text or '').replace('\r\n', '\n')):
+        m = re.search(r'(\d+):(\d+):(\d+)[,.](\d+)\s*-->\s*(\d+):(\d+):(\d+)[,.](\d+)', block)
+        if not m:
+            continue
+        g = [int(x) for x in m.groups()]
+        start = g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 1000
+        end = g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 1000
+        body = block[m.end():].strip()
+        body = re.sub(r'<[^>]+>', '', body).strip()
+        if body:
+            segs.append({'start': start, 'end': max(end, start + 0.3), 'text': body})
+    return segs
+
+
+def _ass_escape(text):
+    return (str(text).replace('\\', '\\\\').replace('{', '\\{')
+            .replace('}', '\\}').replace('\n', '\\N'))
+
+
+def _wrap_subtitle_lines(text, max_chars):
+    lines = []
+    for para in str(text).split('\n'):
+        words, cur = para.split(), ''
+        for w in words:
+            if cur and len(cur) + 1 + len(w) > max_chars:
+                lines.append(cur); cur = w
+            else:
+                cur = f'{cur} {w}'.strip()
+        if cur:
+            lines.append(cur)
+    return lines or ['']
+
+
+def ass_from_srt(srt_path, ass_path, opts=None, output_size=None):
+    """SRT -> ASS để áp độ đậm 100-900 (\\b<weight>) và giãn dòng thật.
+
+    ASS/libass không có trường giãn dòng: khi giãn dòng khác mặc định, mỗi
+    dòng được đặt vị trí riêng (\\pos) với chiều cao dòng = cỡ chữ x hệ số.
+    """
+    o = normalize_render_options(opts)
+    width = int(output_size[0]) if output_size else 384
+    height = int(output_size[1]) if output_size else 288
+    scale = max(0.5, width / 288.0)
+    font_size = max(10, round(o['sub_size'] * scale))
+    margin_x = max(8, round(width * 0.04))
+    margin_v = max(0, round(o['sub_margin_v'] * height / 288.0))
+    style = subtitle_style(o, (width, height))
+    # force_style dùng khóa PlayResX=..; file ASS dùng hàng Style theo Format.
+    kv = dict(part.split('=', 1) for part in style.split(',') if '=' in part)
+    style_row = ','.join([
+        'Default', kv['FontName'], kv['FontSize'], kv['PrimaryColour'],
+        kv['PrimaryColour'], kv['OutlineColour'], kv['BackColour'], kv['Bold'],
+        kv['Italic'], kv['Underline'], '0', '100', '100', kv['Spacing'], '0',
+        kv['BorderStyle'], kv['Outline'], kv['Shadow'], kv['Alignment'],
+        kv['MarginL'], kv['MarginR'], kv['MarginV'], '1'])
+    segs = _parse_srt(Path(srt_path).read_text(encoding='utf-8', errors='replace'))
+    if not segs:
+        return False
+    override = '{\\b%d}' % o['sub_weight']
+    custom_spacing = abs(o['sub_line_spacing'] - 1.15) > 0.01
+    max_chars = max(12, int((width * 0.88) / max(1.0, font_size * 0.52)))
+    events = []
+    for seg in segs:
+        if not custom_spacing:
+            events.append((seg['start'], seg['end'],
+                           override + _ass_escape(seg['text'])))
+            continue
+        lines = _wrap_subtitle_lines(seg['text'], max_chars)
+        line_h = font_size * o['sub_line_spacing']
+        for i, line in enumerate(lines):
+            if o['sub_position'] == 'top':
+                y = margin_v + i * line_h
+                pos = '{\\an8\\pos(%d,%d)}' % (width // 2, round(y))
+            else:
+                y = height - margin_v - (len(lines) - 1 - i) * line_h
+                pos = '{\\an2\\pos(%d,%d)}' % (width // 2, round(y))
+            events.append((seg['start'], seg['end'], pos + override + _ass_escape(line)))
+    head = ('[Script Info]\nScriptType: v4.00+\n'
+            f'PlayResX: {width}\nPlayResY: {height}\nWrapStyle: 0\n'
+            'ScaledBorderAndShadow: yes\n\n[V4+ Styles]\n'
+            'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, '
+            'OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, '
+            'ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, '
+            'Alignment, MarginL, MarginR, MarginV, Encoding\n'
+            f'Style: {style_row}\n\n[Events]\n'
+            'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n')
+    body = ''.join(f'Dialogue: 0,{_ass_time(a)},{_ass_time(b)},Default,,0,0,0,,{t}\n'
+                   for a, b, t in events)
+    Path(ass_path).write_text(head + body, encoding='utf-8')
+    return True
 
 
 def _even_at_least(value, minimum=2):
@@ -2199,12 +2415,36 @@ def run_unit_checks():
                 assert cand and all(v.startswith(VOICE_LOCALES[lang]+'-') for v in cand), (lang,gender,profile,cand)
                 assert all(_voice_gender(lang, v) == gender for v in cand), (lang,gender,profile,cand)
     assert voice_tuning('energetic',999,-999,None)=={'rate':50,'pitch':-50,'volume':10}
-    o=normalize_render_options({'music_enabled':True,'music_volume':9,'music_fade_in':99,'music_fade_out':-1,'music_file':'evil.mp3;rm','sub_font':'Bad','sub_color':'red','cover_mode':'bad','cover_y':999})
+    o=normalize_render_options({'music_enabled':True,'music_volume':9,'music_fade_in':99,'music_fade_out':-1,'music_file':'evil.mp3;rm','sub_font':'Bad,FontSize=99','sub_color':'red','cover_mode':'bad','cover_y':999})
     assert o['music_volume']==1 and o['music_fade_in']==15 and o['music_fade_out']==0 and o['music_file']==''
     assert o['sub_font']=='Arial' and o['sub_color']=='#FFFFFF' and o['cover_mode']=='none' and o['cover_y']==82
     f=music_audio_filter({'music_enabled':True,'music_volume':0.15,'music_fade_in':2,'music_fade_out':3,'music_ducking':True},10,1,2)
     assert 'volume=0.150' in f and 'afade=t=in' in f and 'afade=t=out:st=7.000' in f and 'sidechaincompress' in f
     assert 'FontName=Arial' in subtitle_style({'sub_font':'Arial','sub_size':24})
+    _typo = normalize_render_options({'sub_font':'Segoe UI','sub_bold':True,'sub_weight':300,
+        'sub_italic':True,'sub_underline':True,'sub_shadow':3,'sub_letter_spacing':2,
+        'sub_line_spacing':1.6})
+    assert _typo['sub_weight'] == 700 and _typo['sub_bold'] is True
+    assert normalize_render_options({'sub_weight':900})['sub_bold'] is True
+    assert normalize_render_options({'sub_weight':200})['sub_bold'] is False
+    _st = subtitle_style(_typo, (1080, 1920))
+    assert 'FontName=Segoe UI' in _st and 'Italic=-1' in _st and 'Underline=-1' in _st
+    assert 'Shadow=' in _st and 'Spacing=' in _st and 'Bold=-1' in _st
+    assert _font_family_from_name('Arial Bold (TrueType)') == 'Arial'
+    assert _font_family_from_name('Wingdings (TrueType)') is None
+    assert _sanitize_font('x,FontSize=99') == 'Arial'
+    assert len(SUB_FONTS) >= 30 and 'Segoe UI' in SUB_FONTS
+    _fonts = available_subtitle_fonts()
+    assert _fonts and _fonts[0]['name'] == 'Arial' and all(_FONT_NAME_RE.fullmatch(f['name']) for f in _fonts)
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as _td:
+        _srt = Path(_td) / 't.srt'; _ass = Path(_td) / 't.ass'
+        _srt.write_text('1\n00:00:00,000 --> 00:00:02,000\n'
+                        'Dòng một ăâîșț rất dài để kiểm tra giãn dòng phụ đề\n'
+                        'Dòng hai ĂÂÎȘȚ\n', encoding='utf-8')
+        assert ass_from_srt(_srt, _ass, _typo, (1080, 1920))
+        _txt = _ass.read_text(encoding='utf-8')
+        assert '\\b700' in _txt and '\\pos(' in _txt and 'Segoe UI' in _txt
     import inspect; assert all('progress' in inspect.signature(f).parameters for f in (download,transcribe,translate,render))
     nc=_blur_chain('0:v','v0',0,.82,1,.15,normalize_render_options({'cover_strength':100}),'t')
     assert normalize_render_options({'cover_mode':'black'})['cover_mode']=='blur'
@@ -2667,11 +2907,19 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
             chain += ";[v0]scale='trunc(iw/2)*2':'trunc(ih/2)*2'[veven]"
             base = 'veven'
         out_size = asize or size
-        if srt_name and out_size:
-            chain += (f";[{base}]subtitles={srt_name}:original_size={out_size[0]}x{out_size[1]}"
-                      f":force_style='{subtitle_style(o, out_size)}'[vtmp]")
-        elif srt_name:
-            chain += f";[{base}]subtitles={srt_name}:force_style='{subtitle_style(o)}'[vtmp]"
+        sub_file, sub_style = srt_name, subtitle_style(o, out_size)
+        if srt_name:
+            try:
+                if ass_from_srt(Path(job_dir) / srt_name,
+                                Path(job_dir) / 'subtitles.ass', o, out_size):
+                    sub_file, sub_style = 'subtitles.ass', None
+            except Exception:
+                sub_file, sub_style = srt_name, subtitle_style(o, out_size)
+        if sub_file and out_size:
+            chain += f";[{base}]subtitles={sub_file}:original_size={out_size[0]}x{out_size[1]}"
+            chain += f":force_style='{sub_style}'[vtmp]" if sub_style else '[vtmp]'
+        elif sub_file:
+            chain += f";[{base}]subtitles={sub_file}:force_style='{sub_style}'[vtmp]"
         else:
             chain += f';[{base}]null[vtmp]'
         chain += ';[vtmp]setpts=PTS-STARTPTS[vout]'

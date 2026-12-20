@@ -48,6 +48,11 @@ function options() {
     sub_font: $('#subFont').value, sub_size: Number($('#subSize').value),
     sub_color: $('#subColor').value, sub_outline_color: $('#subOutlineColor').value,
     sub_outline: Number($('#subOutline').value), sub_bold: $('#subBold').checked,
+    sub_italic: $('#subItalic').checked, sub_underline: $('#subUnderline').checked,
+    sub_weight: Number($('#subWeight').value), sub_shadow: Number($('#subShadow').value),
+    sub_shadow_color: $('#subShadowColor').value,
+    sub_letter_spacing: Number($('#subLetterSpacing').value),
+    sub_line_spacing: Number($('#subLineSpacing').value),
     sub_box: $('#subBox').checked, sub_box_opacity: Number($('#subBoxOpacity').value) / 100,
     sub_position: $('#subPosition').value, sub_margin_v: Number($('#subMarginV').value),
     cover_mode: $('#coverMode').value, cover_region: $('#coverRegion').value,
@@ -336,6 +341,8 @@ $('#testKey').addEventListener('click', async () => {
 /* ---------- Xem trước style phụ đề + vùng che ---------- */
 function updatePreview() {
   const pairs = [['subSize','subSizeOut',''],['subOutline','subOutlineOut',''],['subMarginV','subMarginVOut',''],
+    ['subWeight','subWeightOut',''],['subShadow','subShadowOut',''],
+    ['subLetterSpacing','subLetterSpacingOut',''],['subLineSpacing','subLineSpacingOut',''],
     ['subBoxOpacity','subBoxOpacityOut','%'],['coverY','coverYOut','%'],['coverHeight','coverHeightOut','%'],
     ['coverOpacity','coverOpacityOut','%'],['coverBlur','coverBlurOut',''],
     ['coverStrength','coverStrengthOut','%'],['coverSensitivity','coverSensitivityOut','%'],['coverPadding','coverPaddingOut','%'],
@@ -343,7 +350,12 @@ function updatePreview() {
   pairs.forEach(([i,o,s]) => { $('#'+o).textContent = $('#'+i).value + s; });
   const txt = $('#subPreviewText'), o = options();
   txt.style.fontFamily = o.sub_font; txt.style.maxWidth='88%'; txt.style.overflowWrap='break-word'; txt.style.textAlign='center'; txt.style.boxSizing='border-box';
-  txt.style.color = o.sub_color; txt.style.fontWeight = o.sub_bold ? '700' : '400';
+  txt.style.color = o.sub_color; txt.style.fontWeight = String(o.sub_weight);
+  txt.style.fontStyle = o.sub_italic ? 'italic' : 'normal';
+  txt.style.textDecoration = o.sub_underline ? 'underline' : 'none';
+  txt.style.letterSpacing = (o.sub_letter_spacing * 0.6) + 'px';
+  txt.style.lineHeight = String(o.sub_line_spacing);
+  txt.style.textShadow = o.sub_shadow ? `${o.sub_shadow}px ${o.sub_shadow}px ${o.sub_shadow + 1}px ${o.sub_shadow_color}` : 'none';
   txt.style.webkitTextStroke = o.sub_outline ? `${Math.max(1, o.sub_outline / 2)}px ${o.sub_outline_color}` : '0';
   txt.style.background = o.sub_box ? `rgba(0,0,0,${o.sub_box_opacity})` : 'transparent';
   txt.style.padding = o.sub_box ? '2px 10px' : '0';
@@ -392,7 +404,7 @@ function updatePreview() {
   const aw=$('#aspectWarning'); if(aw){aw.hidden=!(o.aspect_mode==='fit'&&bars>0.35); aw.textContent=aw.hidden?'':`Cảnh báo: Vừa khung tạo khoảng ${Math.round(bars*100)}% viền đen. Nên chọn Lấp đầy/cắt hoặc Nền mờ.`;}
   $('#aspectPreviewLabel').textContent=o.aspect_ratio==='original'?`Khung nguồn ${previewItem?.width ? previewItem.width+'×'+previewItem.height : 'mẫu 16:9'} — chỉnh ở các tab dưới, xem trước đổi ngay.`:`Xem trước ${o.aspect_ratio} · ${modes[o.aspect_mode]} · lệch ${o.aspect_offset_x}/${o.aspect_offset_y}`;
   $('#previewState').textContent='Đang xem: tỉ lệ '+(o.aspect_ratio==='original'?'gốc':o.aspect_ratio+' '+modes[o.aspect_mode])+'; che text gốc = '+names[o.cover_mode];
-  $('#configSummary').textContent=`Tỉ lệ: ${o.aspect_ratio==='original'?'gốc':o.aspect_ratio+' ('+modes[o.aspect_mode]+', lệch '+o.aspect_offset_x+'/'+o.aspect_offset_y+')'}. Phụ đề: ${o.sub_font} ${o.sub_size}px${o.sub_bold?' đậm':''}, chữ ${o.sub_color.toUpperCase()}, viền ${o.sub_outline_color.toUpperCase()} ${o.sub_outline}px, ${o.sub_box?'có hộp nền':'không hộp nền'}, ${o.sub_position==='top'?'trên':'dưới'}. Che text gốc: ${names[o.cover_mode]}${o.cover_mode==='ocr_bbox'?' (độ nhạy '+o.cover_sensitivity+'%)':''}.`;
+  $('#configSummary').textContent=`Tỉ lệ: ${o.aspect_ratio==='original'?'gốc':o.aspect_ratio+' ('+modes[o.aspect_mode]+', lệch '+o.aspect_offset_x+'/'+o.aspect_offset_y+')'}. Phụ đề: ${o.sub_font} ${o.sub_size}px, đậm ${o.sub_weight}${o.sub_italic?', nghiêng':''}${o.sub_underline?', gạch chân':''}, bóng ${o.sub_shadow}, giãn chữ ${o.sub_letter_spacing}, giãn dòng ${o.sub_line_spacing}, chữ ${o.sub_color.toUpperCase()}, viền ${o.sub_outline_color.toUpperCase()} ${o.sub_outline}px, ${o.sub_box?'có hộp nền':'không hộp nền'}, ${o.sub_position==='top'?'trên':'dưới'}. Che text gốc: ${names[o.cover_mode]}${o.cover_mode==='ocr_bbox'?' (độ nhạy '+o.cover_sensitivity+'%)':''}.`;
 }
 const OCR_SAMPLE_BOXES = [
   {x:.18,y:.06,w:.64,h:.055,score:.82},
@@ -460,7 +472,7 @@ yellow:{subSize:26,subColor:'#ffe600',subOutline:2.5,subBold:true,subBox:false,c
 box:{subSize:24,subColor:'#ffffff',subOutline:0,subBold:true,subBox:true,subBoxOpacity:65,coverMode:'none'},
 blur:{subSize:24,subBold:true,coverMode:'blur',coverRegion:'bottom',coverHeight:18},
 ocr:{subSize:24,subBold:true,coverMode:'ocr_bbox',coverSensitivity:70},
-reset:{sampleText:'Đây là phụ đề mới sau khi dịch',subFont:'Arial',subSize:24,subColor:'#ffffff',subPosition:'bottom',subOutlineColor:'#000000',subOutline:2,subMarginV:30,subBold:true,subBox:false,subBoxOpacity:60,coverMode:'blur',coverRegion:'bottom',coverStrength:60,coverSensitivity:70,coverPadding:100,coverY:82,coverHeight:18,coverBlur:20,coverOpacity:100,aspectRatio:'original',aspectMode:'blur_pad',aspectOffsetX:0,aspectOffsetY:0,safeZoneToggle:false}};
+reset:{sampleText:'Đây là phụ đề mới sau khi dịch',subFont:'Arial',subSize:24,subColor:'#ffffff',subPosition:'bottom',subOutlineColor:'#000000',subOutline:2,subMarginV:30,subBold:true,subItalic:false,subUnderline:false,subWeight:700,subShadow:2,subShadowColor:'#000000',subLetterSpacing:0,subLineSpacing:1.15,subBox:false,subBoxOpacity:60,coverMode:'blur',coverRegion:'bottom',coverStrength:60,coverSensitivity:70,coverPadding:100,coverY:82,coverHeight:18,coverBlur:20,coverOpacity:100,aspectRatio:'original',aspectMode:'blur_pad',aspectOffsetX:0,aspectOffsetY:0,safeZoneToggle:false}};
 document.addEventListener('click',e=>{const sw=e.target.closest('[data-color-target]');if(sw){const el=$('#'+sw.dataset.colorTarget);if(el){el.value=sw.dataset.colorValue;updatePreview();}return;}
  const b=e.target.closest('[data-preset]');if(!b)return;const pr=PRESETS[b.dataset.preset];
  Object.entries(pr).forEach(([k,v])=>{const el=$('#'+k);if(!el)return;if(el.type==='checkbox')el.checked=v;else el.value=v;});
@@ -470,6 +482,24 @@ document.addEventListener('click',e=>{const sw=e.target.closest('[data-color-tar
  const tab=b.dataset.preset==='reset'?'sub':(pr.coverMode==='none'?'sub':'cover');
  document.querySelector(`.tab[data-tab="${tab}"]`).click();});
 document.querySelectorAll('.stylebox input,.stylebox select').forEach(el=>el.addEventListener('input',()=>document.querySelectorAll('[data-preset].sel').forEach(x=>{x.classList.remove('sel');x.setAttribute('aria-pressed','false');})));
+/* Font hệ thống: nạp từ backend, giữ font đang chọn; mỗi mục hiện bằng chính font đó */
+async function loadFonts(){
+  try{
+    const d=await api('/api/fonts'); const sel=$('#subFont'); const cur=sel.value;
+    const curated=d.fonts.filter(f=>f.source==='curated'), system=d.fonts.filter(f=>f.source!=='curated');
+    const mk=f=>{const o=document.createElement('option');o.value=f.name;o.textContent=f.name;o.style.fontFamily=`'${f.name}',sans-serif`;return o;};
+    sel.replaceChildren();
+    const g1=document.createElement('optgroup');g1.label='Gợi ý — có dấu Romania + tiếng Việt';curated.forEach(f=>g1.append(mk(f)));sel.append(g1);
+    if(system.length){const g2=document.createElement('optgroup');g2.label='Font trên máy này';system.forEach(f=>g2.append(mk(f)));sel.append(g2);}
+    if([...sel.options].some(o=>o.value===cur))sel.value=cur;
+    const hint=$('#fontHint');if(hint)hint.textContent=`${d.fonts.length} font khả dụng; nhóm gợi ý đều có dấu Romania ăâîșț + tiếng Việt.`;
+    updatePreview();
+  }catch{}
+}
+loadFonts();
+/* Nút Đậm và thanh độ đậm đồng bộ hai chiều */
+$('#subBold').addEventListener('change',()=>{$('#subWeight').value=$('#subBold').checked?700:400;updatePreview();});
+$('#subWeight').addEventListener('input',()=>{$('#subBold').checked=Number($('#subWeight').value)>=600;});
 /* Tabs gọn cho hộp Phụ đề & che text gốc */
 document.querySelectorAll('.tab[data-tab]').forEach(btn => btn.addEventListener('click', () => {
   document.querySelectorAll('.tab[data-tab]').forEach(b => {

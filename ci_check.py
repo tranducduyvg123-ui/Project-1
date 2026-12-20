@@ -53,4 +53,11 @@ for needle in ('previewH/6.8','data-color-target','preset reset'):
 assert "b.dataset.preset==='reset'" in js, 'Style reset preset lost'
 for needle in ('.tabs{display:grid;grid-template-columns:repeat(4','.safezone{inset:8% 6% 18%','#subPreviewText{position:absolute','.swatches button{width:22px'):
     assert needle in css, f'Style polish CSS lost: {needle}'
+# Typography phụ đề: B/I/U, độ đậm, bóng, giãn chữ/dòng, font hệ thống
+for needle in ('id="subItalic"','id="subUnderline"','id="subWeight"','id="subShadow"','id="subLetterSpacing"','id="subLineSpacing"','Segoe UI'):
+    assert needle in html, f'typography HTML lost: {needle}'
+for needle in ('sub_italic','sub_weight','sub_line_spacing','loadFonts','/api/fonts'):
+    assert needle in js, f'typography JS lost: {needle}'
+for needle in ('available_subtitle_fonts','ass_from_srt','sub_letter_spacing','Italic=','Underline='):
+    assert needle in _pipe, f'typography pipeline lost: {needle}'
 print('ci_check OK')

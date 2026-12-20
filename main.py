@@ -28,12 +28,19 @@ class Options(BaseModel):
     voice_pitch: int = Field(0, ge=-50, le=50)
     voice_volume: int = Field(0, ge=-50, le=50)
     # Style phụ đề (mặc định = hành vi cũ Arial 16 trắng viền đen)
-    sub_font: Literal['Arial', 'DejaVu Sans', 'Tahoma', 'Verdana'] = 'Arial'
+    sub_font: str = Field('Arial', max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9 .&'_-]{0,63}$")
     sub_size: int = Field(16, ge=10, le=48)
     sub_color: str = Field('#FFFFFF', pattern=r'^#[0-9A-Fa-f]{6}$')
     sub_outline_color: str = Field('#000000', pattern=r'^#[0-9A-Fa-f]{6}$')
     sub_outline: int = Field(2, ge=0, le=6)
     sub_bold: bool = False
+    sub_italic: bool = False
+    sub_underline: bool = False
+    sub_weight: int = Field(400, ge=100, le=900)
+    sub_shadow: int = Field(0, ge=0, le=8)
+    sub_shadow_color: str = Field('#000000', pattern=r'^#[0-9A-Fa-f]{6}$')
+    sub_letter_spacing: float = Field(0, ge=-2, le=10)
+    sub_line_spacing: float = Field(1.15, ge=0.9, le=2.0)
     sub_box: bool = False
     sub_box_opacity: float = Field(0.6, ge=0, le=1)
     sub_position: Literal['bottom', 'top'] = 'bottom'
@@ -89,6 +96,12 @@ def check(o: Options):
 def start():
     settings.load()
     threading.Thread(target=jobs.worker, daemon=True).start()
+
+
+@app.get('/api/fonts')
+def fonts():
+    # Font gợi ý có dấu Romania/Việt + font thật trên máy (đã lọc tên an toàn).
+    return {'fonts': P.available_subtitle_fonts()}
 
 
 # ---------- cấu hình và cài đặt ----------
