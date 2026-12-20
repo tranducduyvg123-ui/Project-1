@@ -791,17 +791,114 @@ def subtitle_style(opts=None):
 STYLE = subtitle_style()
 
 
-def _blur_chain(src, dst, x, y, w, h, o, tag, enable=None):
-    """Làm mờ vùng/bbox bằng thu nhỏ-phóng to + boxblur nhẹ."""
-    s = o['cover_strength'] / 100
-    radius = max(2, round(4 + s * 26))
-    shrink = max(4, round(6 + s * 26))
-    en = f":enable='between(t,{enable[0]:.2f},{enable[1]:.2f})'" if enable else ''
-    return (f"[{src}]split[a{tag}][b{tag}];"
-            f"[b{tag}]crop=w='trunc(iw*{w:.4f}/2)*2':h='trunc(ih*{h:.4f}/2)*2':x='trunc(iw*{x:.4f}/2)*2':y='trunc(ih*{y:.4f}/2)*2',"
-            f"scale=iw/{shrink}:ih/{shrink}:flags=bilinear,scale=iw*{shrink}:ih*{shrink}:flags=bicubic,"
-            f"boxblur=luma_radius=2:luma_power=1:chroma_radius=1:chroma_power=1[c{tag}];"
-            f"[a{tag}][c{tag}]overlay=x='trunc(W*{x:.4f}/2)*2':y='trunc(H*{y:.4f}/2)*2'{en}[{dst}]")
+def _even_at_least(value, minimum=2):
+    return max(minimum, int(round(float(value) / 2)) * 2)
+
+
+def _numeric_box(box, size):
+    """Fraction box -> even pixel box clamped inside the probed source frame."""
+    x, y, w, h = [float(v) for v in box]
+    sw, sh = int(size[0]), int(size[1])
+    px = min(max(0, int(x * sw / 2) * 2), max(0, sw - 4))
+    py = min(max(0, int(y * sh / 2) * 2), max(0, sh - 4))
+    pw = min(_even_at_least(w * sw, 4), sw - px)
+    ph = min(_even_at_least(h * sh, 4), sh - py)
+    if pw % 2: pw -= 1
+    if ph % 2: ph -= 1
+    return px, py, max(2, pw), max(2, ph)
+
+
+def _box_union(a, b):
+    x0, y0 = min(a[2], b[2]), min(a[3], b[3])
+    x1 = max(a[2] + a[4], b[2] + b[4]); y1 = max(a[3] + a[5], b[3] + b[5])
+    return [min(a[0], b[0]), max(a[1], b[1]), x0, y0, x1 - x0, y1 - y0]
+
+
+def _merge_ocr_boxes(segs, max_boxes=12):
+    """Merge nearby/time-overlapping OCR boxes and hard-cap filter graph size."""
+    boxes = [list(map(float, seg)) for seg in (segs or []) if len(seg) >= 6]
+    changed = True
+    while changed:
+        changed = False
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                a, b = boxes[i], boxes[j]
+                time_close = a[0] <= b[1] + 1.0 and b[0] <= a[1] + 1.0
+                near = (a[2] <= b[2] + b[4] + 0.03 and b[2] <= a[2] + a[4] + 0.03 and
+                        a[3] <= b[3] + b[5] + 0.03 and b[3] <= a[3] + a[5] + 0.03)
+                if time_close and near:
+                    boxes[i] = _box_union(a, b); del boxes[j]
+                    changed = True; break
+            if changed: break
+    while len(boxes) > max_boxes:
+        best = None
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                u = _box_union(boxes[i], boxes[j])
+                cost = u[4] * u[5] - boxes[i][4] * boxes[i][5] - boxes[j][4] * boxes[j][5]
+                if best is None or cost < best[0]: best = (cost, i, j, u)
+        _, i, j, u = best; boxes[i] = u; del boxes[j]
+    return [tuple(b) for b in sorted(boxes, key=lambda b: (b[0], b[3], b[2]))]
+
+
+def _simplify_ocr_boxes(segs, max_bands=3):
+    """Fallback cover: a few always-on union bands, no per-box enable timing."""
+    bands = []
+    for seg in sorted((list(map(float, s)) for s in (segs or [])), key=lambda s: (s[3], s[2])):
+        hit = next((b for b in bands if seg[3] <= b[3] + b[5] + 0.04 and b[3] <= seg[3] + seg[5] + 0.04), None)
+        if hit is None: bands.append(seg)
+        else: hit[:] = _box_union(hit, seg)
+    while len(bands) > max_bands:
+        bands.sort(key=lambda b: b[3])
+        gaps = [(bands[i + 1][3] - (bands[i][3] + bands[i][5]), i) for i in range(len(bands) - 1)]
+        i = min(gaps)[1]; bands[i] = _box_union(bands[i], bands[i + 1]); del bands[i + 1]
+    return [tuple(b) for b in bands]
+
+
+def _blurred_cover_chain(src, dst, boxes, o, size, tag='c', use_enable=True):
+    """One blurred full-frame branch, numeric crops/overlays for every box.
+
+    The old graph split/scaled/boxblurred per OCR box with expressions such as
+    scale=iw/17:ih/17.  A short text box could shrink to 2 px high, where
+    boxblur radius 2 is invalid; that branch then produced no frames and the
+    overlay waited forever at frame 0 for every encoder.  Here all geometry
+    is precomputed from ffprobe, the tiny intermediate is at least 8x8, and
+    scale-back dimensions are exact.
+    """
+    boxes = [tuple(map(float, b)) for b in boxes]
+    if not boxes or not size:
+        return f'[{src}]null[{dst}]'
+    sw, sh = _even_at_least(size[0]), _even_at_least(size[1])
+    strength = o['cover_strength'] / 100
+    shrink = max(4, round(6 + strength * 26))
+    small_w = min(sw, _even_at_least(sw / shrink, 8))
+    small_h = min(sh, _even_at_least(sh / shrink, 8))
+    parts = [f'[{src}]split[cmain{tag}][csrc{tag}]',
+             f'[csrc{tag}]scale={small_w}:{small_h}:flags=bilinear,'
+             f'boxblur=luma_radius=2:luma_power=1:chroma_radius=1:chroma_power=1,scale={sw}:{sh}:flags=bilinear[cblur{tag}]']
+    if len(boxes) == 1:
+        blurred = [f'cblur{tag}']
+    else:
+        blurred = [f'cb{tag}_{i}' for i in range(len(boxes))]
+        parts.append(f"[cblur{tag}]split={len(boxes)}" + ''.join(f'[{b}]' for b in blurred))
+    current = f'cmain{tag}'
+    for i, box in enumerate(boxes):
+        t0, t1 = box[0], box[1]
+        x, y, w, h = _numeric_box(box[2:6], (sw, sh))
+        patch = f'cp{tag}_{i}'
+        parts.append(f'[{blurred[i]}]crop=w={w}:h={h}:x={x}:y={y}[{patch}]')
+        out = dst if i == len(boxes) - 1 else f'cm{tag}_{i}'
+        enable = f":enable='between(t,{max(0.0,t0):.2f},{max(t0,t1):.2f})'" if use_enable else ''
+        parts.append(f'[{current}][{patch}]overlay=x={x}:y={y}{enable}[{out}]')
+        current = out
+    return ';'.join(parts)
+
+
+def _blur_chain(src, dst, x, y, w, h, o, tag, enable=None, size=(1280, 720)):
+    """Compatibility wrapper for one manual/OCR region."""
+    t0, t1 = enable if enable else (0.0, 0.0)
+    return _blurred_cover_chain(src, dst, [(t0, t1, x, y, w, h)], o, size,
+                                tag=tag, use_enable=bool(enable))
 
 
 def _ocr_segments(job_dir, source_name, o):
@@ -842,27 +939,11 @@ def _ocr_segments(job_dir, source_name, o):
                 h = min(1 - y, (max(ys) - min(ys)) / fh + 0.016)
                 if w >= 0.02 and h >= 0.012:
                     raw.append([t0, t0 + interval, x, y, w, h])
-        # Gộp hộp gần giống nhau ở các khung liên tiếp thành một đoạn thời gian.
-        merged = []
-        for seg in sorted(raw, key=lambda s: (s[2], s[3], s[0])):
-            hit = None
-            for m in merged:
-                if (abs(m[2]-seg[2]) < 0.03 and abs(m[3]-seg[3]) < 0.03
-                        and abs(m[4]-seg[4]) < 0.05 and seg[0] <= m[1] + interval * 1.5):
-                    hit = m; break
-            if hit:
-                hit[1] = max(hit[1], seg[1])
-                hit[2] = min(hit[2], seg[2]); hit[3] = min(hit[3], seg[3])
-                hit[4] = max(hit[4], seg[4]); hit[5] = max(hit[5], seg[5])
-            else:
-                merged.append(list(seg))
-        merged.sort(key=lambda s: s[0])
-        return [tuple(m) for m in merged[:60]]  # giới hạn độ dài filter
+        return _merge_ocr_boxes(raw, max_boxes=12)
     except Exception:
         return []
     finally:
         shutil.rmtree(work, ignore_errors=True)
-
 
 def _has_audio(path):
     try:
@@ -1037,15 +1118,38 @@ def run_unit_checks():
     _watchdog_unit_check()
     assert '-surfaces' in video_codec_args('h264_nvenc','fast') and '-async_depth' in video_codec_args('h264_qsv','fast')
     assert 'h264_nvenc' in video_codec_args('h264_nvenc','fast') and 'h264_qsv' in video_codec_args('h264_qsv','quality') and 'h264_amf' in video_codec_args('h264_amf','balanced')
-    assert 'noise=' not in nc and 'chroma_radius=1' in nc and 'trunc(iw*' in nc and 'luma_radius=30' not in nc
+    assert 'noise=' not in nc and 'chroma_radius=1' in nc and 'iw/' not in nc and 'trunc(iw*' not in nc
+    many=[(i,i+1,0.05+(i%5)*0.18,0.05+(i//5)*0.12,0.08,0.03) for i in range(40)]
+    merged=_merge_ocr_boxes(many); assert 0 < len(merged) <= 12
+    simple=_simplify_ocr_boxes(many); assert 0 < len(simple) <= 3
+    ocr_chain=_blurred_cover_chain('vsrc','v0',[(0,4,.6192,.2188,.1856,.057),(0,75,.516,.6467,.0658,.0371)],normalize_render_options({'cover_strength':100}),(1280,720),tag='ocr')
+    assert ocr_chain.count('boxblur=')==1 and 'scale=iw/' not in ocr_chain and 'crop=w=238:h=42:x=792:y=156' in ocr_chain
+    assert 'scale=40:22' in ocr_chain  # tiny intermediate stays >=8px for boxblur
+    # Fallback regression: detailed+simple OCR stall at frame 0, no-cover must
+    # still be attempted with the same encoder (not banned across stages).
+    _saved={k:globals()[k] for k in ('_render_once','choose_video_encoder','_ocr_segments')}
+    _attempts=[]
+    def _fake_render_once(*args,**kwargs):
+        oo=args[5] if len(args)>5 else kwargs.get('options') or {}
+        _attempts.append((oo.get('_cover_stage'),oo.get('cover_mode'),kwargs.get('encoder')))
+        if oo.get('cover_mode')!='none': raise RenderStalledError(kwargs.get('encoder'),25,0,0.4)
+        return 'ok'
+    try:
+        globals()['_render_once']=_fake_render_once
+        globals()['choose_video_encoder']=lambda options=None:'h264_nvenc'
+        globals()['_ocr_segments']=lambda *a,**k:[(0,4,.6,.2,.18,.05)]
+        assert render('/tmp','in.mp4','voice.wav','sub.srt','out.mp4',{'cover_mode':'ocr_bbox','aspect_ratio':'1:1','aspect_mode':'fill'})=='ok'
+        assert _attempts==[('detailed','ocr_bbox','h264_nvenc'),('simple','ocr_bbox','h264_nvenc'),('none','none','h264_nvenc')],_attempts
+    finally:
+        globals().update(_saved)
     return f"{len(VOICES)} ngôn ngữ × 2 giới × {len(VOICE_PROFILES)} phong cách; nhạc/phụ đề/che chữ/tỉ lệ khung đạt"
 
 RENDER_STALL_TIMEOUT = 25.0
 
 class RenderStalledError(RuntimeError):
     """FFmpeg còn chạy nhưng frame/thời gian xuất không tiến triển."""
-    def __init__(self, encoder, timeout):
-        self.encoder = encoder
+    def __init__(self, encoder, timeout, frame=-1, seconds=-1.0):
+        self.encoder = encoder; self.frame = frame; self.seconds = seconds
         super().__init__(f'Xuất bằng {encoder} bị đứng khung hình quá {timeout:.0f} giây.')
 
 def _sanitized_ffmpeg_cmd(cmd):
@@ -1143,7 +1247,7 @@ def _run_ffmpeg_progress(cmd, cwd, dur, progress=None, log=None, encoder='ffmpeg
             if log:
                 log(f"Xuất bằng {encoder} đứng ở khung {max(0,best_frame)}, {max(0,best_sec):.1f}/{dur:.1f} giây quá {stall_timeout:.0f} giây; dừng FFmpeg để chuyển encoder dự phòng.")
             _terminate_process(proc)
-            raise RenderStalledError(encoder,stall_timeout)
+            raise RenderStalledError(encoder,stall_timeout,best_frame,best_sec)
         if proc.poll() is not None and lines.empty():
             break
     proc.wait()
@@ -1227,29 +1331,33 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
     aspect = o['aspect_ratio'] != 'original'
     chains = []
     if cover or srt_name or aspect:
-        y, h = o['cover_y'] / 100, o['cover_height'] / 100
-        if o['cover_mode'] == 'blur':
-            shrink=max(4,min(24,int(o['cover_blur'])))
-            chain = (f"[0:v]split[a][b];[b]crop=w=iw:h='trunc(ih*{h:.4f}/2)*2':x=0:y='trunc(ih*{y:.4f}/2)*2',"
-                     f"scale='trunc(iw/{shrink}/2)*2':'trunc(ih/{shrink}/2)*2':flags=bilinear,"
-                     f"scale='trunc(iw*{shrink}/2)*2':'trunc(ih*{shrink}/2)*2':flags=bicubic,"
-                     f"boxblur=luma_radius=2:luma_power=1:chroma_radius=1:chroma_power=1[blurred];"
-                     f"[a][blurred]overlay=x=0:y='trunc(H*{y:.4f}/2)*2'[v0]")
-        elif o['cover_mode'] == 'ocr_bbox':
-            segs = _ocr_segments(job_dir, source_name, o)
-            if segs:
-                parts, src = [], '0:v'
-                for i, (t0, t1, bx, by, bw, bh) in enumerate(segs):
-                    dst = f'v{i}' if i == len(segs) - 1 else f'm{i}'
-                    parts.append(_blur_chain(src, 'v0' if dst == f'v{len(segs)-1}' else dst,
-                                              bx, by, bw, bh, o, i, (t0, t1)))
-                    src = 'v0' if i == len(segs) - 1 else dst
-                chain = ';'.join(parts)
-            else:
-                chain = _blur_chain('0:v', 'v0', 0, y, 1, h, o, 'r')
-        else:
-            chain = '[0:v]null[v0]'
         size = _video_size(Path(job_dir) / source_name)
+        # Normalize timestamps before split/overlay enable so t=0 is the first
+        # frame even when the source container starts at a nonzero PTS.
+        chain = '[0:v]settb=AVTB,setpts=PTS-STARTPTS[vsrc]'
+        y, h = o['cover_y'] / 100, o['cover_height'] / 100
+        stage = o.get('_cover_stage') or 'detailed'
+        if o['cover_mode'] == 'blur':
+            if not size: raise RuntimeError('Không đọc được kích thước video để che text gốc.')
+            chain += ';' + _blurred_cover_chain(
+                'vsrc', 'v0', [(0, 0, 0, y, 1, h)], o, size, tag='manual', use_enable=False)
+        elif o['cover_mode'] == 'ocr_bbox':
+            if not size: raise RuntimeError('Không đọc được kích thước video để che text gốc.')
+            segs = o.get('_ocr_segments')
+            if segs is None: segs = _ocr_segments(job_dir, source_name, o)
+            if segs and stage == 'simple':
+                boxes = _simplify_ocr_boxes(segs)
+                chain += ';' + _blurred_cover_chain('vsrc', 'v0', boxes, o, size,
+                                                    tag='ocrsimple', use_enable=False)
+            elif segs:
+                boxes = _merge_ocr_boxes(segs, max_boxes=12)
+                chain += ';' + _blurred_cover_chain('vsrc', 'v0', boxes, o, size,
+                                                    tag='ocr', use_enable=True)
+            else:
+                chain += ';' + _blurred_cover_chain(
+                    'vsrc', 'v0', [(0, 0, 0, y, 1, h)], o, size, tag='ocrfallback', use_enable=False)
+        else:
+            chain += ';[vsrc]null[v0]'
         afilter, asize = aspect_filter('v0', 'v1', size, o)
         if afilter:
             chain += ';' + afilter
@@ -1291,33 +1399,58 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
     _run_ffmpeg_progress(cmd, job_dir, source_dur, progress=progress, log=log, encoder=encoder)
 
 
+
 def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, progress=None, log=None):
-    """Một lượt encode, một job nặng tại một thời điểm (worker tuần tự).
-    NVENC lỗi -> QSV/AMF (probe lười) -> libx264; filter che lỗi -> tắt che.
-    Không đốt phụ đề và không che chữ thì copy stream video."""
+    """Export with graph simplification before giving up.
+
+    Detailed OCR -> simplified always-on union bands -> no cover.  A stall at
+    frame 0/1 is treated as a filter/input graph problem, so the graph is
+    simplified immediately instead of burning 25s on every encoder with the
+    same graph.  Crucially, stalled encoders are reset for each simpler stage:
+    the old code kept them banned across stages, so the no-cover fallback was
+    skipped entirely after all encoders stalled on the OCR graph.
+    """
     o = normalize_render_options(options)
     needs_encode = bool(srt_name or o['cover_mode'] != 'none' or o['aspect_ratio'] != 'original')
     chosen = choose_video_encoder(o) if needs_encode else 'copy'
-    cover_modes = [o['cover_mode']] + (['none'] if o['cover_mode'] != 'none' else [])
-    last = None; stalled = set()
-    for cover_mode in cover_modes:
-        encoders = [chosen] if chosen == 'copy' else None
-        encoder_iter = iter(encoders) if encoders else _encoder_sequence(chosen)
+    ocr_segs = None
+    if o['cover_mode'] == 'ocr_bbox':
+        ocr_segs = o.get('_ocr_segments')
+        if ocr_segs is None:
+            ocr_segs = _ocr_segments(job_dir, source_name, o)
+    if o['cover_mode'] == 'ocr_bbox':
+        stages = [('detailed', 'ocr_bbox'), ('simple', 'ocr_bbox'), ('none', 'none')]
+    elif o['cover_mode'] == 'blur':
+        stages = [('detailed', 'blur'), ('none', 'none')]
+    else:
+        stages = [('none', 'none')]
+    last = None
+    for stage_index, (stage, cover_mode) in enumerate(stages):
+        stalled = set()  # reset per stage so simpler/no-cover graphs get tried
+        encoder_iter = iter([chosen]) if chosen == 'copy' else _encoder_sequence(chosen)
         for encoder in encoder_iter:
             if encoder in stalled:
                 continue
-            oo = dict(o); oo['cover_mode'] = cover_mode
+            oo = dict(o); oo['cover_mode'] = cover_mode; oo['_cover_stage'] = stage
+            if ocr_segs is not None: oo['_ocr_segments'] = ocr_segs
             try:
-                return _render_once(job_dir, source_name, wav_name, srt_name, out_name, oo, progress, log=log, encoder=encoder)
+                return _render_once(job_dir, source_name, wav_name, srt_name, out_name,
+                                    oo, progress, log=log, encoder=encoder)
             except RenderStalledError as e:
                 last = e; stalled.add(encoder)
+                frame0 = getattr(e, 'frame', -1) <= 1
                 if log:
-                    log(f"{encoder} bị đứng khung hình nên bị loại trong job này; tự chuyển encoder dự phòng tiếp theo.")
+                    if frame0 and stage_index < len(stages) - 1:
+                        log(f"{encoder} đứng ở khung đầu với che text {stage}; tự đơn giản hóa che text rồi thử lại.")
+                    else:
+                        log(f"{encoder} bị đứng khung hình nên bị loại trong giai đoạn này; tự chuyển encoder dự phòng tiếp theo.")
+                if frame0 and stage_index < len(stages) - 1:
+                    break  # same graph would stall other encoders too; simplify first
             except Exception as e:
                 last = e
                 if log:
                     detail = re.sub(r'\s+', ' ', str(e)).strip()[:220]
-                    log(f"Xuất bằng {encoder} chưa được ({detail}), tự thử encoder dự phòng hoặc tắt che text gốc nếu cần.")
+                    log(f"Xuất bằng {encoder} chưa được ({detail}), tự thử encoder dự phòng hoặc đơn giản hóa/tắt che text gốc nếu cần.")
     raise RuntimeError('Xuất video thất bại. Hãy thử lại; nếu vẫn lỗi, đổi kiểu che text gốc hoặc tắt che text.') from last
 
 def _encoder_sequence(chosen):
