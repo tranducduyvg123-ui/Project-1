@@ -105,7 +105,7 @@ _reg=(ROOT/'regression_check.py').read_text(encoding='utf-8')
 assert 'SKIP regression: parallel TTS benchmark (numpy not installed yet)' in _reg, 'pre-dependency numpy skip lost'
 # Packaged GUI reruns must not flash black console windows for ffmpeg/ffprobe
 # or library-internal helpers (yt-dlp post-processing).
-for needle in ('def hidden_subprocess_kwargs','CREATE_NO_WINDOW','STARTF_USESHOWWINDOW','SW_HIDE','_install_hidden_console_popen()'):
+for needle in ('def hidden_subprocess_kwargs','CREATE_NO_WINDOW','STARTF_USESHOWWINDOW','SW_HIDE','_install_hidden_console_popen()','class HiddenConsolePopen(original_popen)'):
     assert needle in _pipe, f'hidden-console pipeline guard lost: {needle}'
 assert 'console=False' in spec, 'packaged GUI console=False lost'
 assert 'check_hidden_console_subprocesses' in _reg, 'hidden-console regression audit lost'

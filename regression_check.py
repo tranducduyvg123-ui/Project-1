@@ -702,10 +702,54 @@ def check_hidden_console_subprocesses():
     assert P._apply_hidden_console(
         visible, (['explorer', '/select,C:/video.mp4'],), platform='win32') == visible
 
+    # yt-dlp does ``class Popen(subprocess.Popen)`` at import time.  The
+    # hidden-console wrapper must therefore be a genuine Popen subclass:
+    # a plain function is treated as a metaclass and packaged selftest
+    # dies importing yt_dlp with "function code must be code, not str".
+    import subprocess as _subprocess
+
+    class _FakePopen:
+        def __init__(self, args, bufsize=-1, executable=None, stdin=None,
+                     stdout=None, stderr=None, preexec_fn=None,
+                     close_fds=True, shell=False, cwd=None, env=None,
+                     universal_newlines=None, startupinfo=None,
+                     creationflags=0, restore_signals=True, **kwargs):
+            self.captured = {
+                'args': args, 'startupinfo': startupinfo,
+                'creationflags': creationflags,
+                'restore_signals': restore_signals, **kwargs}
+
+    _real_popen = _subprocess.Popen
+    _subprocess.Popen = _FakePopen
+    try:
+        P._install_hidden_console_popen('win32')
+        assert isinstance(_subprocess.Popen, type), (
+            'hidden-console Popen wrapper must be a class, not a function')
+        assert issubclass(_subprocess.Popen, _FakePopen)
+
+        class _YtDlpStylePopen(_subprocess.Popen):
+            pass
+
+        proc = _YtDlpStylePopen(
+            ['ffmpeg', '-version'], creationflags=0x00000010)
+        assert not proc.captured['creationflags'] & 0x00000010
+        assert proc.captured['creationflags'] & 0x08000000
+        assert proc.captured['startupinfo'].wShowWindow == 0
+        # Positional startupinfo/creationflags/restore_signals must not
+        # shift when hidden-console options are injected.
+        positional = [None] * 12 + [None, 0x00000010, False]
+        proc2 = _YtDlpStylePopen(['ffmpeg', '-version'], *positional[1:])
+        assert proc2.captured['restore_signals'] is False
+        assert not proc2.captured['creationflags'] & 0x00000010
+        assert proc2.captured['creationflags'] & 0x08000000
+    finally:
+        _subprocess.Popen = _real_popen
+
     pipeline_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
     for needle in ('def hidden_subprocess_kwargs', 'CREATE_NO_WINDOW',
                    'STARTF_USESHOWWINDOW', 'SW_HIDE',
-                   '_install_hidden_console_popen()', '_vdt_hidden_console'):
+                   '_install_hidden_console_popen()', '_vdt_hidden_console',
+                   'class HiddenConsolePopen(original_popen)'):
         assert needle in pipeline_src, f'hidden-console guard lost: {needle}'
     spec = (ROOT / 'VideoDubTool.spec').read_text(encoding='utf-8')
     assert 'console=False' in spec, 'packaged app must remain a GUI executable'

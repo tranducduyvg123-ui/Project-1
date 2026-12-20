@@ -143,30 +143,42 @@ def _apply_hidden_console(kwargs, args=(), platform=None):
     return kwargs
 
 
-def _install_hidden_console_popen():
+def _install_hidden_console_popen(platform=None):
     """Hide consoles for subprocesses spawned by dependencies too.
 
     Direct calls below pass hidden_subprocess_kwargs() explicitly.  This
     wrapper covers library-internal calls (notably yt-dlp's ffmpeg
     post-processing) that the app cannot annotate at the call site.
+
+    It must remain a real ``subprocess.Popen`` subclass, never a plain
+    function: yt-dlp defines ``class Popen(subprocess.Popen)`` at import
+    time, and subclassing a function makes Python treat that function as a
+    metaclass, failing packaged selftest with ``TypeError: function code
+    must be code, not str`` before yt-dlp can even load.
     """
-    if sys.platform != 'win32' or getattr(subprocess.Popen, '_vdt_hidden_console', False):
+    if (platform or sys.platform) != 'win32' or getattr(
+            subprocess.Popen, '_vdt_hidden_console', False):
         return
     original_popen = subprocess.Popen
+    import inspect
+    popen_signature = inspect.signature(original_popen)
 
-    def hidden_popen(*args, **kwargs):
-        # Normalize the two positional slots some libraries may use, so
-        # injecting keyword arguments cannot create duplicate values.
-        args = list(args)
-        if len(args) > 13:
-            kwargs.setdefault('creationflags', args.pop(13))
-        if len(args) > 12:
-            kwargs.setdefault('startupinfo', args.pop(12))
-        return original_popen(*args, **_apply_hidden_console(kwargs, args))
+    class HiddenConsolePopen(original_popen):
+        _vdt_hidden_console = True
+        _vdt_original = original_popen
 
-    hidden_popen._vdt_hidden_console = True
-    hidden_popen._vdt_original = original_popen
-    subprocess.Popen = hidden_popen
+        def __init__(self, *args, **kwargs):
+            # Bind against the real Popen signature so positional
+            # startupinfo/creationflags (and any later positional options
+            # such as restore_signals) keep their meaning instead of
+            # shifting when hidden-console kwargs are injected.
+            bound = popen_signature.bind_partial(*args, **kwargs)
+            options = dict(bound.arguments)
+            command = options.get('args', ())
+            _apply_hidden_console(options, (command,), platform=platform)
+            super().__init__(**options)
+
+    subprocess.Popen = HiddenConsolePopen
 
 
 _install_hidden_console_popen()
