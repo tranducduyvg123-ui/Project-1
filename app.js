@@ -161,6 +161,14 @@ function track(j) {
 }
 
 function fmtEta(sec){sec=Math.max(0,Math.round(sec));return sec<60?sec+' giây':Math.floor(sec/60)+' phút '+(sec%60)+' giây';}
+function logClass(line){
+  // Fallback thành công là cảnh báo vàng, không phải lỗi đỏ (dù câu chữ nhắc Edge/gTTS).
+  if(/đã chuyển sang gTTS|đã tạo giọng bằng gTTS/i.test(line))return 'warn';
+  if(/^(?:\[[^\]]+\]\s*)?lỗi:|thất bại|không tạo được|dự phòng cũng lỗi/i.test(line))return 'err';
+  if(/cảnh báo|dự phòng|tự xuất lại|đóng kết nối.*thử|chờ .* rồi thử lại/i.test(line))return 'warn';
+  if(/hoàn thành|đã lưu|đã dùng/i.test(line))return 'ok';
+  return 'info';
+}
 function card(j) {
   const status = { queued: 'Đang chờ', running: 'Đang xử lý', done: 'Hoàn thành', error: 'Lỗi' }[j.status];
   const stCls = j.status === 'error' ? 'bad' : j.status === 'done' ? 'ok' : 'muted';
@@ -175,7 +183,7 @@ function card(j) {
     ${j.steps.length ? track(j) : ''}<div class="pbar"><div class="pfill ${j.status}" style="width:${j.progress||0}%"></div></div>
     ${j.error ? `<p class="small bad">${esc(j.error)}</p>` : ''}
     ${outs ? `<div class="outs">${outs}</div>` : ''}
-    <details data-id="${j.id}"${open.has(j.id) ? ' open' : ''}><summary>Nhật ký</summary><pre class="logpanel">${j.log.map(line=>`<span class="logline ${/lỗi|thất bại|không/i.test(line)?'err':/hoàn thành|đã lưu|đã dùng/i.test(line)?'ok':/cảnh báo|dự phòng|tự xuất lại/i.test(line)?'warn':'info'}">${esc(line)}</span>`).join('')}</pre></details>
+    <details data-id="${j.id}"${open.has(j.id) ? ' open' : ''}><summary>Nhật ký</summary><pre class="logpanel">${j.log.map(line=>`<span class="logline ${logClass(line)}">${esc(line)}</span>`).join('')}</pre></details>
   </article>`;
 }
 

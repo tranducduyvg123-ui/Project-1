@@ -426,7 +426,21 @@ def _gtts_once(text, lang, out):
         tmp.unlink(missing_ok=True)
 
 
-def _gtts_chunk(text, lang, out, log, label):
+def _tts_job_state(prefer_gtts=False):
+    """Trạng thái TTS dùng chung cho một job (không reset theo từng câu).
+
+    ``prefer_gtts`` bám suốt job sau lần Edge hỏng đầu tiên;
+    ``fallback_logged`` bảo đảm chỉ thông báo chuyển giọng một lần.
+    Chấp nhận bool cũ để các caller ngoài build_dub vẫn tương thích.
+    """
+    if isinstance(prefer_gtts, dict):
+        prefer_gtts.setdefault('prefer_gtts', False)
+        prefer_gtts.setdefault('fallback_logged', False)
+        return prefer_gtts
+    return {'prefer_gtts': bool(prefer_gtts), 'fallback_logged': False}
+
+
+def _gtts_chunk(text, lang, out, log, label, state=None):
     """gTTS dự phòng: thử lại giãn dần, đoạn dài chia <=180 ký tự rồi nối."""
     if lang not in GTTS_LANGS or os.environ.get('GTTS_FALLBACK', '1') == '0':
         return None
@@ -446,8 +460,13 @@ def _gtts_chunk(text, lang, out, log, label):
                         _gtts_once(chunk, lang, part)
                     parts.append(part)
                 _concat_mp3(parts, out)
-            if log:
-                log(f'{label}: Edge TTS không dùng được, đã tạo giọng bằng gTTS dự phòng ({lang}).')
+            if state is not None:
+                state['prefer_gtts'] = True
+                if log and not state.get('fallback_logged'):
+                    state['fallback_logged'] = True
+                    log(f'Đã chuyển sang gTTS dự phòng ({lang}) cho các câu còn lại trong job này.')
+            elif log:
+                log(f'Đã chuyển sang gTTS dự phòng ({lang}).')
             return f'gtts-{lang}'
         except Exception as e:
             last = e
@@ -467,10 +486,17 @@ def _synth_chunk(text, voices, out, tries, log, label, lang=None, prefer_gtts=Fa
     attempts = int(_env_float('EDGE_TTS_MAX_ATTEMPTS', min(tries, 2), 1, 8))  # 2 failures -> gTTS, no long per-sentence stall
     base = _env_float('EDGE_TTS_BASE_DELAY', TTS_BASE_DELAY, 0.5, 15.0)
     lang = lang or _lang_for_voices(voices)
-    if prefer_gtts and lang:  # Edge đã hỏng bền bỉ ở câu trước: khỏi chờ 5 lần/câu
-        used = _gtts_chunk(text, lang, out, log, label)
+    state = _tts_job_state(prefer_gtts)
+    if state['prefer_gtts'] and lang:  # Edge đã hỏng ở câu trước: bám gTTS cả job
+        used = _gtts_chunk(text, lang, out, log, label, state=state)
         if used:
             return used
+        if lang in GTTS_LANGS and os.environ.get('GTTS_FALLBACK', '1') != '0':
+            # Không quay lại Edge giữa job (tránh đổi giọng + chờ lỗi từng câu).
+            raise RuntimeError(
+                f'Không tạo được giọng gTTS dự phòng cho {label.lower()}. '
+                'Các câu đã tạo xong được giữ lại; chờ vài phút rồi bấm Thử lại.')
+        state['prefer_gtts'] = False  # gTTS bị tắt/không hỗ trợ: mới thử lại Edge
     last, tried = None, []
     for attempt in range(1, attempts + 1):
         voice = voices[(attempt - 1) % len(voices)]
@@ -487,9 +513,8 @@ def _synth_chunk(text, voices, out, tries, log, label, lang=None, prefer_gtts=Fa
                 log(f'{label}: giọng {voice} bị dịch vụ đóng kết nối/lỗi tạm thời '
                     f'(lần {attempt}/{attempts}), chờ {delay:.0f} giây rồi thử giọng {nxt}.')
             time.sleep(delay)
-    if lang:  # Edge failed twice: switch now and caller keeps gTTS sticky for job
-        if log: log(f'{label}: Edge TTS lỗi {attempts} lần, chuyển sang gTTS dự phòng cho cả job.')
-        used = _gtts_chunk(text, lang, out, log, label)
+    if lang:  # Edge failed: switch once; shared state keeps gTTS sticky for job
+        used = _gtts_chunk(text, lang, out, log, label, state=state)
         if used:
             return used
     detail = re.sub(r'\s+', ' ', str(last)).strip()[:260]
@@ -522,7 +547,7 @@ def _concat_mp3(parts, out):
         tmp.unlink(missing_ok=True)
 
 
-def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọc', lang=None, prefer_gtts=False, tuning=None):
+def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọc', lang=None, prefer_gtts=False, tuning=None, cached_voice=None):
     """Tạo giọng đọc cho một câu; dùng lại cache, chia đoạn dài, đổi giọng khi lỗi.
 
     Trả về giọng đã tạo thành công để câu sau ưu tiên giọng đó (tránh quay lại
@@ -536,24 +561,43 @@ def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọ
         if lang not in VOICES: raise ValueError(f'Ngôn ngữ giọng đọc không hỗ trợ: {lang}')
         cand=[v for v in cand if v.startswith(VOICE_LOCALES[lang]+'-')]
         if not cand: raise ValueError(f'Không có giọng {VOICE_LOCALES[lang]} hợp lệ.')
+    state = _tts_job_state(prefer_gtts)
     if _valid_audio(out):
-        return cand[0]
+        # Cache không tự cho biết giọng đã tạo; caller có file .voice thì
+        # truyền vào để không ghi đè dấu gTTS bằng giọng Edge đầu danh sách.
+        if cached_voice:
+            if str(cached_voice).startswith('gtts-'):
+                state['prefer_gtts'] = True
+            return cached_voice
+        return f'gtts-{lang}' if state['prefer_gtts'] and lang else cand[0]
     chunks = _tts_chunks(text)
     if not chunks or not re.search(r'[^\W_]', text, re.UNICODE):
         raise RuntimeError(f'{label} không có nội dung đọc được (chỉ có dấu câu/ký tự đặc biệt).')
     if len(chunks) == 1:
-        used = _synth_chunk(chunks[0], cand, out, tries, log, label, lang=lang, prefer_gtts=prefer_gtts, tuning=tuning)
+        used = _synth_chunk(chunks[0], cand, out, tries, log, label, lang=lang, prefer_gtts=state, tuning=tuning)
         _tts_pause()
         return used
-    parts, used = [], cand[0]
+    parts = []
+    used = f'gtts-{lang}' if state['prefer_gtts'] and lang else cand[0]
     for idx, chunk in enumerate(chunks):
         digest = hashlib.sha256(chunk.encode('utf-8')).hexdigest()[:12]
         part = out.with_name(f'{out.stem}.part{idx + 1}-{digest}.mp3')
+        part_voice = part.with_name(part.name + '.voice')
+        if _valid_audio(part) and part_voice.is_file():
+            saved_part_voice = part_voice.read_text('utf-8').strip()
+            if saved_part_voice:
+                used = saved_part_voice
+                if used.startswith('gtts-'):
+                    state['prefer_gtts'] = True
         if not _valid_audio(part):  # đoạn đã xong từ lần chạy trước được giữ lại
             rotated = cand[cand.index(used):] + cand[:cand.index(used)] if used in cand else cand
             used = _synth_chunk(chunk, rotated, part, tries, log,
                                  f'{label} (đoạn {idx + 1}/{len(chunks)})',
-                                 lang=lang, prefer_gtts=prefer_gtts or str(used).startswith('gtts-'), tuning=tuning)
+                                 lang=lang, prefer_gtts=state, tuning=tuning)
+            try:
+                part_voice.write_text(used, encoding='utf-8')
+            except OSError:
+                pass
             _tts_pause()
         parts.append(part)
     _concat_mp3(parts, out)
@@ -590,7 +634,7 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
     # trộn, nên Thử lại chỉ tạo tiếp các câu chưa xong.
     tuning=voice_tuning(voice_profile,voice_rate,voice_pitch,voice_volume)
     candidates = _voice_candidates(lang, gender, profile=voice_profile)
-    prefer_gtts = False  # bật khi Edge hỏng bền bỉ, tránh chờ 5 lần thử mỗi câu
+    tts_state = _tts_job_state()  # một state cho cả job: bám gTTS + log chuyển giọng 1 lần
     cache_dir = work / 'tts_cache'
     cache_dir.mkdir(parents=True, exist_ok=True)
     reused = 0
@@ -602,23 +646,26 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         clip = cache_dir / f'tts_{lang}_{i:04d}_{digest}.mp3'
         was_cached = _valid_audio(clip)
         voice_file = clip.with_name(clip.name + '.voice')
+        saved_voice = ''
         if was_cached and voice_file.is_file():
             # Câu cache tạo bằng giọng dự phòng thì các câu sau bám giọng đó,
             # tránh đổi giọng giữa video khi chạy tiếp sau lỗi.
             saved_voice = voice_file.read_text('utf-8').strip()
             if saved_voice.startswith('gtts-'):
-                prefer_gtts = True
+                tts_state['prefer_gtts'] = True
             if saved_voice in candidates:
                 candidates = candidates[candidates.index(saved_voice):] + candidates[:candidates.index(saved_voice)]
         used = synth(text, candidates[0], clip, voices=candidates, log=log,
                      label=f'Lồng tiếng câu {i + 1}/{len(segs)}', lang=lang,
-                     prefer_gtts=prefer_gtts, tuning=tuning)
+                     prefer_gtts=tts_state, tuning=tuning,
+                     cached_voice=saved_voice or None)
         if str(used).startswith('gtts-'):
-            prefer_gtts = True
-        try:
-            voice_file.write_text(used, encoding='utf-8')
-        except OSError:
-            pass
+            tts_state['prefer_gtts'] = True
+        if not (was_cached and saved_voice):
+            try:
+                voice_file.write_text(used, encoding='utf-8')
+            except OSError:
+                pass
         if used in candidates:  # bám giọng vừa thành công cho các câu sau
             candidates = candidates[candidates.index(used):] + candidates[:candidates.index(used)]
         reused += 1 if was_cached else 0
@@ -1115,6 +1162,7 @@ def run_unit_checks():
         af,asz=aspect_filter('v0','v1',(1920,1080),{'aspect_ratio':'9:16','aspect_mode':mode,'aspect_offset_x':25})
         assert asz==(1080,1920) and needle in af and 'setsar=1' in af
     assert video_codec_args('libx264','balanced')[1:6]==['libx264','-preset','veryfast','-crf','20']
+    _tts_fallback_unit_check()
     _watchdog_unit_check()
     assert '-surfaces' in video_codec_args('h264_nvenc','fast') and '-async_depth' in video_codec_args('h264_qsv','fast')
     assert 'h264_nvenc' in video_codec_args('h264_nvenc','fast') and 'h264_qsv' in video_codec_args('h264_qsv','quality') and 'h264_amf' in video_codec_args('h264_amf','balanced')
@@ -1143,6 +1191,46 @@ def run_unit_checks():
     finally:
         globals().update(_saved)
     return f"{len(VOICES)} ngôn ngữ × 2 giới × {len(VOICE_PROFILES)} phong cách; nhạc/phụ đề/che chữ/tỉ lệ khung đạt"
+
+
+def _tts_fallback_unit_check():
+    """Edge hỏng câu đầu -> gTTS bám cả job, chỉ log chuyển giọng một lần."""
+    import tempfile
+    saved = {k: globals()[k] for k in ('_synth_once', '_gtts_once', '_valid_audio', '_tts_pause')}
+    edge_calls, gtts_calls, logs = [], [], []
+    _real_sleep = time.sleep; time.sleep = lambda _s: None
+    def fake_edge(text, voice, out, tuning=None):
+        edge_calls.append(voice)
+        raise RuntimeError('edge closed')
+    def fake_gtts(text, lang, out):
+        gtts_calls.append(lang)
+        Path(out).write_bytes(b'x' * 2048)
+    try:
+        globals()['_synth_once'] = fake_edge
+        globals()['_gtts_once'] = fake_gtts
+        globals()['_valid_audio'] = lambda p: Path(p).is_file() and Path(p).stat().st_size >= 1024
+        globals()['_tts_pause'] = lambda: None
+        state = _tts_job_state()
+        with tempfile.TemporaryDirectory() as td:
+            for i in range(5):
+                used = synth(f'Propoziția {i + 1}.', VOICES['ro'][0], Path(td) / f'{i}.mp3',
+                             tries=2, voices=list(VOICES['ro']), log=logs.append,
+                             label=f'Lồng tiếng câu {i + 1}/5', lang='ro', prefer_gtts=state)
+                assert used == 'gtts-ro', used
+                logs.append(f'Lồng tiếng {i + 1}/5 câu')
+            cached = Path(td) / 'cached.mp3'; cached.write_bytes(b'x' * 2048)
+            assert synth('Cache.', VOICES['ro'][0], cached, voices=list(VOICES['ro']),
+                         lang='ro', prefer_gtts=state, cached_voice='gtts-ro') == 'gtts-ro'
+        assert len(edge_calls) == 2, edge_calls  # chỉ câu đầu thử Edge
+        assert gtts_calls == ['ro'] * 5, gtts_calls
+        assert state == {'prefer_gtts': True, 'fallback_logged': True}, state
+        fallback_logs = [x for x in logs if 'gTTS dự phòng' in x]
+        assert fallback_logs == ['Đã chuyển sang gTTS dự phòng (ro) cho các câu còn lại trong job này.'], logs
+        assert sum(bool(re.fullmatch(r'Lồng tiếng \d+/5 câu', x)) for x in logs) == 5, logs
+    finally:
+        time.sleep = _real_sleep
+        globals().update(saved)
+
 
 RENDER_STALL_TIMEOUT = 25.0
 
