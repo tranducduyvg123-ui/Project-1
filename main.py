@@ -51,6 +51,7 @@ class Options(BaseModel):
     cover_blur: int = Field(20, ge=1, le=50)
     cover_strength: int = Field(60, ge=0, le=100)
     cover_sensitivity: int = Field(50, ge=0, le=100)
+    cover_padding: int = Field(100, ge=0, le=200)
     # Nhạc nền (mặc định tắt = hành vi cũ)
     music_enabled: bool = False
     music_id: Optional[str] = Field(None, pattern=r'^[a-f0-9]{16}$')
@@ -241,7 +242,7 @@ def voice_preview(body: VoicePreview):
     return FileResponse(out,media_type='audio/mpeg',filename='voice-preview.mp3')
 
 @app.post('/api/ocr-preview')
-def ocr_preview(file: UploadFile = File(...), sensitivity: int = Form(70)):
+def ocr_preview(file: UploadFile = File(...), sensitivity: int = Form(70), padding: int = Form(100)):
     """Preview sanitized OCR boxes on one frame captured from a local video."""
     ext = Path(file.filename or '').suffix.lower()
     if ext not in ('.jpg', '.jpeg', '.png', '.webp'):
@@ -262,7 +263,7 @@ def ocr_preview(file: UploadFile = File(...), sensitivity: int = Form(70)):
                 out.write(chunk)
         if size < 1024:
             raise HTTPException(400, 'Khung xem trước OCR trống hoặc quá nhỏ.')
-        boxes = P.ocr_preview_image(tmp, sensitivity=sensitivity)
+        boxes = P.ocr_preview_image(tmp, sensitivity=sensitivity, padding=max(0, min(200, padding)))
         return {'boxes': boxes, 'count': len(boxes)}
     except HTTPException:
         raise

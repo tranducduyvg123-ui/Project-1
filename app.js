@@ -52,7 +52,7 @@ function options() {
     cover_mode: $('#coverMode').value, cover_region: $('#coverRegion').value,
     cover_y: Number($('#coverY').value), cover_height: Number($('#coverHeight').value),
     cover_opacity: Number($('#coverOpacity').value) / 100, cover_blur: Number($('#coverBlur').value),
-    cover_strength: Number($('#coverStrength').value), cover_sensitivity: Number($('#coverSensitivity').value),
+    cover_strength: Number($('#coverStrength').value), cover_sensitivity: Number($('#coverSensitivity').value), cover_padding: Number($('#coverPadding').value),
     music_enabled: $('#musicEnabled').checked, music_id: window._musicId || null,
     music_volume: Number($('#musicVolume').value) / 100,
     music_fade_in: Number($('#musicFadeIn').value) || 0,
@@ -286,7 +286,7 @@ function updatePreview() {
   const pairs = [['subSize','subSizeOut',''],['subOutline','subOutlineOut',''],['subMarginV','subMarginVOut',''],
     ['subBoxOpacity','subBoxOpacityOut','%'],['coverY','coverYOut','%'],['coverHeight','coverHeightOut','%'],
     ['coverOpacity','coverOpacityOut','%'],['coverBlur','coverBlurOut',''],
-    ['coverStrength','coverStrengthOut','%'],['coverSensitivity','coverSensitivityOut','%'],
+    ['coverStrength','coverStrengthOut','%'],['coverSensitivity','coverSensitivityOut','%'],['coverPadding','coverPaddingOut','%'],
     ['aspectOffsetX','aspectOffsetXOut',''],['aspectOffsetY','aspectOffsetYOut','']];
   pairs.forEach(([i,o,s]) => { $('#'+o).textContent = $('#'+i).value + s; });
   const txt = $('#subPreviewText'), o = options();
@@ -370,6 +370,7 @@ async function previewOcrBoxes() {
     const form = new FormData();
     form.append('file', blob, 'ocr-preview.jpg');
     form.append('sensitivity', $('#coverSensitivity').value);
+    form.append('padding', $('#coverPadding').value);
     const response = await fetch('/api/ocr-preview', {method:'POST', body:form});
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.detail || 'Không dò được OCR trên khung này.');

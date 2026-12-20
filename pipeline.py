@@ -848,7 +848,7 @@ RENDER_DEFAULTS = {
     'sub_position': 'bottom', 'sub_margin_v': 30,
     'cover_mode': 'none', 'cover_region': 'bottom',
     'cover_y': 82, 'cover_height': 15, 'cover_opacity': 0.85, 'cover_blur': 20,
-    'cover_strength': 60, 'cover_sensitivity': 50,
+    'cover_strength': 60, 'cover_sensitivity': 50, 'cover_padding': 100,
     'music_enabled': False, 'music_volume': 0.15, 'music_fade_in': 2.0,
     'music_fade_out': 3.0, 'music_ducking': True, 'music_file': '',
     'export_speed': 'balanced', 'export_encoder': 'auto',
@@ -937,6 +937,7 @@ def normalize_render_options(opts=None):
     o['cover_blur'] = _clamp(o['cover_blur'], 1, 50, 20)
     o['cover_strength'] = _clamp(o['cover_strength'], 0, 100, 60)
     o['cover_sensitivity'] = _clamp(o['cover_sensitivity'], 0, 100, 50)
+    o['cover_padding'] = _clamp(o.get('cover_padding', 100), 0, 200, 100)
     if o['cover_region'] == 'bottom':
         o['cover_y'], o['cover_height'] = 82, 18
     elif o['cover_region'] == 'top':
@@ -1132,23 +1133,52 @@ def _box_iou(a, b):
 
 
 def _can_merge_ocr_boxes(a, b):
-    """Only fragments of the same text line may union; never distant boxes."""
-    time_close = any(x[0] <= y[1] + 1.25 and y[0] <= x[1] + 1.25
-                     for x in _box_intervals(a) for y in _box_intervals(b))
-    if not time_close:
+    """Only fragments of the same line at the same time may union.
+
+    Successive subtitle lines share a baseline but have different lengths;
+    merging across time would apply the longest line's width to short lines
+    (over-cover) or a median width to long lines (leaking edge letters).
+    """
+    overlap = max((min(x[1], y[1]) - max(x[0], y[0])
+                   for x in _box_intervals(a) for y in _box_intervals(b)),
+                  default=0.0)
+    if overlap <= 0.05:
         return False
     vertical_overlap = min(a[3] + a[5], b[3] + b[5]) - max(a[3], b[3])
-    same_line = vertical_overlap >= 0.5 * min(a[5], b[5])
-    if not same_line:
+    if vertical_overlap < 0.6 * min(a[5], b[5]):
+        return False
+    baseline_diff = abs((a[3] + a[5]) - (b[3] + b[5]))
+    if baseline_diff > 0.4 * min(a[5], b[5]):
+        return False
+    if not 0.55 <= a[5] / max(b[5], 1e-9) <= 1.8:
         return False
     horizontal_gap = max(b[2] - (a[2] + a[4]), a[2] - (b[2] + b[4]), 0.0)
-    if horizontal_gap > max(0.025, 0.9 * min(a[5], b[5])):
+    if horizontal_gap > max(0.07, 2.4 * min(a[5], b[5])):
         return False
     union = _box_union(a, b)
     if union[4] > OCR_MAX_WIDTH or union[5] > OCR_MAX_HEIGHT or union[4] * union[5] > OCR_MAX_AREA:
         return False
-    # A diagonal/empty union is not a text line even if each fragment is.
-    return union[4] * union[5] <= 1.8 * (a[4] * a[5] + b[4] * b[5]) + 0.004
+    return union[4] * union[5] <= 2.2 * (a[4] * a[5] + b[4] * b[5]) + 0.006
+
+
+def _expand_ocr_line_box(box, padding=100):
+    """Pad one detected line so feather/edge glyphs cannot leak.
+
+    Padding is proportional to that line's own height and applied per
+    line/time segment -- never a shared max-width band across lines.
+    """
+    try:
+        scale = max(0.0, min(200.0, float(padding))) / 100.0
+    except (TypeError, ValueError):
+        scale = 1.0
+    out = list(box)
+    x, y, w, h = [float(v) for v in out[2:6]]
+    pad_x = (0.014 + 0.85 * h) * scale
+    pad_y = (0.005 + 0.38 * h) * scale
+    x0, y0 = max(0.0, x - pad_x), max(0.0, y - pad_y)
+    x1, y1 = min(1.0, x + w + pad_x), min(1.0, y + h + pad_y)
+    out[2:6] = [x0, y0, x1 - x0, y1 - y0]
+    return tuple(out)
 
 
 def _ocr_box_priority(box):
@@ -1258,56 +1288,97 @@ def _ocr_detections_from_result(result, frame_w, frame_h, sensitivity=50,
 
 
 def _cluster_ocr_detections(raw, interval, duration, max_boxes=24):
-    """Keep persistent/high-confidence text; drop one-frame false positives."""
+    """Keep persistent text, but one exact-width box per line/time segment.
+
+    Lines at the same baseline with uneven lengths must not collapse into a
+    single median/max-width box: that leaks the ends of long lines and
+    over-covers short ones.  Persistence evidence is shared per baseline,
+    geometry and time intervals are kept per width subgroup.
+    """
     import statistics
-    clusters = []
+    def quantile(vals, q):
+        vals = sorted(vals)
+        if len(vals) == 1:
+            return vals[0]
+        pos = q * (len(vals) - 1)
+        lo = int(pos)
+        hi = min(lo + 1, len(vals) - 1)
+        return vals[lo] + (vals[hi] - vals[lo]) * (pos - lo)
+    # Stage 1: group by baseline (y/height), regardless of line length.
+    baselines = []
     for det in sorted(raw or [], key=lambda d: (d[0], d[3], d[2])):
-        best, best_score = None, -1.0
-        for cluster in clusters:
-            rep = cluster['rep']
-            iou = _box_iou(det, rep)
-            cx = abs((det[2] + det[4] / 2) - (rep[2] + rep[4] / 2))
-            cy = abs((det[3] + det[5] / 2) - (rep[3] + rep[5] / 2))
-            same_place = (iou >= 0.30 or
-                          (cx <= max(0.03, 0.6 * max(det[4], rep[4])) and
-                           cy <= max(0.025, 0.75 * max(det[5], rep[5])) and
-                           0.5 <= det[4] / max(rep[4], 1e-9) <= 2.0 and
-                           0.5 <= det[5] / max(rep[5], 1e-9) <= 2.0))
-            if same_place and iou > best_score:
-                best, best_score = cluster, iou
+        best = None
+        for group in baselines:
+            rep = group['rep']
+            v_overlap = min(det[3] + det[5], rep[3] + rep[5]) - max(det[3], rep[3])
+            if (v_overlap >= 0.55 * min(det[5], rep[5])
+                    and abs((det[3] + det[5]) - (rep[3] + rep[5])) <= 0.45 * min(det[5], rep[5])
+                    and 0.55 <= det[5] / max(rep[5], 1e-9) <= 1.8):
+                best = group
+                break
         if best is None:
-            clusters.append({'rep': list(det[:7]), 'items': [det]})
+            baselines.append({'rep': list(det[:7]), 'items': [det]})
         else:
             best['items'].append(det)
             items = best['items']
-            best['rep'] = [items[0][0], items[-1][1]] + [
-                statistics.median([d[i] for d in items]) for i in range(2, 6)] + [()]
+            best['rep'] = [items[0][0], items[-1][1], 0.0,
+                           statistics.median([d[3] for d in items]), 1.0,
+                           statistics.median([d[5] for d in items]), ()]
     boxes = []
-    for cluster in clusters:
-        items = cluster['items']
-        distinct_times = {round(float(d[0]), 3) for d in items}
-        max_score = max(float(d[7]) for d in items)
-        if len(distinct_times) < 2 and max_score < 0.86:
+    for group in baselines:
+        items = group['items']
+        group_times = {round(float(d[0]), 3) for d in items}
+        group_score = max(float(d[7]) for d in items)
+        persistent = len(group_times) >= 2 or group_score >= 0.86
+        if not persistent:
             continue
-        geometry = [statistics.median([d[i] for d in items]) for i in range(2, 6)]
-        if geometry[3] > 0.085 and not ((len(distinct_times) >= 3 and max_score >= 0.82)
-                                        or max_score >= 0.92):
-            continue
-        intervals = _coalesce_intervals(
-            [(d[0], d[1]) for d in items], gap=max(1.5, float(interval) * 1.6))
-        covered = sum(b - a for a, b in intervals)
-        if duration and covered >= 0.8 * duration and len(distinct_times) >= 3:
-            intervals = ((0.0, float(duration)),)
-        box = _sanitize_ocr_box([intervals[0][0], intervals[-1][1]] + geometry + [intervals],
-                                pad=False)
-        if box:
-            boxes.append((covered * (0.5 + max_score), box))
+        # Stage 2: subgroup by exact extent (left/right edges + width).
+        subgroups = []
+        for det in items:
+            placed = None
+            for sub in subgroups:
+                rep = sub['rep']
+                edge_tol = max(0.018, 0.45 * max(det[5], rep[5]))
+                if (abs(det[2] - rep[2]) <= edge_tol
+                        and abs((det[2] + det[4]) - (rep[2] + rep[4])) <= edge_tol
+                        and 0.72 <= det[4] / max(rep[4], 1e-9) <= 1.39):
+                    placed = sub
+                    break
+            if placed is None:
+                subgroups.append({'rep': list(det[:7]), 'items': [det]})
+            else:
+                placed['items'].append(det)
+                sub_items = placed['items']
+                placed['rep'] = [sub_items[0][0], sub_items[-1][1]] + [
+                    statistics.median([d[i] for d in sub_items]) for i in range(2, 6)] + [()]
+        for sub in subgroups:
+            sub_items = sub['items']
+            distinct_times = {round(float(d[0]), 3) for d in sub_items}
+            max_score = max(float(d[7]) for d in sub_items)
+            # Robust extent of THIS line length only (not the baseline max).
+            x0 = quantile([d[2] for d in sub_items], 0.15)
+            x1 = quantile([d[2] + d[4] for d in sub_items], 0.85)
+            y0 = quantile([d[3] for d in sub_items], 0.15)
+            y1 = quantile([d[3] + d[5] for d in sub_items], 0.85)
+            geometry = [x0, y0, x1 - x0, y1 - y0]
+            if geometry[3] > 0.085 and not ((len(distinct_times) >= 3 and max_score >= 0.82)
+                                            or max_score >= 0.92):
+                continue
+            intervals = _coalesce_intervals(
+                [(d[0], d[1]) for d in sub_items], gap=max(0.6, float(interval) * 1.1))
+            covered = sum(b - a for a, b in intervals)
+            if duration and covered >= 0.8 * duration and len(distinct_times) >= 3:
+                intervals = ((0.0, float(duration)),)
+            box = _sanitize_ocr_box([intervals[0][0], intervals[-1][1]] + geometry + [intervals],
+                                    pad=False)
+            if box:
+                boxes.append((covered * (0.5 + max_score), box))
     boxes.sort(key=lambda item: item[0], reverse=True)
     return _merge_ocr_boxes([box for _priority, box in boxes[:max_boxes]],
                             max_boxes=max_boxes)
 
 
-def ocr_preview_image(path, sensitivity=50):
+def ocr_preview_image(path, sensitivity=50, padding=100):
     """OCR one preview frame; return only sanitized text-line boxes."""
     try:
         from rapidocr_onnxruntime import RapidOCR
@@ -1320,16 +1391,13 @@ def ocr_preview_image(path, sensitivity=50):
     # A single frame has no persistence evidence, so keep a confidence floor.
     detections = _ocr_detections_from_result(
         result, fw, fh, sensitivity=min(float(sensitivity), 70))
-    detections.sort(key=lambda d: d[7], reverse=True)
-    kept = []
-    for det in detections:
-        if any(_box_iou(det, other) >= 0.60 for other in kept):
-            continue
-        kept.append(det)
-        if len(kept) >= 12:
-            break
+    # Merge fragments of one line (same baseline/time), keep separate lines
+    # at their own exact widths, then pad each line for the feather zone.
+    merged = _merge_ocr_boxes(detections, max_boxes=12,
+                              sensitivity=min(float(sensitivity), 70))
+    kept = [_expand_ocr_line_box(b, padding) for b in merged]
     return [{'x': round(d[2], 4), 'y': round(d[3], 4), 'w': round(d[4], 4),
-             'h': round(d[5], 4), 'score': round(float(d[7]), 3)}
+             'h': round(d[5], 4), 'score': 0.0}
             for d in sorted(kept, key=lambda d: (d[3], d[2]))]
 
 
@@ -1377,8 +1445,9 @@ def _blurred_cover_chain(src, dst, boxes, o, size, tag='c', use_enable=True, ocr
     user-selected full band.
     """
     if ocr:
-        boxes = _merge_ocr_boxes(boxes, max_boxes=24,
-                                 sensitivity=o.get('cover_sensitivity', 50))
+        boxes = [_expand_ocr_line_box(b, o.get('cover_padding', 100))
+                 for b in _merge_ocr_boxes(boxes, max_boxes=24,
+                                           sensitivity=o.get('cover_sensitivity', 50))]
     else:
         boxes = [tuple(map(float, b[:6])) for b in boxes if len(b) >= 6]
     if not boxes or not size:
@@ -1685,6 +1754,30 @@ def run_unit_checks():
     ocr_chain=_blurred_cover_chain('vsrc','v0',[(0,4,.6192,.2188,.1856,.057),(0,75,.516,.6467,.0658,.0371)],normalize_render_options({'cover_strength':100}),(1280,720),tag='ocr',ocr=True)
     assert ocr_chain.count('boxblur=')==1 and 'scale=iw/' not in ocr_chain and 'geq=' in ocr_chain and "a='255*clip" in ocr_chain
     assert 'scale=40:22' in ocr_chain  # tiny intermediate stays >=8px for boxblur
+    # Uneven-length lines at one baseline: each time segment keeps its own
+    # exact width -- long line fully covered, short line not over-covered,
+    # and fragments merge only within the same time/baseline.
+    def _det(t,x,w,score=.95):
+        return [t,t+1,x,.82,w,.045,((t,t+1),),score,'line']
+    uneven=_cluster_ocr_detections(
+        [_det(0,.14,.72),_det(1,.14,.72),          # long line, t=0-2
+         _det(2,.38,.24),_det(3,.38,.24),          # short line, t=2-4
+         _det(4,.10,.80),_det(5,.10,.80)],         # longest line, t=4-6
+        interval=1,duration=6)
+    assert len(uneven)==3, uneven
+    by_time=sorted(uneven,key=lambda b:b[0])
+    assert by_time[0][2]<=.145 and by_time[0][2]+by_time[0][4]>=.855, by_time
+    assert by_time[1][4]<=.27 and by_time[1][2]>=.36, by_time  # short stays short
+    assert by_time[2][2]<=.105 and by_time[2][2]+by_time[2][4]>=.895, by_time
+    assert all(b[1]-b[0]<=2.01 for b in by_time), by_time  # no shared time band
+    frag=_merge_ocr_boxes([(0,1,.14,.82,.20,.045),(0,1,.40,.82,.20,.045),
+                           (0,1,.66,.82,.20,.045),(2,3,.38,.82,.24,.045)])
+    assert len(frag)==2, frag  # same-time fragments merge; later short line separate
+    assert max(b[4] for b in frag)>=.72 and min(b[4] for b in frag)<=.25, frag
+    expanded=_expand_ocr_line_box((0,1,.14,.82,.72,.045),100)
+    assert expanded[2]<.09 and expanded[2]+expanded[4]>.91, expanded
+    assert _expand_ocr_line_box((0,1,.38,.82,.24,.045),0)[4]==.24
+    assert normalize_render_options({'cover_padding':999})['cover_padding']==200
     # Fallback regression: detailed+simple OCR stall at frame 0, no-cover must
     # still be attempted with the same encoder (not banned across stages).
     _saved={k:globals()[k] for k in ('_render_once','choose_video_encoder','_ocr_segments')}
