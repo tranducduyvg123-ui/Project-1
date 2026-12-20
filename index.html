@@ -160,7 +160,24 @@
               <label>Độ nhạy OCR <span><input id="coverSensitivity" type="range" min="0" max="100" value="70"> <output id="coverSensitivityOut">70%</output></span></label>
               <label>Đệm che OCR mỗi dòng <span><input id="coverPadding" type="range" min="0" max="200" value="100"> <output id="coverPaddingOut">100%</output></span></label>
             </div>
-            <div class="inline"><button type="button" class="ghost" id="ocrPreviewBtn">Dò OCR trên khung file đã chọn</button><span id="ocrPreviewMsg" class="small muted">Chưa dò thật: khung vàng trên hình chỉ là mẫu nhỏ đúng dòng chữ.</span></div>
+            <div class="ocrscan">
+              <button type="button" class="primary ocr-scan-btn" id="ocrScanBtn">SCAN OCR — tự dò chữ &amp; xem trước Smart Blur</button>
+              <p class="small muted">Chọn file video local rồi bấm SCAN OCR: app tự trích khung, dò chữ, theo dõi vùng che và tạo ảnh Before/After từ khung thật của video. Không che cả dải.</p>
+              <div id="ocrScanStatus" hidden>
+                <ol class="ocr-stages" id="ocrScanStages" aria-label="Tiến trình quét OCR">
+                  <li data-scan-stage="initializing">Initializing</li>
+                  <li data-scan-stage="extracting">Extracting Frames</li>
+                  <li data-scan-stage="detecting">Detecting Text</li>
+                  <li data-scan-stage="masks">Generating Masks</li>
+                  <li data-scan-stage="preview_ready">Preview Ready</li>
+                </ol>
+                <div class="ocr-progress" role="progressbar" aria-label="Tiến trình quét OCR" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="ocrScanProgress"><span id="ocrScanBar"></span></div>
+                <p class="small" id="ocrScanMsg" role="status"></p>
+                <button type="button" class="ghost" id="ocrScanRetryBtn" hidden>Quét lại</button>
+              </div>
+              <div id="ocrScanResults" hidden></div>
+            </div>
+            <div class="inline"><button type="button" class="ghost" id="ocrPreviewBtn">Dò nhanh 1 khung</button><span id="ocrPreviewMsg" class="small muted">Chưa dò thật: khung vàng trên hình chỉ là mẫu nhỏ đúng dòng chữ.</span></div>
             <div class="grid">
               <label><span><input id="ocrAiFallback" type="checkbox"> OCR + AI vision dự phòng khi độ tin cậy thấp</span></label>
               <label>AI vision <select id="ocrAiProvider"><option value="gemini">Gemini (khóa Gemini đã lưu)</option><option value="openrouter">Qwen-VL qua OpenRouter (khóa OpenRouter)</option></select></label>

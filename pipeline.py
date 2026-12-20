@@ -2353,13 +2353,13 @@ def ocr_cover_quality(boxes):
             'warnings': warnings}
 
 
-def _scene_cut_times(job_dir, source_name):
+def _scene_cut_times(job_dir, source_name, timeout=600):
     """Scene-cut timestamps via FFmpeg scene detection (best effort)."""
     try:
         proc = subprocess.run(
             ['ffmpeg', '-v', 'info', '-i', source_name, '-vf',
              "select='gt(scene,0.35)',showinfo", '-an', '-f', 'null', '-'],
-            cwd=job_dir, capture_output=True, timeout=600)
+            cwd=job_dir, capture_output=True, timeout=max(5.0, float(timeout)))
         text = proc.stderr.decode('utf-8', 'replace')
     except Exception:
         return ()
@@ -2533,46 +2533,332 @@ def _ocr_segments(job_dir, source_name, o, log=None):
         run(['ffmpeg', '-y', '-v', 'error', '-i', source_name,
              '-vf', f'fps=1/{interval:.3f},scale=960:-2,setsar=1', '-q:v', '4',
              str(work / '%05d.jpg')], cwd=job_dir)
-        engine = RapidOCR()
         frames = sorted(glob.glob(str(work / '*.jpg')))
-        raw = []
-        for i, frame in enumerate(frames):
-            t0 = i * interval
-            try:
-                raw.extend(_rapidocr_detect_frame(
-                    engine, frame, sensitivity=o['cover_sensitivity'],
-                    t0=t0, t1=min(dur, t0 + interval)))
-            except Exception:
-                continue
-        if o.get('ocr_ai_fallback') and _needs_ai_fallback(raw, len(frames)):
-            # Opt-in BYOK vision on a capped, evenly spaced frame subset.
-            cap = max(1, min(30, int(o.get('ocr_ai_max_frames', 12))))
-            step = max(1, len(frames) // cap)
-            chosen = list(range(0, len(frames), step))[:cap]
-            provider = o.get('ocr_ai_provider', 'gemini')
-            if log:
-                log(f'OCR trên máy độ tin cậy thấp; dò thêm bằng AI vision '
-                    f'({provider}) trên {len(chosen)} khung mẫu bằng khóa của bạn.')
-            for i in chosen:
-                t0 = i * interval
-                try:
-                    raw.extend(_vision_detect_frame(
-                        frames[i], provider=provider,
-                        model=o.get('ocr_ai_model', ''),
-                        sensitivity=o['cover_sensitivity'],
-                        t0=t0, t1=min(dur, t0 + interval)))
-                except Exception as exc:
-                    if log:
-                        log(f'OCR AI vision không dùng được ({type(exc).__name__}); '
-                            'tiếp tục với OCR trên máy.')
-                    break
-            raw = _dedupe_detections(raw)
+        raw = _detect_ocr_raw(frames, interval, dur, o, log=log)
         return _cluster_ocr_detections(raw, interval, dur, max_boxes=24,
                                        scene_cuts=_scene_cut_times(job_dir, source_name))
     except Exception:
         return []
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+# ---------- AI OCR Auto Scan & Smart Blur (modular pipeline) ----------
+# Stages shown to the user, in order. The scan never blurs a broad
+# "likely text" region: masks come only from sanitized, temporally
+# clustered text-line boxes (same validation as render), and preview
+# thumbnails are real sampled frames with that exact blur applied.
+OCR_SCAN_STAGES = (
+    ('initializing', 'Initializing'),
+    ('extracting', 'Extracting Frames'),
+    ('detecting', 'Detecting Text'),
+    ('masks', 'Generating Masks'),
+    ('preview_ready', 'Preview Ready'),
+)
+
+
+class OcrScanTimeout(TimeoutError):
+    """Scan exceeded its deadline; UI offers rescan/retry."""
+
+
+def _scan_deadline_check(deadline):
+    if deadline is not None and time.monotonic() > deadline:
+        raise OcrScanTimeout('Quét OCR quá thời gian cho phép. Hãy bấm Quét lại; video dài có thể cần vài phút.')
+
+
+def probe_video_metadata(path):
+    """Video Ingestion metadata: size, fps, duration, aspect, rotation."""
+    out = run(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+               '-show_entries', 'stream=width,height,avg_frame_rate,r_frame_rate,codec_name:stream_tags=rotate:stream_side_data=rotation:format=duration',
+               '-of', 'json', str(path)])
+    data = json.loads(out.decode('utf-8', 'replace'))
+    stream = (data.get('streams') or [{}])[0]
+    w, h = int(stream.get('width') or 0), int(stream.get('height') or 0)
+    rotation = 0
+    try:
+        rotation = int((stream.get('tags') or {}).get('rotate') or 0)
+    except Exception:
+        pass
+    for side in stream.get('side_data_list') or []:
+        try:
+            rotation = int(side.get('rotation') or rotation)
+        except Exception:
+            pass
+    if abs(rotation) % 180 == 90:
+        w, h = h, w
+    fps = 0.0
+    for key in ('avg_frame_rate', 'r_frame_rate'):
+        raw = str(stream.get(key) or '')
+        try:
+            num, _, den = raw.partition('/')
+            fps = float(num) / float(den or 1)
+        except Exception:
+            fps = 0.0
+        if fps > 0:
+            break
+    dur = float((data.get('format') or {}).get('duration') or 0)
+    if dur <= 0:
+        dur = duration(path)
+    return {'width': w, 'height': h, 'fps': round(fps, 3),
+            'duration': round(dur, 3),
+            'aspect_ratio': round(w / h, 4) if h else 0,
+            'rotation': rotation, 'codec': stream.get('codec_name') or ''}
+
+
+def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=None):
+    """OCR Text Recognition + optional AI region detection (hybrid).
+
+    Local multi-pass RapidOCR first; BYOK AI vision only when local
+    confidence/coverage is weak and the user opted in. Returns raw
+    detections; tracking/validation happens in _cluster_ocr_detections.
+    """
+    from rapidocr_onnxruntime import RapidOCR
+    engine = RapidOCR()
+    raw = []
+    total = max(1, len(frames))
+    for i, frame in enumerate(frames):
+        _scan_deadline_check(deadline)
+        t0 = i * interval
+        try:
+            raw.extend(_rapidocr_detect_frame(
+                engine, frame, sensitivity=o['cover_sensitivity'],
+                t0=t0, t1=min(dur, t0 + interval)))
+        except OcrScanTimeout:
+            raise
+        except Exception:
+            continue
+        if progress:
+            progress((i + 1) / total)
+    if o.get('ocr_ai_fallback') and _needs_ai_fallback(raw, len(frames)):
+        cap = max(1, min(30, int(o.get('ocr_ai_max_frames', 12))))
+        step = max(1, len(frames) // cap)
+        chosen = list(range(0, len(frames), step))[:cap]
+        provider = o.get('ocr_ai_provider', 'gemini')
+        if log:
+            log(f'OCR trên máy độ tin cậy thấp; dò thêm bằng AI vision '
+                f'({provider}) trên {len(chosen)} khung mẫu bằng khóa của bạn.')
+        for i in chosen:
+            _scan_deadline_check(deadline)
+            t0 = i * interval
+            try:
+                raw.extend(_vision_detect_frame(
+                    frames[i], provider=provider,
+                    model=o.get('ocr_ai_model', ''),
+                    sensitivity=o['cover_sensitivity'],
+                    t0=t0, t1=min(dur, t0 + interval)))
+            except OcrScanTimeout:
+                raise
+            except Exception as exc:
+                if log:
+                    log(f'OCR AI vision không dùng được ({type(exc).__name__}); '
+                        'tiếp tục với OCR trên máy.')
+                break
+        raw = _dedupe_detections(raw)
+    return raw
+
+
+def _active_ocr_boxes(boxes, t, tolerance=0.0):
+    """Tracked masks active at time t (temporal consistency intervals)."""
+    return [b for b in (boxes or [])
+            if any(a - tolerance <= t <= z + tolerance
+                   for a, z in _box_intervals(b))]
+
+
+def _serialize_ocr_boxes(boxes):
+    return [{'x': round(float(b[2]), 4), 'y': round(float(b[3]), 4),
+             'w': round(float(b[4]), 4), 'h': round(float(b[5]), 4),
+             'intervals': [[round(a, 3), round(z, 3)]
+                           for a, z in _box_intervals(b)]}
+            for b in (boxes or [])]
+
+
+def _validate_ocr_scan_boxes(boxes):
+    """AI Validation: no broad band, capped simultaneous blur area."""
+    boxes = list(boxes or [])
+    broad = [b for b in boxes if b[4] > OCR_MAX_WIDTH or b[5] > 0.13
+             or b[4] * b[5] > OCR_MAX_AREA]
+    quality = ocr_cover_quality(boxes)
+    return {'ok': not broad and quality['max_area'] <= OCR_MAX_SIMULTANEOUS_AREA + 1e-9,
+            'box_count': len(boxes), 'broad_boxes': len(broad),
+            'max_width': quality['max_width'], 'max_area': quality['max_area'],
+            'warnings': quality['warnings']}
+
+
+def _select_representative_frames(candidates, max_frames=4):
+    """Pick real frames spread over time, preferring frames with text."""
+    cands = sorted(candidates or [], key=lambda c: c['t'])
+    if not cands:
+        return []
+    with_text = [c for c in cands if c.get('box_count')]
+    pool = with_text or cands
+    if len(pool) <= max_frames:
+        return pool
+    picks, seen = [], set()
+    for k in range(max_frames):
+        idx = round(k * (len(pool) - 1) / max(1, max_frames - 1))
+        if idx not in seen:
+            seen.add(idx); picks.append(pool[idx])
+    return picks
+
+
+def _scan_preview_thumbnails(frame, boxes, o, out_before, out_after):
+    """Before/After from one real sampled frame, exact render blur chain."""
+    from PIL import Image
+    with Image.open(frame) as image:
+        size = image.size
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
+    before = subprocess.run(
+        ['ffmpeg', '-y', '-v', 'error', '-i', str(frame),
+         '-vf', 'scale=480:-2', '-frames:v', '1', '-q:v', '4', str(out_before)],
+        capture_output=True, timeout=60, creationflags=flags)
+    if before.returncode or not Path(out_before).is_file():
+        raise RuntimeError('Không tạo được thumbnail gốc từ khung đã quét.')
+    if boxes:
+        chain = _blurred_cover_chain('0:v', 'vblur', boxes, o, size,
+                                     tag='scan', use_enable=False, ocr=True)
+        graph = chain + ';[vblur]scale=480:-2[vout]'
+    else:
+        graph = '[0:v]scale=480:-2[vout]'
+    after = subprocess.run(
+        ['ffmpeg', '-y', '-v', 'error', '-i', str(frame),
+         '-filter_complex', graph, '-map', '[vout]',
+         '-frames:v', '1', '-q:v', '4', str(out_after)],
+        capture_output=True, timeout=60, creationflags=flags)
+    if after.returncode or not Path(out_after).is_file():
+        # Preview must not fake the result: surface the failure.
+        raise RuntimeError('Không tạo được thumbnail Smart Blur từ khung đã quét.')
+
+
+def ocr_scan_video(source, work_dir, options=None, progress=None, timeout=None):
+    """Full Auto Scan: ingest -> extract -> detect -> masks -> preview.
+
+    progress(stage_id, percent, message) is called per stage; percent is
+    overall 0-100. Returns metadata, tracked boxes, validation and real
+    Before/After preview file names inside work_dir/previews.
+    """
+    import glob, shutil
+    source, work = Path(source), Path(work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    o = normalize_render_options({**(options or {}), 'cover_mode': 'ocr_bbox'})
+    def emit(stage, pct, message):
+        if progress:
+            progress(stage, max(0, min(100, round(pct))), message)
+    emit('initializing', 2, 'Đang đọc thông tin video…')
+    meta = probe_video_metadata(source)
+    dur = max(0.1, float(meta['duration']))
+    if timeout is None:
+        timeout = max(180.0, min(1800.0, dur * 2 + 180))
+    deadline = time.monotonic() + max(30.0, min(3600.0, float(timeout)))
+    _scan_deadline_check(deadline)
+    # Adaptive sampling: at most ~240 frames, at least ~1 fps for shorts.
+    interval = max(0.5, dur / 240)
+    frames_dir = work / 'frames'
+    shutil.rmtree(frames_dir, ignore_errors=True); frames_dir.mkdir()
+    emit('extracting', 8, 'Đang trích khung hình mẫu…')
+    remaining = max(10.0, deadline - time.monotonic())
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
+    try:
+        proc = subprocess.run(
+            ['ffmpeg', '-y', '-v', 'error', '-i', str(source),
+             '-vf', f'fps=1/{interval:.3f},scale=960:-2,setsar=1', '-q:v', '4',
+             str(frames_dir / '%05d.jpg')],
+            capture_output=True, timeout=remaining, creationflags=flags)
+    except subprocess.TimeoutExpired:
+        raise OcrScanTimeout('Trích khung hình quá thời gian cho phép. Hãy bấm Quét lại.')
+    if proc.returncode:
+        raise RuntimeError('Không trích được khung hình từ video này. Hãy thử file khác.')
+    frames = sorted(glob.glob(str(frames_dir / '*.jpg')))
+    if not frames:
+        raise RuntimeError('Video không có khung hình để quét OCR.')
+    emit('detecting', 15, f'Đang dò chữ trên {len(frames)} khung mẫu…')
+    raw = _detect_ocr_raw(
+        frames, interval, dur, o,
+        progress=lambda frac: emit('detecting', 15 + frac * 55,
+                                   'Đang dò chữ gốc (OCR + AI khi cần)…'),
+        deadline=deadline)
+    _scan_deadline_check(deadline)
+    emit('masks', 75, 'Đang theo dõi dòng chữ và tạo vùng che…')
+    cuts = _scene_cut_times(work, str(source),
+                            timeout=max(10.0, deadline - time.monotonic()))
+    boxes = _cluster_ocr_detections(raw, interval, dur, max_boxes=24,
+                                    scene_cuts=cuts)
+    validation = _validate_ocr_scan_boxes(boxes)
+    if not validation['ok']:
+        boxes = _limit_ocr_boxes(
+            [b for b in boxes if b[4] <= OCR_MAX_WIDTH and b[5] <= 0.13], 24)
+        validation = _validate_ocr_scan_boxes(boxes)
+    candidates = []
+    for i, frame in enumerate(frames):
+        t = min(dur, i * interval + interval / 2)
+        active = _active_ocr_boxes(boxes, t, tolerance=interval / 2)
+        candidates.append({'index': i, 't': round(t, 3), 'frame': frame,
+                           'box_count': len(active),
+                           'area': round(sum(b[4] * b[5] for b in active), 4)})
+    previews_dir = work / 'previews'
+    shutil.rmtree(previews_dir, ignore_errors=True); previews_dir.mkdir()
+    previews = []
+    for n, cand in enumerate(_select_representative_frames(candidates, 4)):
+        _scan_deadline_check(deadline)
+        active = _active_ocr_boxes(boxes, cand['t'], tolerance=interval / 2)
+        before_name, after_name = f'preview-{n}-before.jpg', f'preview-{n}-after.jpg'
+        _scan_preview_thumbnails(cand['frame'], active, o,
+                                 previews_dir / before_name,
+                                 previews_dir / after_name)
+        previews.append({'t': cand['t'], 'before': before_name,
+                         'after': after_name, 'box_count': len(active),
+                         'boxes': _serialize_ocr_boxes(active)})
+        emit('masks', 82 + (n + 1) * 4, 'Đang tạo ảnh xem trước Before/After…')
+    stats = _ocr_confidence_stats(raw, len(frames))
+    result = {
+        'metadata': meta,
+        'stages': [{'id': sid, 'label': label} for sid, label in OCR_SCAN_STAGES],
+        'frames_sampled': len(frames), 'sample_interval': round(interval, 3),
+        'detections': stats['detections'],
+        'mean_score': round(stats['mean_score'], 4),
+        'frame_coverage': round(stats['frame_coverage'], 4),
+        'scene_cuts': len(cuts),
+        'boxes': _serialize_ocr_boxes(boxes),
+        'validation': validation,
+        'previews': previews,
+        'options': {k: o[k] for k in ('cover_sensitivity', 'cover_padding',
+                                       'cover_strength', 'ocr_ai_fallback',
+                                       'ocr_ai_provider', 'ocr_ai_max_frames')},
+    }
+    (work / 'scan-result.json').write_text(
+        json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+    emit('preview_ready', 100,
+         f'Quét xong: {len(boxes)} vùng chữ được theo dõi, '
+         f'{len(previews)} ảnh xem trước Before/After.')
+    return result
+
+
+def _ocr_scan_unit_check():
+    """Auto Scan regressions: stage order, representative picks, no broad
+    blur validation, temporal active boxes, deadline timeout."""
+    assert [s for s, _ in OCR_SCAN_STAGES] == [
+        'initializing', 'extracting', 'detecting', 'masks', 'preview_ready']
+    cands = [{'index': i, 't': float(i * 10), 'box_count': 1 if i % 3 else 0,
+              'area': 0.02} for i in range(13)]
+    picks = _select_representative_frames(cands, 4)
+    assert len(picks) == 4 and all(p['box_count'] for p in picks), picks
+    assert [p['t'] for p in picks] == sorted(p['t'] for p in picks)
+    assert _select_representative_frames([], 4) == []
+    good = [(0, 2, .2, .8, .5, .05, ((0, 2),)), (5, 7, .25, .8, .4, .05, ((5, 7),))]
+    v = _validate_ocr_scan_boxes(good)
+    assert v['ok'] and v['box_count'] == 2 and v['broad_boxes'] == 0, v
+    broad = [(0, 2, .02, .35, .96, .30, ((0, 2),))]
+    assert not _validate_ocr_scan_boxes(broad)['ok']
+    assert len(_active_ocr_boxes(good, 1.0)) == 1
+    assert len(_active_ocr_boxes(good, 3.5)) == 0
+    assert len(_active_ocr_boxes(good, 6.0)) == 1
+    ser = _serialize_ocr_boxes(good)
+    assert ser[0]['intervals'] == [[0, 2]] and ser[1]['x'] == .25
+    try:
+        _scan_deadline_check(time.monotonic() - 1)
+        raise AssertionError('deadline must raise')
+    except OcrScanTimeout:
+        pass
+    _scan_deadline_check(time.monotonic() + 60)
+
 
 def _has_audio(path):
     try:
@@ -2986,6 +3272,7 @@ def run_unit_checks():
         assert _attempts==[('detailed','ocr_bbox','h264_nvenc'),('simple','ocr_bbox','h264_nvenc'),('none','none','h264_nvenc')],_attempts
     finally:
         globals().update(_saved)
+    _ocr_scan_unit_check()
     return f"{len(VOICES)} ngôn ngữ × 2 giới × {len(VOICE_PROFILES)} phong cách; nhạc/phụ đề/che chữ/tỉ lệ khung đạt"
 
 

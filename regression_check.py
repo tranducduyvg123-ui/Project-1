@@ -379,6 +379,17 @@ def check_voice_ocr_aspect_subtitle_regressions():
         P.normalize_render_options({'cover_strength': 100}), (1280, 720),
         tag='regression', ocr=True)
     assert 'geq=' not in chain and 'alphamerge' in chain
+    # AI OCR Auto Scan & Smart Blur: stage order, representative real
+    # frames, temporal masks, broad-blur validation, timeout.
+    P._ocr_scan_unit_check()
+    html = (ROOT / 'index.html').read_text(encoding='utf-8')
+    for label in ('SCAN OCR', 'Initializing', 'Extracting Frames',
+                  'Detecting Text', 'Generating Masks', 'Preview Ready'):
+        assert label in html, label
+    js = (ROOT / 'app.js').read_text(encoding='utf-8')
+    for needle in ('startOcrScan', 'pollOcrScan', 'renderOcrScanResults',
+                   'ocr-beforeafter', '/api/ocr-scan'):
+        assert needle in js, needle
 
     assert P.normalize_render_options({})['aspect_mode'] == 'blur_pad'
     assert P.aspect_output_size((1920, 1080), {'aspect_ratio': '9:16'}) == (1080, 1920)
@@ -450,7 +461,9 @@ def check_ui_ids_handlers_and_api_contract():
     for required in ('provider', 'testKey', 'testMsg', 'cookieSource', 'cookieProfile',
                      'testCookies', 'jobs', 'activityLog', 'topupBody', 'queuePills',
                      'aspectRatio', 'aspectMode', 'subFont', 'subBold', 'subItalic',
-                     'coverMode', 'coverPreview', 'ocrPreviewBtn'):
+                     'coverMode', 'coverPreview', 'ocrPreviewBtn', 'ocrScanBtn',
+                     'ocrScanStatus', 'ocrScanStages', 'ocrScanResults',
+                     'ocrScanRetryBtn'):
         assert required in ids, required
 
     # Every queue action rendered by JS must have a delegated handler branch.
@@ -467,6 +480,9 @@ def check_ui_ids_handlers_and_api_contract():
         ('POST', '/api/voice-gender'), ('POST', '/api/cookies'),
         ('POST', '/api/cookies/test'), ('POST', '/api/music'),
         ('POST', '/api/voice-preview'), ('POST', '/api/ocr-preview'),
+        ('POST', '/api/ocr-scan'), ('GET', '/api/ocr-scan/{scan_id}'),
+        ('POST', '/api/ocr-scan/{scan_id}/retry'),
+        ('GET', '/api/ocr-scan/{scan_id}/preview/{name}'),
         ('GET', '/api/jobs'), ('POST', '/api/jobs'), ('POST', '/api/upload'),
         ('POST', '/api/jobs/{jid}/retry'), ('POST', '/api/jobs/{jid}/pause'),
         ('POST', '/api/jobs/{jid}/resume'), ('POST', '/api/jobs/{jid}/cancel'),

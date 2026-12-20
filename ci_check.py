@@ -81,4 +81,9 @@ _main=(ROOT/'main.py').read_text(encoding='utf-8')
 assert '_cookie_profile_default' in _main and 'max_tokens=64' in _main, 'test-key regression guard lost'
 assert "cookie_profile: $('#cookieProfile').value || 'Default'" in js, 'empty cookie profile guard lost'
 assert 'const text = x =>' in js and '[object Object]' not in js, 'API error detail parsing lost'
+for needle in ('id="ocrScanBtn"','SCAN OCR','data-scan-stage="preview_ready"','id="ocrScanResults"'):
+    assert needle in html, f'OCR scan HTML lost: {needle}'
+for needle in ('ocr_scan_video','OCR_SCAN_STAGES','_validate_ocr_scan_boxes','_select_representative_frames','OcrScanTimeout'):
+    assert needle in _pipe, f'OCR scan pipeline lost: {needle}'
+assert '/api/ocr-scan' in _main and 'retry_ocr_scan' in _main, 'OCR scan endpoints lost'
 print('ci_check OK')

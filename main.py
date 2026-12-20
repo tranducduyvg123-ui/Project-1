@@ -402,6 +402,160 @@ def ocr_preview(file: UploadFile = File(...), sensitivity: int = Form(70), paddi
         tmp.unlink(missing_ok=True)
 
 
+# ---------- AI OCR Auto Scan & Smart Blur (background) ----------
+_OCR_SCANS = {}
+_OCR_SCANS_LOCK = threading.Lock()
+_OCR_SCAN_MAX_BYTES = 4 * 1024 * 1024 * 1024
+
+
+def _ocr_scan_dir(scan_id):
+    if not re.fullmatch(r'[a-f0-9]{32}', scan_id or ''):
+        raise HTTPException(404, 'Không tìm thấy phiên quét OCR.')
+    return paths.DATA_DIR / 'ocr-scans' / scan_id
+
+
+def _ocr_scan_snapshot(entry):
+    out = {k: entry.get(k) for k in
+           ('id', 'name', 'status', 'stage', 'stage_label', 'percent',
+            'message', 'error', 'attempt')}
+    result = entry.get('result')
+    if result:
+        result = json.loads(json.dumps(result))
+        for preview in result.get('previews') or []:
+            for side in ('before', 'after'):
+                preview[side + '_url'] = (
+                    f"/api/ocr-scan/{entry['id']}/preview/{preview[side]}")
+        out['result'] = result
+    return out
+
+
+def _run_ocr_scan(scan_id):
+    with _OCR_SCANS_LOCK:
+        entry = _OCR_SCANS.get(scan_id)
+        if not entry:
+            return
+        source, options, timeout = entry['source'], entry['options'], entry['timeout']
+    labels = dict(P.OCR_SCAN_STAGES)
+
+    def progress(stage, percent, message):
+        with _OCR_SCANS_LOCK:
+            current = _OCR_SCANS.get(scan_id)
+            if current:
+                current.update(stage=stage, stage_label=labels.get(stage, stage),
+                               percent=percent, message=message)
+    try:
+        result = P.ocr_scan_video(source, _ocr_scan_dir(scan_id), options,
+                                  progress=progress,
+                                  timeout=timeout or None)
+        with _OCR_SCANS_LOCK:
+            entry = _OCR_SCANS.get(scan_id)
+            if entry:
+                entry.update(status='done', stage='preview_ready',
+                             stage_label=labels['preview_ready'], percent=100,
+                             message='Preview Ready', result=result, error='')
+    except Exception as exc:
+        with _OCR_SCANS_LOCK:
+            entry = _OCR_SCANS.get(scan_id)
+            if entry:
+                entry.update(status='error', result=None,
+                             error=str(exc)[:300] or 'Quét OCR thất bại. Hãy bấm Quét lại.',
+                             message='Quét OCR chưa xong.')
+
+
+def _start_ocr_scan(entry):
+    entry.update(status='running', stage='initializing',
+                 stage_label='Initializing', percent=0,
+                 message='Đang khởi tạo quét OCR…', error='', result=None)
+    threading.Thread(target=_run_ocr_scan, args=(entry['id'],),
+                     daemon=True).start()
+
+
+@app.post('/api/ocr-scan')
+def create_ocr_scan(file: UploadFile = File(...),
+                    sensitivity: int = Form(70), padding: int = Form(100),
+                    strength: int = Form(60),
+                    ai_fallback: bool = Form(False),
+                    ai_provider: str = Form('gemini'),
+                    ai_max_frames: int = Form(12),
+                    timeout: float = Form(0)):
+    """SCAN OCR: upload one local video, scan in background, poll status."""
+    ext = Path(file.filename or '').suffix.lower()
+    if ext not in ('.mp4', '.mov', '.mkv', '.webm', '.avi'):
+        raise HTTPException(400, 'SCAN OCR chỉ nhận file video mp4/mov/mkv/webm/avi.')
+    scan_id = uuid.uuid4().hex
+    scan_dir = _ocr_scan_dir(scan_id)
+    scan_dir.mkdir(parents=True, exist_ok=True)
+    source = scan_dir / f'source{ext}'
+    size = 0
+    try:
+        with open(source, 'wb') as out:
+            while True:
+                chunk = file.file.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > _OCR_SCAN_MAX_BYTES:
+                    raise HTTPException(400, 'Video quá lớn để quét OCR (tối đa 4 GB).')
+                out.write(chunk)
+        if size < 1024:
+            raise HTTPException(400, 'File video trống hoặc quá nhỏ.')
+    except HTTPException:
+        shutil.rmtree(scan_dir, ignore_errors=True)
+        raise
+    entry = {'id': scan_id, 'name': Path(file.filename or 'video').name,
+             'source': str(source), 'attempt': 1,
+             'options': {'cover_sensitivity': sensitivity,
+                         'cover_padding': padding,
+                         'cover_strength': strength,
+                         'ocr_ai_fallback': ai_fallback,
+                         'ocr_ai_provider': ai_provider,
+                         'ocr_ai_max_frames': ai_max_frames},
+             'timeout': timeout if timeout and timeout > 0 else 0}
+    with _OCR_SCANS_LOCK:
+        _OCR_SCANS[scan_id] = entry
+        # Keep only the newest few scans on disk (local app, 8 GB RAM/disk).
+        finished = [e for e in _OCR_SCANS.values()
+                    if e['id'] != scan_id and e.get('status') != 'running']
+        for old in finished[:-4]:
+            _OCR_SCANS.pop(old['id'], None)
+            shutil.rmtree(paths.DATA_DIR / 'ocr-scans' / old['id'],
+                          ignore_errors=True)
+    _start_ocr_scan(entry)
+    return _ocr_scan_snapshot(entry)
+
+
+@app.get('/api/ocr-scan/{scan_id}')
+def get_ocr_scan(scan_id: str):
+    with _OCR_SCANS_LOCK:
+        entry = _OCR_SCANS.get(scan_id)
+        if not entry:
+            raise HTTPException(404, 'Không tìm thấy phiên quét OCR.')
+        return _ocr_scan_snapshot(entry)
+
+
+@app.post('/api/ocr-scan/{scan_id}/retry')
+def retry_ocr_scan(scan_id: str):
+    with _OCR_SCANS_LOCK:
+        entry = _OCR_SCANS.get(scan_id)
+        if not entry:
+            raise HTTPException(404, 'Không tìm thấy phiên quét OCR.')
+        if entry.get('status') == 'running':
+            raise HTTPException(409, 'Đang quét OCR, hãy chờ xong rồi quét lại.')
+        entry['attempt'] = int(entry.get('attempt') or 1) + 1
+    _start_ocr_scan(entry)
+    return _ocr_scan_snapshot(entry)
+
+
+@app.get('/api/ocr-scan/{scan_id}/preview/{name}')
+def ocr_scan_preview(scan_id: str, name: str):
+    if not re.fullmatch(r'preview-\d+-(before|after)\.jpg', name or ''):
+        raise HTTPException(404, 'Không tìm thấy ảnh xem trước OCR.')
+    preview = _ocr_scan_dir(scan_id) / 'previews' / name
+    if not preview.is_file():
+        raise HTTPException(404, 'Không tìm thấy ảnh xem trước OCR.')
+    return FileResponse(preview, media_type='image/jpeg')
+
+
 # ---------- công việc ----------
 @app.get('/api/jobs')
 def list_jobs():

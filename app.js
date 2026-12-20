@@ -565,6 +565,114 @@ async function previewOcrBoxes() {
   } finally { btn.disabled = false; }
 }
 $('#ocrPreviewBtn')?.addEventListener('click', previewOcrBoxes);
+
+// ---- AI OCR Auto Scan & Smart Blur: one button, background scan ----
+const OCR_SCAN_STAGE_ORDER = ['initializing', 'extracting', 'detecting', 'masks', 'preview_ready'];
+let ocrScanId = null, ocrScanTimer = null;
+function renderOcrScanState(scan) {
+  const box = $('#ocrScanStatus'), msg = $('#ocrScanMsg');
+  box.hidden = false;
+  const active = OCR_SCAN_STAGE_ORDER.indexOf(scan.stage);
+  document.querySelectorAll('#ocrScanStages li').forEach(li => {
+    const i = OCR_SCAN_STAGE_ORDER.indexOf(li.dataset.scanStage);
+    li.classList.toggle('done', scan.status === 'done' || i < active);
+    li.classList.toggle('active', scan.status === 'running' && i === active);
+  });
+  const pct = Math.max(0, Math.min(100, Number(scan.percent) || 0));
+  $('#ocrScanBar').style.width = pct + '%';
+  $('#ocrScanProgress').setAttribute('aria-valuenow', String(pct));
+  msg.textContent = scan.status === 'error'
+    ? (scan.error || 'Quét OCR chưa xong. Hãy bấm Quét lại.')
+    : `${scan.stage_label || 'Initializing'} · ${pct}%${scan.message ? ' — ' + scan.message : ''}`;
+  $('#ocrScanRetryBtn').hidden = scan.status === 'running';
+  $('#ocrScanBtn').disabled = scan.status === 'running';
+}
+function renderOcrScanResults(scan) {
+  const wrap = $('#ocrScanResults'), r = scan.result || {};
+  const previews = r.previews || [];
+  const warnings = (r.validation && r.validation.warnings) || [];
+  wrap.hidden = false;
+  wrap.innerHTML =
+    `<p class="small"><strong>Preview Ready:</strong> ${esc(scan.name || '')} · ` +
+    `${r.metadata ? `${r.metadata.width}×${r.metadata.height} · ${Math.round(r.metadata.duration)} giây · ` : ''}` +
+    `${(r.boxes || []).length} vùng chữ được theo dõi trên ${r.frames_sampled || 0} khung mẫu.` +
+    (warnings.length ? ` ⚠ ${esc(warnings.join(' '))}` : '') + `</p>` +
+    (previews.length ? previews.map(p =>
+      `<div class="ocr-beforeafter">
+         <figure><img src="${esc(p.before_url)}" alt="Khung gốc tại ${p.t} giây"><figcaption>Original · ${p.t}s</figcaption></figure>
+         <figure><img src="${esc(p.after_url)}" alt="Smart Blur tại ${p.t} giây"><figcaption>Smart Blur · ${p.t}s · ${p.box_count} vùng chữ</figcaption></figure>
+       </div>`).join('')
+      : '<p class="small muted">Không thấy dòng chữ đủ tin cậy; app sẽ không che cả dải.</p>');
+  const first = previews.find(p => (p.boxes || []).length);
+  if (first) {
+    $('#coverMode').value = 'ocr_bbox'; syncCoverCards();
+    renderOcrBoxes(first.boxes.map(b => ({...b, score: 1})), true);
+    updatePreview();
+  }
+}
+async function pollOcrScan() {
+  if (!ocrScanId) return;
+  try {
+    const scan = await api(`/api/ocr-scan/${ocrScanId}`);
+    renderOcrScanState(scan);
+    if (scan.status === 'done') {
+      clearInterval(ocrScanTimer); ocrScanTimer = null;
+      renderOcrScanResults(scan);
+      toast('SCAN OCR xong: xem ảnh Before/After để kiểm tra vùng che.');
+    } else if (scan.status === 'error') {
+      clearInterval(ocrScanTimer); ocrScanTimer = null;
+    }
+  } catch (e) {
+    clearInterval(ocrScanTimer); ocrScanTimer = null;
+    renderOcrScanState({status: 'error', stage: 'initializing', percent: 0, error: e.message});
+  }
+}
+async function startOcrScan() {
+  const item = selectedFiles.find(x => x.selected);
+  const msg = $('#ocrScanMsg');
+  $('#ocrScanStatus').hidden = false;
+  if (!item) {
+    renderOcrScanState({status: 'error', stage: 'initializing', percent: 0,
+      error: 'Hãy chọn một file video local trước, rồi bấm SCAN OCR.'});
+    return;
+  }
+  $('#ocrScanBtn').disabled = true;
+  $('#ocrScanResults').hidden = true;
+  renderOcrScanState({status: 'running', stage: 'initializing', stage_label: 'Initializing', percent: 1, message: 'Đang gửi video vào tiến trình quét nền…'});
+  try {
+    const form = new FormData();
+    form.append('file', item.file, item.file.name);
+    form.append('sensitivity', $('#coverSensitivity').value);
+    form.append('padding', $('#coverPadding').value);
+    form.append('strength', $('#coverStrength').value);
+    form.append('ai_fallback', $('#ocrAiFallback').checked ? 'true' : 'false');
+    form.append('ai_provider', $('#ocrAiProvider').value);
+    form.append('ai_max_frames', $('#ocrAiMaxFrames').value);
+    const scan = await api('/api/ocr-scan', {method: 'POST', body: form});
+    ocrScanId = scan.id;
+    renderOcrScanState(scan);
+    clearInterval(ocrScanTimer);
+    ocrScanTimer = setInterval(pollOcrScan, 1500);
+    pollOcrScan();
+  } catch (e) {
+    renderOcrScanState({status: 'error', stage: 'initializing', percent: 0, error: e.message});
+  }
+}
+$('#ocrScanBtn')?.addEventListener('click', startOcrScan);
+$('#ocrScanRetryBtn')?.addEventListener('click', async () => {
+  if (!ocrScanId) { startOcrScan(); return; }
+  try {
+    const scan = await api(`/api/ocr-scan/${ocrScanId}/retry`, {method: 'POST'});
+    $('#ocrScanResults').hidden = true;
+    renderOcrScanState(scan);
+    clearInterval(ocrScanTimer);
+    ocrScanTimer = setInterval(pollOcrScan, 1500);
+    pollOcrScan();
+  } catch (e) {
+    renderOcrScanState({status: 'error', stage: 'initializing', percent: 0, error: e.message});
+  }
+});
+
 document.querySelectorAll('.stylebox input, .stylebox select').forEach(el => el.addEventListener('input', updatePreview));
 initCoverDrag(); updatePreview();
 

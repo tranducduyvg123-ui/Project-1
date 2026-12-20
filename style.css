@@ -417,3 +417,18 @@ main{padding-bottom:18px}.layout{gap:12px}
 #coverPreview [data-cover-handle="s"]{bottom:2px}
 #coverPreview [data-cover-handle="sw"]{left:2px;bottom:2px}
 #coverPreview [data-cover-handle="w"]{left:2px}
+
+/* AI OCR Auto Scan & Smart Blur */
+.ocrscan{margin:12px 0;padding:12px;border:1px solid var(--line,#2a3444);border-radius:12px}
+.ocr-scan-btn{width:100%;padding:12px;font-weight:700}
+.ocr-stages{display:flex;flex-wrap:wrap;gap:6px;list-style:none;margin:10px 0;padding:0}
+.ocr-stages li{padding:4px 9px;border-radius:999px;border:1px solid var(--line,#2a3444);font-size:12px;opacity:.55}
+.ocr-stages li.active{opacity:1;border-color:#2dd4bf;color:#2dd4bf;font-weight:700}
+.ocr-stages li.done{opacity:1;background:rgba(45,212,191,.14)}
+.ocr-progress{height:8px;border-radius:999px;background:rgba(255,255,255,.08);overflow:hidden}
+.ocr-progress span{display:block;height:100%;width:0;background:#2dd4bf;transition:width .4s ease}
+.ocr-beforeafter{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0}
+.ocr-beforeafter figure{margin:0}
+.ocr-beforeafter img{width:100%;height:auto;display:block;border-radius:8px}
+.ocr-beforeafter figcaption{font-size:12px;margin-top:4px;opacity:.85}
+@media(max-width:640px){.ocr-beforeafter{grid-template-columns:1fr}}
