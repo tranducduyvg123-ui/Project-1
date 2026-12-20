@@ -22,6 +22,7 @@ html=(ROOT/'index.html').read_text(encoding='utf-8')
 nav=[html.index(f'data-view="{v}"') for v in ('source','rendered','render','style','settings')]
 assert nav==sorted(nav) and 'class="sidenav"' in html and 'class="topnav"' not in html, 'vertical nav order changed'
 assert 'data-panel-view="source"' in html and 'id="ctaDetails"' in html and 'id="coverOpacity"' in html
+assert 'id="aspectRatio"' in html and 'id="aspectMode"' in html and 'data-tab="aspect"' in html and 'aspect_ratio' in (ROOT/'pipeline.py').read_text(encoding='utf-8')
 assert 'id="exportSpeed"' in html and "export_speed: $('#exportSpeed').value" in (ROOT/'app.js').read_text(encoding='utf-8')
 js=(ROOT/'app.js').read_text(encoding='utf-8')
 for needle in ("function setView(v)","viewScroll","getBoundingClientRect().top-before","setView('render')"):

@@ -280,3 +280,10 @@ main{width:100%;max-width:none;margin:0;padding:16px 20px 32px;box-sizing:border
 @media(max-width:1280px){.shell{grid-template-columns:184px minmax(0,1fr)}.layout{grid-template-columns:minmax(0,1fr) 288px}main{padding:14px 16px 28px}}
 @media(max-width:1024px){.shell{grid-template-columns:168px minmax(0,1fr)}.layout{grid-template-columns:minmax(0,1fr)}.topup,.queuepanel{position:static;max-height:none}.stylegrid{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:760px){.shell{grid-template-columns:92px minmax(0,1fr)}main{padding:10px 10px 24px}}
+
+/* Aspect ratio preview: scene is source 16:9 inside target canvas */
+.preview{background:#05080b}
+#aspectBg{position:absolute;inset:-8%;background:linear-gradient(#9fd3e8 0 55%,#7fb069 55%);filter:blur(18px) saturate(1.15);transform:scale(1.08)}
+#aspectScene{position:absolute;left:0;top:0;width:100%;height:100%;overflow:hidden;display:flex;justify-content:center;background:linear-gradient(#9fd3e8 0 55%,#7fb069 55%)}
+.aspectgrid{align-items:end}
+@media(max-width:700px){.preview{width:min(100%,calc(42vh * 16 / 9))}}

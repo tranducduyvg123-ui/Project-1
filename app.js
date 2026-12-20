@@ -57,7 +57,9 @@ function options() {
     music_volume: Number($('#musicVolume').value) / 100,
     music_fade_in: Number($('#musicFadeIn').value) || 0,
     music_fade_out: Number($('#musicFadeOut').value) || 0,
-    music_ducking: $('#musicDucking').checked, export_speed: $('#exportSpeed').value
+    music_ducking: $('#musicDucking').checked, export_speed: $('#exportSpeed').value,
+    aspect_ratio: $('#aspectRatio').value, aspect_mode: $('#aspectMode').value,
+    aspect_offset_x: Number($('#aspectOffsetX').value), aspect_offset_y: Number($('#aspectOffsetY').value)
   };
 }
 
@@ -275,7 +277,8 @@ function updatePreview() {
   const pairs = [['subSize','subSizeOut',''],['subOutline','subOutlineOut',''],['subMarginV','subMarginVOut',''],
     ['subBoxOpacity','subBoxOpacityOut','%'],['coverY','coverYOut','%'],['coverHeight','coverHeightOut','%'],
     ['coverOpacity','coverOpacityOut','%'],['coverBlur','coverBlurOut',''],
-    ['coverStrength','coverStrengthOut','%'],['coverSensitivity','coverSensitivityOut','%']];
+    ['coverStrength','coverStrengthOut','%'],['coverSensitivity','coverSensitivityOut','%'],
+    ['aspectOffsetX','aspectOffsetXOut',''],['aspectOffsetY','aspectOffsetYOut','']];
   pairs.forEach(([i,o,s]) => { $('#'+o).textContent = $('#'+i).value + s; });
   const txt = $('#subPreviewText'), o = options();
   txt.style.fontFamily = o.sub_font; txt.style.fontSize = (o.sub_size * 1.4) + 'px';
@@ -298,8 +301,21 @@ function updatePreview() {
     ? `blur(${Math.min(o.cover_mode === 'blur' ? o.cover_blur : o.cover_strength / 4, 24)}px)` : 'none';
   $('#ocrBoxes').hidden=o.cover_mode!=='ocr_bbox';
   const names={none:'không che',blur:'làm mờ vùng thủ công',ocr_bbox:'OCR cao cấp tự dò chữ'};
-  $('#previewState').textContent='Đang xem: che text gốc = '+names[o.cover_mode];
-  $('#configSummary').textContent=`Phụ đề: ${o.sub_font} ${o.sub_size}px${o.sub_bold?' đậm':''}, chữ ${o.sub_color.toUpperCase()}, viền ${o.sub_outline_color.toUpperCase()} ${o.sub_outline}px, ${o.sub_box?'có hộp nền':'không hộp nền'}, ${o.sub_position==='top'?'trên':'dưới'}. Che text gốc: ${names[o.cover_mode]}${o.cover_mode==='ocr_bbox'?' (độ nhạy '+o.cover_sensitivity+'%)':''}.`;
+  const ratios={'original':16/9,'9:16':9/16,'16:9':16/9,'1:1':1,'4:5':4/5};
+  const modes={fit:'Vừa khung',fill:'Lấp đầy/cắt',blur_pad:'Nền mờ'};
+  const tr=ratios[o.aspect_ratio]||16/9, sr=16/9;
+  box.style.aspectRatio=String(tr); box.style.width=`min(100%, calc(52vh * ${tr}))`; box.style.marginInline='auto';
+  const scene=$('#aspectScene'), bg=$('#aspectBg');
+  let sw,sh;
+  if(o.aspect_ratio==='original'||o.aspect_mode==='fill'){ if(sr>tr){sh=100;sw=100*sr/tr;}else{sw=100;sh=100*tr/sr;} }
+  else { if(sr>tr){sw=100;sh=100*tr/sr;}else{sh=100;sw=100*sr/tr;} }
+  scene.style.width=sw+'%'; scene.style.height=sh+'%';
+  scene.style.left=((100-sw)*(0.5+o.aspect_offset_x/100))+'%';
+  scene.style.top=((100-sh)*(0.5+o.aspect_offset_y/100))+'%';
+  bg.hidden=o.aspect_mode!=='blur_pad'||o.aspect_ratio==='original';
+  $('#aspectPreviewLabel').textContent=o.aspect_ratio==='original'?'Khung mẫu gốc 16:9 — chỉnh ở các tab dưới, xem trước đổi ngay.':`Xem trước ${o.aspect_ratio} · ${modes[o.aspect_mode]} · lệch ${o.aspect_offset_x}/${o.aspect_offset_y}`;
+  $('#previewState').textContent='Đang xem: tỉ lệ '+(o.aspect_ratio==='original'?'gốc':o.aspect_ratio+' '+modes[o.aspect_mode])+'; che text gốc = '+names[o.cover_mode];
+  $('#configSummary').textContent=`Tỉ lệ: ${o.aspect_ratio==='original'?'gốc':o.aspect_ratio+' ('+modes[o.aspect_mode]+', lệch '+o.aspect_offset_x+'/'+o.aspect_offset_y+')'}. Phụ đề: ${o.sub_font} ${o.sub_size}px${o.sub_bold?' đậm':''}, chữ ${o.sub_color.toUpperCase()}, viền ${o.sub_outline_color.toUpperCase()} ${o.sub_outline}px, ${o.sub_box?'có hộp nền':'không hộp nền'}, ${o.sub_position==='top'?'trên':'dưới'}. Che text gốc: ${names[o.cover_mode]}${o.cover_mode==='ocr_bbox'?' (độ nhạy '+o.cover_sensitivity+'%)':''}.`;
 }
 document.querySelectorAll('.stylebox input, .stylebox select').forEach(el => el.addEventListener('input', updatePreview));
 updatePreview();

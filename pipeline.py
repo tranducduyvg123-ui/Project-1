@@ -659,6 +659,8 @@ RENDER_DEFAULTS = {
     'music_enabled': False, 'music_volume': 0.15, 'music_fade_in': 2.0,
     'music_fade_out': 3.0, 'music_ducking': True, 'music_file': '',
     'export_speed': 'balanced', 'export_encoder': 'auto',
+    'aspect_ratio': 'original', 'aspect_mode': 'fit',
+    'aspect_offset_x': 0, 'aspect_offset_y': 0,
 }
 
 
@@ -673,6 +675,52 @@ def _hex_color(v, default):
     import re
     v = str(v or '').strip()
     return v.upper() if re.fullmatch(r'#[0-9A-Fa-f]{6}', v) else default
+
+
+ASPECT_RATIOS = {'original': None, '9:16': 9/16, '16:9': 16/9, '1:1': 1.0, '4:5': 4/5}
+
+
+def aspect_output_size(source_size, options=None):
+    """Kích thước canvas đích: giữ xấp xỉ số pixel nguồn, cạnh chẵn, tối đa 1920."""
+    o = normalize_render_options(options)
+    ratio = ASPECT_RATIOS[o['aspect_ratio']]
+    if not source_size or ratio is None:
+        return None
+    sw, sh = max(2, int(source_size[0])), max(2, int(source_size[1]))
+    import math
+    w = math.sqrt(sw * sh * ratio); h = w / ratio
+    long_edge = max(w, h)
+    if long_edge > 1920:
+        w *= 1920 / long_edge; h *= 1920 / long_edge
+    even = lambda v: max(2, int(round(v / 2)) * 2)
+    return even(w), even(h)
+
+
+def aspect_filter(src, dst, source_size, options=None):
+    """Filter đổi tỉ lệ một lượt; trả (filter, (w,h)) hoặc (None,None) nếu giữ gốc."""
+    o = normalize_render_options(options)
+    size = aspect_output_size(source_size, o)
+    if not size:
+        return None, None
+    w, h = size
+    fx = 0.5 + o['aspect_offset_x'] / 100
+    fy = 0.5 + o['aspect_offset_y'] / 100
+    if o['aspect_mode'] == 'fill':
+        chain = (f"[{src}]scale={w}:{h}:force_original_aspect_ratio=increase:flags=bicubic,"
+                 f"crop={w}:{h}:x='(iw-ow)*{fx:.3f}':y='(ih-oh)*{fy:.3f}',setsar=1[{dst}]")
+    elif o['aspect_mode'] == 'blur_pad':
+        bw, bh = max(2, w // 16 * 2), max(2, h // 16 * 2)
+        chain = (f"[{src}]split[afg][abg];"
+                 f"[abg]scale={w}:{h}:force_original_aspect_ratio=increase:flags=bilinear,"
+                 f"crop={w}:{h}:x='(iw-ow)*{fx:.3f}':y='(ih-oh)*{fy:.3f}',"
+                 f"scale={bw}:{bh}:flags=bilinear,scale={w}:{h}:flags=bicubic,"
+                 f"boxblur=luma_radius=2:luma_power=1:chroma_radius=1:chroma_power=1[ablur];"
+                 f"[afg]scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bicubic[afit];"
+                 f"[ablur][afit]overlay=x='(W-w)*{fx:.3f}':y='(H-h)*{fy:.3f}',setsar=1[{dst}]")
+    else:  # fit: giữ toàn bộ hình, đệm đen theo vị trí lệch
+        chain = (f"[{src}]scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bicubic,"
+                 f"pad={w}:{h}:x='(ow-iw)*{fx:.3f}':y='(oh-ih)*{fy:.3f}':color=black,setsar=1[{dst}]")
+    return chain, size
 
 
 def normalize_render_options(opts=None):
@@ -710,6 +758,14 @@ def normalize_render_options(opts=None):
     o['music_file'] = mf if re.fullmatch(r'music\.(mp3|wav|m4a|ogg|flac)', mf) else ''
     o['export_speed'] = o.get('export_speed') if o.get('export_speed') in ('fast','balanced','quality') else 'balanced'
     o['export_encoder'] = o.get('export_encoder') if o.get('export_encoder') in ('auto','cpu') else 'auto'
+    ratio = str(o.get('aspect_ratio') or 'original').strip().lower().replace(' ', '')
+    ratio = {'goc':'original','gốc':'original','source':'original','9/16':'9:16','16/9':'16:9','1/1':'1:1','4/5':'4:5'}.get(ratio, ratio)
+    o['aspect_ratio'] = ratio if ratio in ASPECT_RATIOS else 'original'
+    mode = str(o.get('aspect_mode') or 'fit').strip().lower()
+    mode = {'crop':'fill','fill_crop':'fill','pad':'fit','blur':'blur_pad','blurred':'blur_pad','blurred_pad':'blur_pad'}.get(mode, mode)
+    o['aspect_mode'] = mode if mode in ('fit','fill','blur_pad') else 'fit'
+    o['aspect_offset_x'] = _clamp(o.get('aspect_offset_x', 0), -50, 50, 0)
+    o['aspect_offset_y'] = _clamp(o.get('aspect_offset_y', 0), -50, 50, 0)
     return o
 
 
@@ -970,11 +1026,19 @@ def run_unit_checks():
     assert normalize_render_options({'cover_mode':'black'})['cover_mode']=='blur'
     assert normalize_render_options({'cover_mode':'noise_inpaint'})['cover_mode']=='blur'
     assert normalize_render_options({'export_speed':'bad'})['export_speed']=='balanced'
+    ao=normalize_render_options({'aspect_ratio':'9/16','aspect_mode':'crop','aspect_offset_x':999,'aspect_offset_y':-999})
+    assert ao['aspect_ratio']=='9:16' and ao['aspect_mode']=='fill' and ao['aspect_offset_x']==50 and ao['aspect_offset_y']==-50
+    assert aspect_output_size((1920,1080),{'aspect_ratio':'9:16'})==(1080,1920)
+    assert aspect_output_size((576,1024),{'aspect_ratio':'16:9'})==(1024,576)
+    assert aspect_output_size((1920,1080),{'aspect_ratio':'original'}) is None
+    for mode,needle in (('fit','pad=1080:1920'),('fill','crop=1080:1920'),('blur_pad','boxblur')):
+        af,asz=aspect_filter('v0','v1',(1920,1080),{'aspect_ratio':'9:16','aspect_mode':mode,'aspect_offset_x':25})
+        assert asz==(1080,1920) and needle in af and 'setsar=1' in af
     assert video_codec_args('libx264','balanced')[1:6]==['libx264','-preset','veryfast','-crf','20']
     assert '-surfaces' in video_codec_args('h264_nvenc','fast') and '-async_depth' in video_codec_args('h264_qsv','fast')
     assert 'h264_nvenc' in video_codec_args('h264_nvenc','fast') and 'h264_qsv' in video_codec_args('h264_qsv','quality') and 'h264_amf' in video_codec_args('h264_amf','balanced')
     assert 'noise=' not in nc and 'chroma_radius=1' in nc and 'trunc(iw*' in nc and 'luma_radius=30' not in nc
-    return f"{len(VOICES)} ngôn ngữ × 2 giới × {len(VOICE_PROFILES)} phong cách; nhạc/phụ đề/che chữ đạt"
+    return f"{len(VOICES)} ngôn ngữ × 2 giới × {len(VOICE_PROFILES)} phong cách; nhạc/phụ đề/che chữ/tỉ lệ khung đạt"
 
 def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=None, progress=None, log=None, encoder=None):
     """Chạy ffmpeg trong thư mục job; options=None giữ nguyên hành vi cũ.
@@ -1004,8 +1068,9 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
         music_idx = 2 if main_idx == 1 else 1
         cmd += ['-stream_loop', '-1', '-i', o['music_file']]
     cover = o['cover_mode'] != 'none'
+    aspect = o['aspect_ratio'] != 'original'
     chains = []
-    if cover or srt_name:
+    if cover or srt_name or aspect:
         y, h = o['cover_y'] / 100, o['cover_height'] / 100
         if o['cover_mode'] == 'blur':
             shrink=max(4,min(24,int(o['cover_blur'])))
@@ -1029,10 +1094,16 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
         else:
             chain = '[0:v]null[v0]'
         size = _video_size(Path(job_dir) / source_name)
-        if size and size[0] % 2 == 0 and size[1] % 2 == 0:
-            chain += f";[v0]subtitles={srt_name}:force_style='{subtitle_style(o)}'[vout]" if srt_name else ';[v0]null[vout]'
+        afilter, asize = aspect_filter('v0', 'v1', size, o)
+        if afilter:
+            chain += ';' + afilter
+            base = 'v1'
+        elif size and size[0] % 2 == 0 and size[1] % 2 == 0:
+            base = 'v0'
         else:
-            chain += ";[v0]scale='trunc(iw/2)*2':'trunc(ih/2)*2'[veven]" + (f";[veven]subtitles={srt_name}:force_style='{subtitle_style(o)}'[vout]" if srt_name else ';[veven]null[vout]')
+            chain += ";[v0]scale='trunc(iw/2)*2':'trunc(ih/2)*2'[veven]"
+            base = 'veven'
+        chain += f";[{base}]subtitles={srt_name}:force_style='{subtitle_style(o)}'[vout]" if srt_name else f';[{base}]null[vout]'
         chains.append(chain)
         encoder = encoder or choose_video_encoder(o)
         vmap, vcodec = '[vout]', video_codec_args(encoder, o['export_speed'])
@@ -1054,7 +1125,7 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
     cmd += ['-max_muxing_queue_size', '256', '-shortest', out_name]
     if log:
         mode = {'fast':'Nhanh','balanced':'Cân bằng','quality':'Chất lượng'}[o['export_speed']]
-        log(f"Xuất video một lượt: encoder={encoder}, chế độ={mode}, luồng lọc={threads}" + (' (copy stream, không encode lại).' if encoder=='copy' else '.'))
+        log(f"Xuất video một lượt: encoder={encoder}, chế độ={mode}, tỉ lệ={o['aspect_ratio']}/{o['aspect_mode']}, luồng lọc={threads}" + (' (copy stream, không encode lại).' if encoder=='copy' else '.'))
     if not progress and not log:
         run(cmd, cwd=job_dir); return
     dur=max(0.5,duration(Path(job_dir)/source_name)); cmd[1:1]=['-progress','pipe:1','-nostats']
@@ -1086,7 +1157,7 @@ def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, pro
     NVENC lỗi -> QSV/AMF (probe lười) -> libx264; filter che lỗi -> tắt che.
     Không đốt phụ đề và không che chữ thì copy stream video."""
     o = normalize_render_options(options)
-    needs_encode = bool(srt_name or o['cover_mode'] != 'none')
+    needs_encode = bool(srt_name or o['cover_mode'] != 'none' or o['aspect_ratio'] != 'original')
     chosen = choose_video_encoder(o) if needs_encode else 'copy'
     cover_modes = [o['cover_mode']] + (['none'] if o['cover_mode'] != 'none' else [])
     last = None

@@ -59,6 +59,10 @@ class Options(BaseModel):
     music_fade_out: float = Field(3.0, ge=0, le=15)
     music_ducking: bool = True
     export_speed: Literal['fast', 'balanced', 'quality'] = 'balanced'
+    aspect_ratio: Literal['original', '9:16', '16:9', '1:1', '4:5'] = 'original'
+    aspect_mode: Literal['fit', 'fill', 'blur_pad'] = 'fit'
+    aspect_offset_x: int = Field(0, ge=-50, le=50)
+    aspect_offset_y: int = Field(0, ge=-50, le=50)
 
 
 def check(o: Options):

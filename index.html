@@ -87,18 +87,21 @@
 
 
       <fieldset class="stylebox combined" data-panel-view="style">
-        <legend>Style phụ đề &amp; che text gốc <span class="scope">Áp dụng khi thêm vào hàng đợi</span></legend>
-        <div class="stylegrid"><div class="previewwrap"><div id="subPreview" class="preview" aria-label="Xem trước phụ đề">
+        <legend>Style phụ đề, che text &amp; tỉ lệ khung <span class="scope">Áp dụng khi thêm vào hàng đợi</span></legend>
+        <div class="stylegrid"><div class="previewwrap"><div id="subPreview" class="preview" aria-label="Xem trước phụ đề và tỉ lệ khung">
+          <div id="aspectBg" hidden></div><div id="aspectScene">
           <div class="orig origtop">TEXT GỐC Ở TRÊN · ORIGINAL TITLE</div>
           <div class="orig origbot">原始字幕<br><span>Phụ đề gốc cháy sẵn trong video</span></div>
           <div id="coverPreview"></div>
-          <div class="safezone" id="safeZone" hidden><span>Vùng an toàn Shorts/Reels/TikTok</span></div><div id="ocrBoxes" hidden><span class="bbox" style="top:6%">OCR · tiêu đề gốc · 82%</span><span class="bbox" style="top:62%">OCR · phụ đề gốc · 97%</span><span class="bbox" style="top:80%">OCR · dòng nhỏ · 74%</span></div>
+          <div id="ocrBoxes" hidden><span class="bbox" style="top:6%">OCR · tiêu đề gốc · 82%</span><span class="bbox" style="top:62%">OCR · phụ đề gốc · 97%</span><span class="bbox" style="top:80%">OCR · dòng nhỏ · 74%</span></div>
           <span id="subPreviewText">Đây là phụ đề mới sau khi dịch</span></div>
-          <p class="small muted center">Khung mẫu 16:9 — chỉnh ở các tab dưới, xem trước đổi ngay.</p>
+          <div class="safezone" id="safeZone" hidden><span>Vùng an toàn Shorts/Reels/TikTok</span></div></div>
+          <p class="small muted center" id="aspectPreviewLabel">Khung mẫu 16:9 — chỉnh ở các tab dưới, xem trước đổi ngay.</p>
           <p id="previewState" class="small previewstate" role="status"></p></div>
         <div class="stylecontrols"><div class="tabs" role="tablist" aria-label="Phụ đề và che text gốc">
           <button type="button" class="tab active" data-tab="sub" role="tab" aria-selected="true">Phụ đề</button>
           <button type="button" class="tab" data-tab="cover" role="tab" aria-selected="false">Che text gốc</button>
+          <button type="button" class="tab" data-tab="aspect" role="tab" aria-selected="false">Tỉ lệ khung</button>
           <button type="button" class="tab" data-tab="preview" role="tab" aria-selected="false">Xem trước</button>
         </div>
         <div class="tabpanel" data-panel="sub">
@@ -138,6 +141,15 @@
             <label>Độ đục vùng che <span><input id="coverOpacity" type="range" min="0" max="100" value="100"> <output id="coverOpacityOut">100%</output></span></label>
           </div></details>
           <p class="small muted">Chỉ còn làm mờ vùng thủ công và OCR cao cấp tự dò chữ; OCR không dò thấy sẽ lùi về làm mờ vùng.</p>
+        </div>
+        <div class="tabpanel" data-panel="aspect" hidden>
+          <div class="grid aspectgrid">
+            <label>Tỉ lệ đầu ra <select id="aspectRatio"><option value="original">Gốc</option><option value="9:16">9:16 — Reels/TikTok/Shorts</option><option value="16:9">16:9 — YouTube ngang</option><option value="1:1">1:1 — Vuông</option><option value="4:5">4:5 — Feed dọc</option></select></label>
+            <label>Cách xử lý <select id="aspectMode"><option value="fit">Vừa khung — giữ toàn bộ hình</option><option value="fill">Lấp đầy — cắt bớt</option><option value="blur_pad">Nền mờ — giữ toàn bộ hình</option></select></label>
+            <label>Lệch ngang <span><input id="aspectOffsetX" type="range" min="-50" max="50" value="0"> <output id="aspectOffsetXOut">0</output></span></label>
+            <label>Lệch dọc <span><input id="aspectOffsetY" type="range" min="-50" max="50" value="0"> <output id="aspectOffsetYOut">0</output></span></label>
+          </div>
+          <p class="small muted">0 là giữa khung. Lấp đầy sẽ cắt phần thừa; Vừa khung/Nền mờ không cắt nội dung. Đổi tỉ lệ sẽ encode lại một lượt cùng phụ đề/che text.</p>
         </div>
         <div class="tabpanel" data-panel="preview" hidden>
           <label class="check"><input id="safeZoneToggle" type="checkbox"> Hiện khung vùng an toàn Shorts/Reels/TikTok</label><p class="small muted">Preset nhanh (áp dụng rồi tự mở tab tương ứng)</p>
