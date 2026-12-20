@@ -2633,6 +2633,13 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
         step = max(1, len(frames) // cap)
         chosen = list(range(0, len(frames), step))[:cap]
         provider = o.get('ocr_ai_provider', 'gemini')
+        _vision_env = 'OPENROUTER_API_KEY' if provider == 'openrouter' else 'GEMINI_API_KEY'
+        if not os.environ.get(_vision_env):
+            if log:
+                log('AI vision OCR chưa bật được: cần khóa Gemini hoặc '
+                    'OpenRouter (khóa DeepSeek chỉ dịch văn bản, không '
+                    'nhận diện hình ảnh). Tiếp tục với OCR trên máy.')
+            return raw
         if log:
             log(f'OCR trên máy độ tin cậy thấp; dò thêm bằng AI vision '
                 f'({provider}) trên {len(chosen)} khung mẫu bằng khóa của bạn.')

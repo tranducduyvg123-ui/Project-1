@@ -179,10 +179,11 @@
             </div>
             <div class="inline"><button type="button" class="ghost" id="ocrPreviewBtn">Dò nhanh 1 khung</button><span id="ocrPreviewMsg" class="small muted">Chưa dò thật: khung vàng trên hình chỉ là mẫu nhỏ đúng dòng chữ.</span></div>
             <div class="grid">
-              <label><span><input id="ocrAiFallback" type="checkbox"> OCR + AI vision dự phòng khi độ tin cậy thấp</span></label>
-              <label>AI vision <select id="ocrAiProvider"><option value="gemini">Gemini (khóa Gemini đã lưu)</option><option value="openrouter">Qwen-VL qua OpenRouter (khóa OpenRouter)</option></select></label>
-              <label>Số khung mẫu tối đa gửi AI <span><input id="ocrAiMaxFrames" type="range" min="1" max="30" value="12"> <output id="ocrAiMaxFramesOut">12</output></span></label>
+              <label><span><input id="ocrAiFallback" type="checkbox" disabled> OCR + AI vision dự phòng khi độ tin cậy thấp</span></label>
+              <label>AI vision <select id="ocrAiProvider" disabled><option value="gemini">Gemini (cần khóa Gemini)</option><option value="openrouter">Qwen-VL qua OpenRouter (cần khóa OpenRouter)</option></select></label>
+              <label>Số khung mẫu tối đa gửi AI <span><input id="ocrAiMaxFrames" type="range" disabled min="1" max="30" value="12"> <output id="ocrAiMaxFramesOut">12</output></span></label>
             </div>
+            <p id="ocrAiNotice" class="small muted" role="status"></p>
             <p class="small muted">AI vision mặc định tắt. Khi bật, chỉ các khung mẫu (tối đa số đã chọn) mới được gửi tới nhà cung cấp bằng khóa của bạn và có thể phát sinh chi phí API; không bật thì toàn bộ OCR chạy trên máy.</p>
             <p class="small muted">OCR chỉ che dòng chữ đủ tin cậy, có giới hạn chiều cao/diện tích và mép mờ dần. Không dò thấy chữ thì không che cả dải để tránh làm mờ nhầm hình.</p>
           </section>

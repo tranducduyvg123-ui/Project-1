@@ -38,7 +38,7 @@ async function init() {
 
 const PROVIDER_NAMES={gemini:'Google Gemini',anthropic:'Anthropic Claude',openai:'OpenAI',deepseek:'DeepSeek',openrouter:'OpenRouter',custom:'Custom'};
 function providerLine(c){const el=$('#providerLine');if(!el)return;const m=c.model||c.provider_model||'';el.innerHTML=`Dịch phụ đề bằng ${esc(PROVIDER_NAMES[c.provider]||c.provider||'')} ${m?'· '+esc(m):''} — <button type="button" class="link" data-act="settings">đổi nhà cung cấp trong Cài đặt</button>.`;}
-function banner(c) { providerLine(c);
+function banner(c) { providerLine(c); syncOcrAiVision(c);
   const warn = [];
   if (!c.ffmpeg) warn.push('Không tìm thấy ffmpeg. Hãy cài lại ứng dụng.');
   if (!c.ai_key) warn.push('Chưa có khóa API dịch (' + (c.provider || 'anthropic') + ') nên chưa dịch được. <button class="ghost" data-act="settings">Mở Cài đặt</button>');
@@ -46,6 +46,33 @@ function banner(c) { providerLine(c);
   $('#banner').hidden = !warn.length;
 }
 async function refreshBanner() { try { banner(await api('/api/config')); } catch {} }
+
+let ocrVisionKeys = { gemini: false, openrouter: false };
+function syncOcrAiVision(c) {
+  if (c) ocrVisionKeys = { gemini: !!c.has_gemini_key, openrouter: !!c.has_openrouter_key,
+    deepseek: !!c.has_deepseek_key, provider: c.provider || '' };
+  const box = $('#ocrAiFallback'), sel = $('#ocrAiProvider'), slider = $('#ocrAiMaxFrames'), note = $('#ocrAiNotice');
+  if (!box || !sel || !slider || !note) return;
+  const any = ocrVisionKeys.gemini || ocrVisionKeys.openrouter;
+  [...sel.options].forEach(o => { o.disabled = !ocrVisionKeys[o.value]; });
+  if (!ocrVisionKeys[sel.value]) sel.value = ocrVisionKeys.gemini ? 'gemini' : 'openrouter';
+  box.disabled = !any;
+  if (!any) box.checked = false;
+  sel.disabled = !any;
+  slider.disabled = !any || !box.checked;
+  if (!any) {
+    const deepseekOnly = ocrVisionKeys.provider === 'deepseek' || ocrVisionKeys.deepseek;
+    note.textContent = (deepseekOnly
+      ? 'Bạn đang dùng khóa DeepSeek để dịch. Khóa DeepSeek là API văn bản, không nhận diện được hình ảnh nên không dùng cho AI vision OCR. '
+      : 'Chưa có khóa AI vision. ')
+      + 'Muốn bật AI vision, hãy thêm khóa Gemini hoặc OpenRouter trong Cài đặt rồi lưu. OCR trên máy vẫn hoạt động bình thường, không cần khóa.';
+  } else {
+    const ready = [ocrVisionKeys.gemini && 'Gemini', ocrVisionKeys.openrouter && 'OpenRouter'].filter(Boolean).join(' / ');
+    note.textContent = `AI vision sẵn sàng với khóa ${ready} đã lưu. Khóa DeepSeek (nếu có) chỉ dùng để dịch văn bản, không dùng cho nhận diện hình ảnh.`;
+  }
+}
+$('#ocrAiFallback')?.addEventListener('change', () => syncOcrAiVision());
+
 
 function options() {
   return {
@@ -68,7 +95,7 @@ function options() {
     cover_width: Number($('#coverWidth').value), cover_height: Number($('#coverHeight').value),
     cover_opacity: Number($('#coverOpacity').value) / 100, cover_blur: Number($('#coverBlur').value),
     cover_strength: Number($('#coverStrength').value), cover_sensitivity: Number($('#coverSensitivity').value), cover_padding: Number($('#coverPadding').value),
-    ocr_ai_fallback: $('#ocrAiFallback').checked, ocr_ai_provider: $('#ocrAiProvider').value,
+    ocr_ai_fallback: $('#ocrAiFallback').checked && !$('#ocrAiFallback').disabled, ocr_ai_provider: $('#ocrAiProvider').value,
     ocr_ai_max_frames: Number($('#ocrAiMaxFrames').value),
     music_enabled: $('#musicEnabled').checked, music_id: window._musicId || null,
     music_volume: Number($('#musicVolume').value) / 100,
@@ -751,7 +778,7 @@ async function startOcrScan() {
     form.append('sensitivity', $('#coverSensitivity').value);
     form.append('padding', $('#coverPadding').value);
     form.append('strength', $('#coverStrength').value);
-    form.append('ai_fallback', $('#ocrAiFallback').checked ? 'true' : 'false');
+    form.append('ai_fallback', ($('#ocrAiFallback').checked && !$('#ocrAiFallback').disabled) ? 'true' : 'false');
     form.append('ai_provider', $('#ocrAiProvider').value);
     form.append('ai_max_frames', $('#ocrAiMaxFrames').value);
     const scan = await api('/api/ocr-scan', {method: 'POST', body: form});

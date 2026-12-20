@@ -122,6 +122,11 @@ def config():
             'deepseek': 'DEEPSEEK_API_KEY', 'openrouter': 'OPENROUTER_API_KEY', 'custom': 'CUSTOM_API_KEY'}
     return {'ffmpeg': bool(shutil.which('ffmpeg')), 'provider': c['provider'],
             'ai_key': bool(os.environ.get(_env.get(c['provider'], 'ANTHROPIC_API_KEY'))),
+            # AI vision OCR needs an image-capable key; a DeepSeek text key
+            # alone cannot do it. Booleans only — never expose key values.
+            'has_gemini_key': bool(os.environ.get('GEMINI_API_KEY')),
+            'has_openrouter_key': bool(os.environ.get('OPENROUTER_API_KEY')),
+            'has_deepseek_key': bool(os.environ.get('DEEPSEEK_API_KEY')),
             'voice_gender': c.get('voice_gender','female'), 'version': __version__, 'langs': [{'code': c, 'name': P.LANG_NAMES[c]} for c in P.VOICES]}
 
 

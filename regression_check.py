@@ -463,7 +463,8 @@ def check_ui_ids_handlers_and_api_contract():
                      'aspectRatio', 'aspectMode', 'subFont', 'subBold', 'subItalic',
                      'coverMode', 'coverPreview', 'ocrPreviewBtn', 'ocrScanBtn',
                      'ocrScanStatus', 'ocrScanStages', 'ocrScanResults',
-                     'ocrScanRetryBtn'):
+                     'ocrScanRetryBtn', 'ocrAiFallback', 'ocrAiProvider',
+                     'ocrAiMaxFrames', 'ocrAiNotice'):
         assert required in ids, required
 
     # Every queue action rendered by JS must have a delegated handler branch.
@@ -472,6 +473,19 @@ def check_ui_ids_handlers_and_api_contract():
         assert f"data-act=\"{action}\"" in js or f"'{action}'" in js, action
         assert (f"b.dataset.act === '{action}'" in js
                 or "['pause','resume','cancel'].includes(b.dataset.act)" in js), action
+
+    # DeepSeek-only users: text key cannot do vision OCR. UI must say so,
+    # disable AI vision, and keep local OCR available.
+    for needle in ('syncOcrAiVision', 'has_gemini_key', 'has_openrouter_key',
+                   'Khóa DeepSeek là API văn bản',
+                   'OCR trên máy vẫn hoạt động bình thường',
+                   "box.disabled = !any", "sel.disabled = !any"):
+        assert needle in js, f'AI vision key gating lost: {needle}'
+    main_src = (ROOT / 'main.py').read_text(encoding='utf-8')
+    for needle in ("'has_gemini_key'", "'has_openrouter_key'", "'has_deepseek_key'"):
+        assert needle in main_src, f'config vision-key flags lost: {needle}'
+    pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
+    assert 'khóa DeepSeek chỉ dịch văn bản' in pipe_src
 
     routes = _routes_from_main()
     required_routes = {
