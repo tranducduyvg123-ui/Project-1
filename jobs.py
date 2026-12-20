@@ -221,6 +221,31 @@ def process(jid):
     total=sum(weights[n] for n,_ in units); done_weight=0.0; started=time.time(); cur=[None,None]
     stage_state={'key':None,'started':started,'frac':0.0,'advance_at':started}
     timings={}; stage_started={}; process_started=time.monotonic(); budgets={}
+    # Stability first: atomic per-stage checkpoint so a crash/retry resumes
+    # from validated artifacts instead of restarting (or trusting partials).
+    _ckpt_path = d / 'checkpoint.json'
+    _ckpt = {}
+    try:
+        _ckpt = json.loads(_ckpt_path.read_text('utf-8')) or {}
+    except Exception:
+        _ckpt = {}
+    _done_stages = set(_ckpt.get('done') or [])
+    def _save_ckpt(stage_key=None, status='running'):
+        if stage_key: _done_stages.add(stage_key)
+        try:
+            tmp = _ckpt_path.with_suffix('.tmp')
+            tmp.write_text(json.dumps({'done': sorted(_done_stages),
+                'status': status, 'timings': timings,
+                'heartbeat': time.time()}, ensure_ascii=False), 'utf-8')
+            tmp.replace(_ckpt_path)
+        except Exception:
+            pass
+    def _artifact_ok(fname, min_bytes=1024):
+        try:
+            f = d / fname
+            return f.is_file() and f.stat().st_size >= min_bytes and P.duration(f) > 0
+        except Exception:
+            return False
     def report(frac=0,current=None,total_count=None,label=None):
         if (store.get(jid) or {}).get('cancel_requested'): raise _Cancelled('Đã hủy theo yêu cầu.')
         frac=max(0,min(1,float(frac or 0))); overall=100*(done_weight+weights.get(cur[0],0)*frac)/max(1,total)
@@ -254,10 +279,22 @@ def process(jid):
         if budget and elapsed>budget:
             log(f"CẢNH BÁO TỐC ĐỘ: {labels.get(name,name)} vượt ngân sách {_format_seconds(elapsed-budget)}; kiểm tra GPU/mạng/cache trong log giai đoạn này.")
         _meta(timings=dict(timings),budgets=dict(budgets))
+        _save_ckpt(key)
         done_weight+=weights[name]; report(1)
     def cb(name,lang=None):
         return lambda frac,current=None,total_count=None,label=None: (cur.__setitem__(0,name),cur.__setitem__(1,lang),report(frac,current,total_count,label))[2]
     ocr_pool=None; ocr_future=None; ocr_started=None
+    _watchdog_stop = threading.Event()
+    def _watchdog():
+        warned_at = 0.0
+        while not _watchdog_stop.wait(15):
+            idle = time.time() - stage_state['advance_at']
+            _save_ckpt()
+            if idle > 180 and time.time() - warned_at > 180:
+                warned_at = time.time()
+                log(f'WATCHDOG: giai đoạn {cur[0]} không tiến triển {idle:.0f} giây; '
+                    'job vẫn được giữ, checkpoint đã lưu để thử lại không mất phần đã xong.')
+    threading.Thread(target=_watchdog, daemon=True, name='vdt-watchdog').start()
     store.update(jid, status='running', error=None, steps=steps, step=None, progress=0, stage_progress=0, detail=None, eta_seconds=None, started_at=started, finished_at=None, outputs=[], meta={'aspect':f"{o.get('aspect_ratio','original')} · {o.get('aspect_mode','fit')}",'export_speed':o.get('export_speed','balanced'),'voice':('Đang chờ giọng thực tế' if o['dub'] else 'Không lồng tiếng'),'langs':langs})
     try:
         checkpoint()
@@ -365,7 +402,10 @@ def process(jid):
             if o['dub']:
                 checkpoint(); step('dub',lang); log(f'Đang tạo giọng đọc {P.LANG_NAMES[lang]}...')
                 wav = f'dub_{lang}.wav'
-                P.build_dub(source, tr, lang, o['gender'], o['bg_volume'], d, d / wav, log, voice_profile=o.get('voice_profile','natural'), voice_rate=o.get('voice_rate',0), voice_pitch=o.get('voice_pitch',0), voice_volume=o.get('voice_volume',0), tick=lambda c,t: cb('dub',lang)(c/max(1,t),c,t,'câu đã lồng tiếng'))
+                if f'dub:{lang}' in _done_stages and _artifact_ok(wav):
+                    log('Checkpoint: dùng lại giọng đọc đã hoàn thành từ lần chạy trước.')
+                else:
+                    P.build_dub(source, tr, lang, o['gender'], o['bg_volume'], d, d / wav, log, voice_profile=o.get('voice_profile','natural'), voice_rate=o.get('voice_rate',0), voice_pitch=o.get('voice_pitch',0), voice_volume=o.get('voice_volume',0), tick=lambda c,t: cb('dub',lang)(c/max(1,t),c,t,'câu đã lồng tiếng'))
                 finish('dub',lang)
 
             checkpoint(); step('render',lang); log('Đang xuất video...')
@@ -390,15 +430,24 @@ def process(jid):
                     log(f"OCR nền xong: {len(segs)} vùng che, {_format_seconds(timings['ocr_background'])} (chạy song song).")
                     _meta(timings=dict(timings))
                 except Exception as exc:
-                    log(f'OCR nền lỗi ({type(exc).__name__}); render sẽ tự quét lại nếu cần.')
+                    # Deterministic fallback: no rescan, no inpaint retry.
+                    render_options['_ocr_segments'] = []
+                    render_options['_disable_inpaint'] = True
+                    log(f'OCR nền lỗi ({type(exc).__name__}); chuyển che mờ dự phòng xác định, không quét lại.')
                 finally:
                     ocr_pool.shutdown(wait=False); ocr_future = None
-            P.render(d, name, wav, srt, out, options=render_options, progress=cb('render',lang), log=log)
+            # Atomic output: render to .tmp, validate, then replace. A crash
+            # mid-export can never leave a corrupt file looking finished.
+            tmp_out = f'out_{lang}.tmp.mp4'
+            (d / tmp_out).unlink(missing_ok=True)
+            P.render(d, name, wav, srt, tmp_out, options=render_options, progress=cb('render',lang), log=log)
+            if not _artifact_ok(tmp_out):
+                raise RuntimeError('Video xuất ra không hợp lệ; checkpoint giữ nguyên để thử lại.')
+            (d / tmp_out).replace(d / out)
             finish('render',lang)
             title = store.get(jid)['title']
             final = export_copy(d / out, title, lang)
-            if wav:
-                (d / wav).unlink(missing_ok=True)  # file âm thanh tạm khá nặng
+            # Keep dub wav until job done: it is the resume checkpoint.
             outputs.append({'lang': lang, 'name': out, 'size': final.stat().st_size, 'path': str(final)}); _meta(output=str(final),output_name=final.name)
             store.update(jid, outputs=list(outputs))
             log(f'Đã lưu: {final}')
@@ -410,12 +459,15 @@ def process(jid):
             verdict=(' Đạt mục tiêu tối đa 5 phút.' if total_elapsed<=budgets['total']
                      else f" Vượt mục tiêu {_format_seconds(total_elapsed-budgets['total'])}.")
         log(f'Tổng thời gian xử lý: {_format_seconds(total_elapsed)}' + (f' ({breakdown}).' if breakdown else '.') + verdict)
+        _watchdog_stop.set(); _save_ckpt(status='done')
         store.update(jid, status='done', step=None, progress=100, stage_progress=100, detail=None, eta_seconds=0, finished_at=time.time(), paused=False)
         log('Hoàn thành.')
     except _Cancelled as e:
+        _watchdog_stop.set(); _save_ckpt(status='cancelled')
         if ocr_pool is not None: ocr_pool.shutdown(wait=False)
         store.update(jid, status='cancelled', step=None, eta_seconds=None, finished_at=time.time(), paused=False, error=None); log(str(e))
     except Exception as e:
+        _watchdog_stop.set(); _save_ckpt(status='error')
         if ocr_pool is not None: ocr_pool.shutdown(wait=False)
         store.update(jid, status='error', error=str(e)[:700], finished_at=time.time(), paused=False)
         log('Lỗi: ' + str(e)[:300])

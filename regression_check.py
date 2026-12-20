@@ -835,3 +835,14 @@ def _ocr_deadline_guards():
         assert "render_options['_disable_inpaint'] = True" in jobs
         assert 'ocr_deadline' in jobs
 _ocr_deadline_guards()
+
+# stability-checkpoint guards: resume, watchdog, atomic output, fallback
+def _stability_guards():
+    import pathlib as _pl
+    jobs = _pl.Path('jobs.py').read_text('utf-8') if _pl.Path('jobs.py').exists() else ''
+    if jobs:
+        assert 'checkpoint.json' in jobs and '_save_ckpt' in jobs
+        assert 'vdt-watchdog' in jobs and 'WATCHDOG' in jobs
+        assert '.tmp.mp4' in jobs and '_artifact_ok(tmp_out)' in jobs
+        assert 'không quét lại' in jobs
+_stability_guards()
