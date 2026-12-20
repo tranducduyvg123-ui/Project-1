@@ -147,9 +147,9 @@
         <div class="tabpanel" data-panel="aspect" hidden>
           <div class="grid aspectgrid">
             <label>Tỉ lệ đầu ra <select id="aspectRatio"><option value="original">Gốc</option><option value="9:16">9:16 — Reels/TikTok/Shorts</option><option value="16:9">16:9 — YouTube ngang</option><option value="1:1">1:1 — Vuông</option><option value="4:5">4:5 — Feed dọc</option></select></label>
-            <label>Cách xử lý <select id="aspectMode"><option value="fit">Vừa khung — giữ toàn bộ hình</option><option value="fill">Lấp đầy — cắt bớt</option><option value="blur_pad">Nền mờ — giữ toàn bộ hình</option></select></label>
+            <label>Cách xử lý <select id="aspectMode"><option value="blur_pad" selected>Nền mờ — giữ toàn bộ hình (nên dùng)</option><option value="fill">Lấp đầy — cắt bớt</option><option value="fit">Vừa khung — viền đen</option></select></label>
             <label>Lệch ngang <span><input id="aspectOffsetX" type="range" min="-50" max="50" value="0"> <output id="aspectOffsetXOut">0</output></span></label>
-            <label>Lệch dọc <span><input id="aspectOffsetY" type="range" min="-50" max="50" value="0"> <output id="aspectOffsetYOut">0</output></span></label>
+            <label>Lệch dọc <span><input id="aspectOffsetY" type="range" min="-50" max="50" value="0"> <output id="aspectOffsetYOut">0</output></span></label><p id="aspectWarning" class="small bad" hidden></p>
           </div>
           <p class="small muted">0 là giữa khung. Lấp đầy sẽ cắt phần thừa; Vừa khung/Nền mờ không cắt nội dung. Đổi tỉ lệ sẽ encode lại một lượt cùng phụ đề/che text.</p>
         </div>

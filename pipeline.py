@@ -910,7 +910,7 @@ RENDER_DEFAULTS = {
     'music_enabled': False, 'music_volume': 0.15, 'music_fade_in': 2.0,
     'music_fade_out': 3.0, 'music_ducking': True, 'music_file': '',
     'export_speed': 'balanced', 'export_encoder': 'auto',
-    'aspect_ratio': 'original', 'aspect_mode': 'fit',
+    'aspect_ratio': 'original', 'aspect_mode': 'blur_pad',
     'aspect_offset_x': 0, 'aspect_offset_y': 0,
 }
 
@@ -974,6 +974,28 @@ def aspect_filter(src, dst, source_size, options=None):
     return chain, size
 
 
+
+def aspect_bar_fraction(source_size, options=None):
+    """Fraction of output canvas occupied by fit bars (0 for fill/original)."""
+    o = normalize_render_options(options)
+    size = aspect_output_size(source_size, o)
+    if not size or o['aspect_mode'] == 'fill':
+        return 0.0
+    sw, sh = float(source_size[0]), float(source_size[1])
+    w, h = size
+    scale = min(w / sw, h / sh)
+    return max(0.0, 1.0 - (sw * scale * sh * scale) / (w * h))
+
+
+def aspect_fit_warning(source_size, options=None):
+    o = normalize_render_options(options)
+    bars = aspect_bar_fraction(source_size, o)
+    if o['aspect_mode'] == 'fit' and bars > 0.35:
+        return (f"Cảnh báo: Vừa khung tạo {bars:.0%} viền đen. "
+                "Nên chọn Lấp đầy/cắt hoặc Nền mờ để hình lớn hơn.")
+    return ''
+
+
 def normalize_render_options(opts=None):
     o = {**RENDER_DEFAULTS, **(opts or {})}
     o['sub_font'] = o['sub_font'] if o['sub_font'] in SUB_FONTS else 'Arial'
@@ -1013,9 +1035,9 @@ def normalize_render_options(opts=None):
     ratio = str(o.get('aspect_ratio') or 'original').strip().lower().replace(' ', '')
     ratio = {'goc':'original','gốc':'original','source':'original','9/16':'9:16','16/9':'16:9','1/1':'1:1','4/5':'4:5'}.get(ratio, ratio)
     o['aspect_ratio'] = ratio if ratio in ASPECT_RATIOS else 'original'
-    mode = str(o.get('aspect_mode') or 'fit').strip().lower()
+    mode = str(o.get('aspect_mode') or 'blur_pad').strip().lower()
     mode = {'crop':'fill','fill_crop':'fill','pad':'fit','blur':'blur_pad','blurred':'blur_pad','blurred_pad':'blur_pad'}.get(mode, mode)
-    o['aspect_mode'] = mode if mode in ('fit','fill','blur_pad') else 'fit'
+    o['aspect_mode'] = mode if mode in ('fit','fill','blur_pad') else 'blur_pad'
     o['aspect_offset_x'] = _clamp(o.get('aspect_offset_x', 0), -50, 50, 0)
     o['aspect_offset_y'] = _clamp(o.get('aspect_offset_y', 0), -50, 50, 0)
     return o
@@ -1028,16 +1050,27 @@ def _ass_color(hex_color, opacity=1.0):
     return f'&H{alpha:02X}{b}{g}{r}&'
 
 
-def subtitle_style(opts=None):
+def subtitle_style(opts=None, output_size=None):
     o = normalize_render_options(opts)
     border = 3 if o['sub_box'] else 1
-    return (f"FontName={o['sub_font']},FontSize={o['sub_size']},"
+    # ASS defaults to a 384px-wide script canvas. Scale the user's size to
+    # the real output width and reserve 4% on each side, so libass wraps
+    # every line inside the central 92% instead of clipping at the edges.
+    width = int(output_size[0]) if output_size else 384
+    height = int(output_size[1]) if output_size else 288
+    scale = max(0.5, width / 288.0)
+    font_size = max(10, round(o['sub_size'] * scale))
+    margin_x = max(8, round(width * 0.04))
+    margin_v = max(0, round(o['sub_margin_v'] * height / 288.0))
+    outline = max(0, round(o['sub_outline'] * scale))
+    return (f"PlayResX={width},PlayResY={height},FontName={o['sub_font']},FontSize={font_size},"
             f"PrimaryColour={_ass_color(o['sub_color'])},"
             f"OutlineColour={_ass_color(o['sub_outline_color'])},"
             f"BackColour={_ass_color('#000000', o['sub_box_opacity'])},"
             f"Bold={-1 if o['sub_bold'] else 0},BorderStyle={border},"
-            f"Outline={o['sub_outline']},Shadow=0,"
-            f"Alignment={8 if o['sub_position'] == 'top' else 2},MarginV={o['sub_margin_v']}")
+            f"Outline={outline},Shadow=0,WrapStyle=0,"
+            f"Alignment={8 if o['sub_position'] == 'top' else 2},"
+            f"MarginL={margin_x},MarginR={margin_x},MarginV={margin_v}")
 
 
 STYLE = subtitle_style()
@@ -1773,6 +1806,10 @@ def run_unit_checks():
     assert aspect_output_size((1920,1080),{'aspect_ratio':'9:16'})==(1080,1920)
     assert aspect_output_size((576,1024),{'aspect_ratio':'16:9'})==(1024,576)
     assert aspect_output_size((1920,1080),{'aspect_ratio':'original'}) is None
+    assert aspect_bar_fraction((540,960),{'aspect_ratio':'1:1','aspect_mode':'fit'}) > 0.35
+    assert 'Nền mờ' in aspect_fit_warning((540,960),{'aspect_ratio':'1:1','aspect_mode':'fit'})
+    assert normalize_render_options({})['aspect_mode']=='blur_pad'
+    st=subtitle_style({'sub_size':16},(960,960)); assert 'PlayResX=960' in st and 'FontSize=53' in st and 'MarginL=38' in st and 'MarginR=38' in st and 'WrapStyle=0' in st
     for mode,needle in (('fit','pad=1080:1920'),('fill','crop=1080:1920'),('blur_pad','boxblur')):
         af,asz=aspect_filter('v0','v1',(1920,1080),{'aspect_ratio':'9:16','aspect_mode':mode,'aspect_offset_x':25})
         assert asz==(1080,1920) and needle in af and 'setsar=1' in af
@@ -2199,7 +2236,14 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
         else:
             chain += ";[v0]scale='trunc(iw/2)*2':'trunc(ih/2)*2'[veven]"
             base = 'veven'
-        chain += f";[{base}]subtitles={srt_name}:force_style='{subtitle_style(o)}'[vtmp]" if srt_name else f';[{base}]null[vtmp]'
+        out_size = asize or size
+        if srt_name and out_size:
+            chain += (f";[{base}]subtitles={srt_name}:original_size={out_size[0]}x{out_size[1]}"
+                      f":force_style='{subtitle_style(o, out_size)}'[vtmp]")
+        elif srt_name:
+            chain += f";[{base}]subtitles={srt_name}:force_style='{subtitle_style(o)}'[vtmp]"
+        else:
+            chain += f';[{base}]null[vtmp]'
         chain += ';[vtmp]setpts=PTS-STARTPTS[vout]'
         chains.append(chain)
         encoder = encoder or choose_video_encoder(o)
@@ -2225,6 +2269,8 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
     except Exception: pass
     if log:
         mode = {'fast':'Nhanh','balanced':'Cân bằng','quality':'Chất lượng'}[o['export_speed']]
+        warning = aspect_fit_warning(size, o) if 'size' in locals() else ''
+        if warning: log(warning)
         log(f"Xuất video một lượt: encoder={encoder}, chế độ={mode}, tỉ lệ={o['aspect_ratio']}/{o['aspect_mode']}, luồng lọc={threads}" + (' (copy stream, không encode lại).' if encoder=='copy' else '.'))
         log('Lệnh FFmpeg (đã ẩn tên file): ' + _sanitized_ffmpeg_cmd(cmd))
     cmd[1:1]=['-progress','pipe:1','-nostats']

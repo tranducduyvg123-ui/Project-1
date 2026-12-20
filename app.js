@@ -292,7 +292,7 @@ function updatePreview() {
     ['aspectOffsetX','aspectOffsetXOut',''],['aspectOffsetY','aspectOffsetYOut','']];
   pairs.forEach(([i,o,s]) => { $('#'+o).textContent = $('#'+i).value + s; });
   const txt = $('#subPreviewText'), o = options();
-  txt.style.fontFamily = o.sub_font; txt.style.fontSize = (o.sub_size * 1.4) + 'px';
+  txt.style.fontFamily = o.sub_font; txt.style.maxWidth='92%'; txt.style.overflowWrap='anywhere'; txt.style.textAlign='center'; txt.style.boxSizing='border-box';
   txt.style.color = o.sub_color; txt.style.fontWeight = o.sub_bold ? '700' : '400';
   txt.style.webkitTextStroke = o.sub_outline ? `${Math.max(1, o.sub_outline / 2)}px ${o.sub_outline_color}` : '0';
   txt.style.background = o.sub_box ? `rgba(0,0,0,${o.sub_box_opacity})` : 'transparent';
@@ -324,7 +324,7 @@ function updatePreview() {
   const ratios={'9:16':9/16,'16:9':16/9,'1:1':1,'4:5':4/5};
   const modes={fit:'Vừa khung',fill:'Lấp đầy/cắt',blur_pad:'Nền mờ'};
   const sr=(previewItem?.width && previewItem?.height) ? previewItem.width/previewItem.height : 16/9, tr=o.aspect_ratio==='original' ? sr : (ratios[o.aspect_ratio]||sr);
-  box.style.aspectRatio=String(tr); box.style.width=`min(100%, calc(52vh * ${tr}))`; box.style.marginInline='auto';
+  box.style.aspectRatio=String(tr); box.style.width=`min(100%, calc(52vh * ${tr}))`; box.style.marginInline='auto'; txt.style.fontSize=Math.max(10,o.sub_size*(box.clientWidth||384)/288)+'px';
   const scene=$('#aspectScene'), bg=$('#aspectBg');
   let sw,sh;
   if(o.aspect_ratio==='original'||o.aspect_mode==='fill'){ if(sr>tr){sh=100;sw=100*sr/tr;}else{sw=100;sh=100*tr/sr;} }
@@ -333,6 +333,8 @@ function updatePreview() {
   scene.style.left=((100-sw)*(0.5+o.aspect_offset_x/100))+'%';
   scene.style.top=((100-sh)*(0.5+o.aspect_offset_y/100))+'%';
   bg.hidden=o.aspect_mode!=='blur_pad'||o.aspect_ratio==='original';
+  const bars=(o.aspect_ratio==='original'||o.aspect_mode==='fill')?0:1-Math.min(sr/tr,tr/sr);
+  const aw=$('#aspectWarning'); if(aw){aw.hidden=!(o.aspect_mode==='fit'&&bars>0.35); aw.textContent=aw.hidden?'':`Cảnh báo: Vừa khung tạo khoảng ${Math.round(bars*100)}% viền đen. Nên chọn Lấp đầy/cắt hoặc Nền mờ.`;}
   $('#aspectPreviewLabel').textContent=o.aspect_ratio==='original'?`Khung nguồn ${previewItem?.width ? previewItem.width+'×'+previewItem.height : 'mẫu 16:9'} — chỉnh ở các tab dưới, xem trước đổi ngay.`:`Xem trước ${o.aspect_ratio} · ${modes[o.aspect_mode]} · lệch ${o.aspect_offset_x}/${o.aspect_offset_y}`;
   $('#previewState').textContent='Đang xem: tỉ lệ '+(o.aspect_ratio==='original'?'gốc':o.aspect_ratio+' '+modes[o.aspect_mode])+'; che text gốc = '+names[o.cover_mode];
   $('#configSummary').textContent=`Tỉ lệ: ${o.aspect_ratio==='original'?'gốc':o.aspect_ratio+' ('+modes[o.aspect_mode]+', lệch '+o.aspect_offset_x+'/'+o.aspect_offset_y+')'}. Phụ đề: ${o.sub_font} ${o.sub_size}px${o.sub_bold?' đậm':''}, chữ ${o.sub_color.toUpperCase()}, viền ${o.sub_outline_color.toUpperCase()} ${o.sub_outline}px, ${o.sub_box?'có hộp nền':'không hộp nền'}, ${o.sub_position==='top'?'trên':'dưới'}. Che text gốc: ${names[o.cover_mode]}${o.cover_mode==='ocr_bbox'?' (độ nhạy '+o.cover_sensitivity+'%)':''}.`;
