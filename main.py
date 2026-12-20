@@ -111,7 +111,8 @@ def get_settings():
     out = {'provider': c['provider'], 'voice_gender': c.get('voice_gender','female'), 'whisper_model': c['whisper_model'],
            'whisper_models': settings.WHISPER_MODELS, 'output_dir': str(settings.output_dir()),
            'data_dir': str(paths.DATA_DIR), 'version': __version__,
-           'cookie_source': c.get('cookie_source', 'none'),
+           'cookie_source': c.get('cookie_source', 'none'), 'cookie_profile': c.get('cookie_profile', 'Default'),
+           'coccoc_profiles': P.coccoc_profiles(),
            'has_cookie_file': (paths.DATA_DIR / 'cookies.txt').is_file()}
     for name, env in [('anthropic', 'ANTHROPIC_API_KEY'), ('gemini', 'GEMINI_API_KEY'),
                       ('openai', 'OPENAI_API_KEY'), ('deepseek', 'DEEPSEEK_API_KEY'),
@@ -141,7 +142,8 @@ class SettingsIn(BaseModel):
     custom_model: str = Field('', max_length=160, pattern=r'^[^\s]*$')
     custom_base_url: str = Field('', max_length=300)
     output_dir: str = ''
-    cookie_source: Literal['none', 'chrome', 'edge', 'firefox', 'file'] = 'none'
+    cookie_source: Literal['none', 'coccoc', 'chrome', 'edge', 'firefox', 'file'] = 'none'
+    cookie_profile: str = Field('Default', pattern=r'^(Default|Profile \d+|Guest Profile)$')
 
 
 class VoiceGenderIn(BaseModel):
@@ -177,6 +179,18 @@ def upload_cookies(file: UploadFile = File(...)):
     return {'ok': True, 'cookie_source': 'file', 'has_cookie_file': True}
 
 
+class CookieTestIn(BaseModel):
+    source: Literal['none', 'coccoc', 'chrome', 'edge', 'firefox', 'file'] = 'none'
+    profile: str = Field('Default', pattern=r'^(Default|Profile \d+|Guest Profile)$')
+
+
+@app.post('/api/cookies/test')
+def test_cookies(body: CookieTestIn):
+    """Kiểm tra nguồn cookie; chỉ trả số lượng/mã lỗi, không trả giá trị cookie."""
+    return P.test_cookie_source(body.source, body.profile,
+                                str(paths.DATA_DIR / 'cookies.txt'))
+
+
 @app.post('/api/settings')
 def save_settings(s: SettingsIn):
     out = s.output_dir.strip()
@@ -193,7 +207,8 @@ def save_settings(s: SettingsIn):
                'claude_model': s.claude_model.strip(), 'gemini_model': s.gemini_model.strip(),
                'openai_model': s.openai_model.strip(), 'deepseek_model': s.deepseek_model.strip(),
                'openrouter_model': s.openrouter_model.strip(), 'custom_model': s.custom_model.strip(),
-               'custom_base_url': s.custom_base_url.strip().rstrip('/'), 'cookie_source': s.cookie_source}
+               'custom_base_url': s.custom_base_url.strip().rstrip('/'), 'cookie_source': s.cookie_source,
+               'cookie_profile': s.cookie_profile}
     for f in ('api_key', 'gemini_api_key', 'openai_api_key', 'deepseek_api_key',
               'openrouter_api_key', 'custom_api_key'):
         v = getattr(s, f)

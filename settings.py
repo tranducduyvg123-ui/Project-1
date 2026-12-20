@@ -13,7 +13,7 @@ DEFAULTS = {'provider': 'anthropic', 'api_key': '', 'gemini_api_key': '', 'opena
             'gemini_model': 'gemini-2.5-flash', 'openai_model': 'gpt-4o-mini',
             'deepseek_model': 'deepseek-chat', 'openrouter_model': 'openai/gpt-4o-mini',
             'custom_model': '', 'custom_base_url': '', 'output_dir': '', 'voice_gender': 'female',
-            'cookie_source': 'none'}
+            'cookie_source': 'none', 'cookie_profile': 'Default'}
 _cfg = {}
 _key_from_config = False
 _keys_from_config = set()
@@ -35,8 +35,10 @@ def load():
         _cfg['provider'] = 'anthropic'
     if _cfg.get('voice_gender') not in ('female', 'male'):
         _cfg['voice_gender'] = 'female'
-    if _cfg.get('cookie_source') not in ('none', 'chrome', 'edge', 'firefox', 'file'):
+    if _cfg.get('cookie_source') not in ('none', 'coccoc', 'chrome', 'edge', 'firefox', 'file'):
         _cfg['cookie_source'] = 'none'
+    if not __import__('re').fullmatch(r'Default|Profile \d+|Guest Profile', str(_cfg.get('cookie_profile') or '')):
+        _cfg['cookie_profile'] = 'Default'
     apply_env()
 
 
@@ -78,3 +80,4 @@ def apply_env():
     os.environ['WHISPER_MODEL'] = c['whisper_model']
     os.environ['VDT_COOKIE_SOURCE'] = c.get('cookie_source', 'none')
     os.environ['VDT_COOKIE_FILE'] = str(paths.DATA_DIR / 'cookies.txt')
+    os.environ['VDT_COOKIE_PROFILE'] = c.get('cookie_profile', 'Default')

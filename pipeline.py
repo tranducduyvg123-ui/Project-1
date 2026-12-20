@@ -143,12 +143,71 @@ def _douyin_url_unit_check():
         assert got == want, (src, got, want)
 
 
-COOKIE_SOURCES = ('none', 'chrome', 'edge', 'firefox', 'file')
+COOKIE_SOURCES = ('none', 'coccoc', 'chrome', 'edge', 'firefox', 'file')
+COOKIE_PROFILE_RE = re.compile(r'^(Default|Profile \d+|Guest Profile)$')
+COOKIE_GUIDANCE = {
+    'browser_db_locked': 'Cơ sở dữ liệu cookie đang bị trình duyệt khóa. Hãy đóng hẳn trình duyệt đã chọn (kể cả chạy nền), rồi thử lại; nếu vẫn lỗi, xuất cookies.txt từ trình duyệt đó và nhập vào app.',
+    'dpapi_decrypt_failed': 'Không giải mã được cookie Chromium/DPAPI trên máy này. Hãy dùng cùng tài khoản Windows đã đăng nhập trình duyệt; nếu vẫn lỗi, xuất cookies.txt từ Cốc Cốc/Chrome/Edge/Firefox rồi nhập vào app.',
+    'no_douyin_cookies': 'Nguồn đã chọn không có cookie Douyin. Hãy mở Douyin trong đúng trình duyệt/profile, đăng nhập, tải lại trang rồi kiểm tra lại; hoặc chọn profile khác/nhập cookies.txt mới.',
+    'cookie_expired': 'Cookie Douyin đã hết hạn. Hãy mở Douyin trong đúng trình duyệt/profile, đăng nhập lại, rồi kiểm tra/thử lại; hoặc nhập cookies.txt mới.',
+    'cookie_rejected': 'Douyin vẫn từ chối phiên đăng nhập này. Hãy đăng nhập lại Douyin trong đúng trình duyệt/profile, hoàn tất xác minh nếu có, rồi thử lại; hoặc nhập cookies.txt mới.',
+    'region_blocked': 'Video có thể bị giới hạn theo khu vực hoặc không khả dụng với phiên hiện tại. Cookie mới có thể không giải quyết được; hãy kiểm tra video mở được trong trình duyệt, hoặc tải file về máy rồi thêm bằng mục file local.',
+    'profile_not_found': 'Không tìm thấy profile/cookie database của trình duyệt đã chọn. Hãy mở trình duyệt đó một lần, chọn đúng profile, hoặc nhập cookies.txt.',
+    'unknown': 'Không xác định được nguyên nhân cookie. Hãy bấm Kiểm tra nguồn cookie; nếu vẫn lỗi, đăng nhập lại Douyin hoặc nhập cookies.txt mới.',
+}
 
 
-def _cookie_opts(source=None, cookie_file=None):
+def coccoc_user_data_dir():
+    override = os.environ.get('VDT_COCCOC_USER_DATA')
+    if override:
+        return Path(override)
+    local = os.environ.get('LOCALAPPDATA')
+    if local:
+        return Path(local) / 'CocCoc' / 'Browser' / 'User Data'
+    return Path.home() / 'AppData' / 'Local' / 'CocCoc' / 'Browser' / 'User Data'
+
+
+def coccoc_profiles(user_data=None):
+    """Danh sách profile Cốc Cốc (chỉ tên thư mục/tên hiển thị, không đọc cookie)."""
+    base = Path(user_data) if user_data else coccoc_user_data_dir()
+    names = {}
+    try:
+        state = json.loads((base / 'Local State').read_text(encoding='utf-8'))
+        info = ((state.get('profile') or {}).get('info_cache') or {})
+        if isinstance(info, dict):
+            names = {str(k): str((v or {}).get('name') or k) for k, v in info.items()}
+    except Exception:
+        pass
+    found = []
+    try:
+        children = [x for x in base.iterdir() if x.is_dir()]
+    except Exception:
+        children = []
+    for child in children:
+        if not COOKIE_PROFILE_RE.match(child.name):
+            continue
+        has = (child / 'Network' / 'Cookies').is_file() or (child / 'Cookies').is_file()
+        found.append({'id': child.name, 'name': names.get(child.name, child.name),
+                      'has_cookie_db': bool(has)})
+    if not found:
+        found = [{'id': 'Default', 'name': 'Default', 'has_cookie_db': False}]
+    return sorted(found, key=lambda x: (x['id'] != 'Default', x['id']))
+
+
+def _valid_cookie_profile(profile=None):
+    profile = str(profile or os.environ.get('VDT_COOKIE_PROFILE') or 'Default').strip()
+    return profile if COOKIE_PROFILE_RE.match(profile) else 'Default'
+
+
+def _cookie_opts(source=None, cookie_file=None, profile=None):
     """Tùy chọn cookie cho yt-dlp. Không bao giờ ghi giá trị cookie ra log."""
     source = (source or os.environ.get('VDT_COOKIE_SOURCE') or 'none').strip().lower()
+    if source == 'coccoc':
+        # yt-dlp chưa có tên 'coccoc'; Cốc Cốc là Chromium nên dùng bộ đọc
+        # Chrome với đường dẫn profile tùy chỉnh. Thư mục cha là User Data,
+        # nơi yt-dlp tìm Local State để giải mã DPAPI.
+        profile_path = coccoc_user_data_dir() / _valid_cookie_profile(profile)
+        return {'cookiesfrombrowser': ('chrome', str(profile_path))}
     if source in ('chrome', 'edge', 'firefox'):
         return {'cookiesfrombrowser': (source,)}
     if source == 'file':
@@ -163,15 +222,139 @@ def _needs_cookies(msg):
                           str(msg), re.I))
 
 
+def classify_cookie_error(msg, *, cookie_attempted=True):
+    """Phân loại lỗi cookie thành mã an toàn cho log (không kèm raw message)."""
+    text = str(msg or '')
+    checks = [
+        ('browser_db_locked', r'database is locked|database table is locked|unable to open database|being used by another process|sharing violation|permission denied|access is denied|could not copy.*cookie|failed to copy.*cookie'),
+        ('dpapi_decrypt_failed', r'dpapi|failed to decrypt|could not decrypt|decrypt.*cookie|app[- ]bound encryption|v20 cookie|keyring|local state.*(?:key|decrypt)|os_crypt'),
+        ('region_blocked', r'region|geo|not available in your country|country.*not available|blocked in your (?:country|region)|copyright.*territor'),
+        ('cookie_expired', r'cookie.*expired|expired.*cookie|session.*expired|login.*expired'),
+        ('profile_not_found', r'could not find .*cookies database|no such file|profile.*not found|browser.*not found|cookies database.*not found'),
+        ('no_douyin_cookies', r'no .*cookies|no douyin cookies|cookies.*empty'),
+        ('cookie_rejected', r'fresh cookies|cookies? (?:are )?(?:needed|required)|login|sign in|403|verify|captcha|unauthorized|forbidden'),
+    ]
+    for category, pattern in checks:
+        if re.search(pattern, text, re.I):
+            return category
+    return 'cookie_rejected' if cookie_attempted and _needs_cookies(text) else 'unknown'
+
+
+def cookie_error_message(category, source=''):
+    category = category if category in COOKIE_GUIDANCE else 'unknown'
+    label = {'coccoc': 'Cốc Cốc', 'chrome': 'Chrome', 'edge': 'Edge',
+             'firefox': 'Firefox', 'file': 'cookies.txt'}.get(source, 'nguồn cookie')
+    return (f'Không tải được từ Douyin [cookie:{category}; nguồn:{label}]. '
+            + COOKIE_GUIDANCE[category])
+
+
+def _cookie_counts(cookies):
+    now = time.time(); total = douyin = expired = 0
+    for cookie in cookies:
+        total += 1
+        domain = str(getattr(cookie, 'domain', '') or '').lower().lstrip('.')
+        if domain == 'douyin.com' or domain.endswith('.douyin.com') or domain.endswith('.iesdouyin.com'):
+            douyin += 1
+            expires = getattr(cookie, 'expires', None)
+            if expires and float(expires) <= now:
+                expired += 1
+    return total, douyin, expired
+
+
+def test_cookie_source(source=None, profile=None, cookie_file=None):
+    """Kiểm tra nguồn cookie mà không trả tên/giá trị cookie hay đường dẫn."""
+    source = (source or os.environ.get('VDT_COOKIE_SOURCE') or 'none').strip().lower()
+    profile = _valid_cookie_profile(profile)
+    if source not in COOKIE_SOURCES or source == 'none':
+        return {'ok': False, 'source': source, 'profile': profile, 'category': 'no_douyin_cookies',
+                'message': 'Chưa chọn nguồn cookie. Hãy chọn Cốc Cốc/Chrome/Edge/Firefox hoặc nhập cookies.txt.',
+                'total_cookies': 0, 'douyin_cookies': 0, 'expired_douyin_cookies': 0}
+    try:
+        if source == 'file':
+            path = Path(cookie_file or os.environ.get('VDT_COOKIE_FILE') or '')
+            if not path.is_file():
+                raise FileNotFoundError('cookies database not found')
+            from http.cookiejar import MozillaCookieJar
+            jar = MozillaCookieJar(str(path)); jar.load(ignore_discard=True, ignore_expires=True)
+            cookies = list(jar)
+        else:
+            from yt_dlp.cookies import extract_cookies_from_browser
+            class _Quiet:
+                def debug(self, *a): pass
+                def info(self, *a): pass
+                def warning(self, *a): pass
+                def error(self, *a): pass
+            if source == 'coccoc':
+                browser, prof = 'chrome', str(coccoc_user_data_dir() / profile)
+            else:
+                browser, prof = source, None
+            cookies = list(extract_cookies_from_browser(browser, prof, _Quiet()))
+    except Exception as e:
+        category = classify_cookie_error(e)
+        return {'ok': False, 'source': source, 'profile': profile, 'category': category,
+                'message': COOKIE_GUIDANCE[category], 'total_cookies': 0,
+                'douyin_cookies': 0, 'expired_douyin_cookies': 0}
+    total, douyin, expired = _cookie_counts(cookies)
+    if not douyin:
+        category = 'no_douyin_cookies'
+    elif expired >= douyin:
+        category = 'cookie_expired'
+    else:
+        category = 'ok'
+    message = ('Nguồn cookie đọc được và có cookie Douyin còn hạn. Bấm Thử lại ở job bị lỗi.'
+               if category == 'ok' else COOKIE_GUIDANCE[category])
+    return {'ok': category == 'ok', 'source': source, 'profile': profile, 'category': category,
+            'message': message, 'total_cookies': total, 'douyin_cookies': douyin,
+            'expired_douyin_cookies': expired}
+
+
 def _cookie_unit_check():
+    import tempfile
     assert _cookie_opts('chrome') == {'cookiesfrombrowser': ('chrome',)}
     assert _cookie_opts('edge') == {'cookiesfrombrowser': ('edge',)}
     assert _cookie_opts('firefox') == {'cookiesfrombrowser': ('firefox',)}
     assert _cookie_opts('none') == {}
     assert _cookie_opts('file', '/khong/ton/tai/cookies.txt') == {}
+    old = os.environ.get('VDT_COCCOC_USER_DATA')
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / 'CocCoc' / 'Browser' / 'User Data'
+            (base / 'Default' / 'Network').mkdir(parents=True)
+            (base / 'Default' / 'Network' / 'Cookies').write_bytes(b'x')
+            (base / 'Profile 1').mkdir(parents=True)
+            (base / 'Local State').write_text(json.dumps(
+                {'profile': {'info_cache': {'Default': {'name': 'Cá nhân'},
+                                             'Profile 1': {'name': 'Công việc'}}}}), encoding='utf-8')
+            os.environ['VDT_COCCOC_USER_DATA'] = str(base)
+            assert _cookie_opts('coccoc') == {'cookiesfrombrowser': ('chrome', str(base / 'Default'))}
+            assert _cookie_opts('coccoc', profile='Profile 1')['cookiesfrombrowser'][1] == str(base / 'Profile 1')
+            assert _cookie_opts('coccoc', profile='../secret')['cookiesfrombrowser'][1] == str(base / 'Default')
+            profiles = coccoc_profiles()
+            assert [x['id'] for x in profiles] == ['Default', 'Profile 1']
+            assert profiles[0]['name'] == 'Cá nhân' and profiles[0]['has_cookie_db']
+            cookie_file = Path(td) / 'cookies.txt'
+            cookie_file.write_text(
+                '# Netscape HTTP Cookie File\n.douyin.com\tTRUE\t/\tTRUE\t9999999999\tsessionid\tSECRET_VALUE\n',
+                encoding='utf-8')
+            result = test_cookie_source('file', cookie_file=str(cookie_file))
+            assert result['ok'] and result['douyin_cookies'] == 1
+            assert 'SECRET_VALUE' not in json.dumps(result)
+    finally:
+        if old is None: os.environ.pop('VDT_COCCOC_USER_DATA', None)
+        else: os.environ['VDT_COCCOC_USER_DATA'] = old
     assert _needs_cookies('ERROR: Fresh cookies needed')
     assert not _needs_cookies('HTTP Error 404')
-
+    cases = {
+        'database is locked': 'browser_db_locked',
+        'Failed to decrypt with DPAPI': 'dpapi_decrypt_failed',
+        'could not find chrome cookies database in C:/secret': 'profile_not_found',
+        'Fresh cookies needed': 'cookie_rejected',
+        'not available in your country': 'region_blocked',
+        'session expired': 'cookie_expired',
+    }
+    for msg, want in cases.items():
+        assert classify_cookie_error(msg) == want, msg
+        assert 'secret' not in cookie_error_message(want, 'coccoc')
 
 def download(url, job_dir, progress=None):
     import yt_dlp
@@ -198,17 +381,17 @@ def download(url, job_dir, progress=None):
             last = i == len(attempts) - 1
             if not last and _needs_cookies(msg):
                 continue
-            if 'douyin.com' in url and (_needs_cookies(msg) or re.search(
-                    r'region|not available|unsupported', msg, re.I)):
-                if cookie:
-                    hint = ('Cookie đã chọn vẫn bị Douyin từ chối (có thể đã hết hạn). '
-                            'Hãy mở Douyin trên đúng trình duyệt đã chọn, đăng nhập lại, '
-                            'rồi thử lại; hoặc nhập file cookies.txt mới trong Cài đặt.')
-                else:
-                    hint = ('Douyin yêu cầu cookie đăng nhập. Vào Cài đặt > Cookie tải video, '
-                            'chọn Chrome/Edge/Firefox (trình duyệt bạn đã đăng nhập Douyin) '
-                            'hoặc nhập file cookies.txt, rồi bấm Thử lại.')
-                raise RuntimeError('Không tải được từ Douyin. ' + hint +
+            if 'douyin.com' in url and (_needs_cookies(msg) or classify_cookie_error(
+                    msg, cookie_attempted=bool(extra)) != 'unknown'):
+                source = (os.environ.get('VDT_COOKIE_SOURCE') or 'none').strip().lower()
+                if not cookie and _needs_cookies(msg):
+                    raise RuntimeError(
+                        'Không tải được từ Douyin [cookie:no_douyin_cookies; nguồn:chưa chọn]. '
+                        'Vào Cài đặt > Cookie tải video, chọn Cốc Cốc/Chrome/Edge/Firefox '
+                        '(đúng profile đã đăng nhập Douyin) hoặc nhập cookies.txt, bấm '
+                        'Kiểm tra nguồn cookie rồi Thử lại.') from e
+                category = classify_cookie_error(msg, cookie_attempted=bool(extra))
+                raise RuntimeError(cookie_error_message(category, source) +
                                    ' Cách khác: tải file video về máy rồi thêm bằng mục file local.') from e
             raise
     files = [f for f in Path(job_dir).glob('source.*') if f.suffix.lower() in ('.mp4', '.mkv', '.webm', '.mov')]

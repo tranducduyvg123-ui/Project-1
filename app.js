@@ -233,6 +233,8 @@ async function openSettings() {
   });
   $('#customBaseUrl').value = s.custom_base_url || '';
   $('#wm').value = s.whisper_model; $('#cookieSource').value = s.cookie_source || 'none';
+  $('#cookieProfile').innerHTML = (s.coccoc_profiles || [{id:'Default',name:'Default'}]).map(p => `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.id)})${p.has_cookie_db ? '' : ' — chưa thấy cookie DB'}</option>`).join('');
+  $('#cookieProfile').value = s.cookie_profile || 'Default'; syncCookieProfile();
   $('#cookieMsg').textContent = s.has_cookie_file ? 'Đã có cookies.txt trên máy.' : ''; $('#cm').value = s.claude_model; $('#outDir').value = s.output_dir;
   $('#ver').textContent = `Phiên bản ${s.version}. Dữ liệu và nhật ký: ${s.data_dir}`;
   $('#testMsg').textContent = ''; $('#setMsg').textContent = '';
@@ -253,7 +255,7 @@ $('#openData').addEventListener('click', () => api('/api/open', post({ target: '
 async function saveSettings() {
   const body = { provider: $('#provider').value, whisper_model: $('#wm').value,
     claude_model: $('#cm').value, custom_base_url: $('#customBaseUrl').value.trim(),
-    output_dir: $('#outDir').value, cookie_source: $('#cookieSource').value };
+    output_dir: $('#outDir').value, cookie_source: $('#cookieSource').value, cookie_profile: $('#cookieProfile').value };
   PROVIDERS.forEach(k => { body[k + '_model'] = $('#' + k + 'Model').value.trim(); });
   if ($('#apiKey').value.trim()) body.api_key = $('#apiKey').value.trim();
   PROVIDERS.forEach(k => {
@@ -270,6 +272,17 @@ async function saveSettings() {
       ? `Đã lưu khóa (${s[k + '_key_hint']}). Để trống nếu không muốn đổi.` : 'Chưa có khóa cho nhà cung cấp này.';
   });
 }
+
+function syncCookieProfile() { $('#cookieProfile').disabled = $('#cookieSource').value !== 'coccoc'; }
+$('#cookieSource').addEventListener('change', syncCookieProfile);
+$('#testCookies').addEventListener('click', async () => {
+  const m = $('#cookieMsg'); m.className = 'small muted'; m.textContent = 'Đang kiểm tra nguồn cookie...';
+  try {
+    const r = await api('/api/cookies/test', post({ source: $('#cookieSource').value, profile: $('#cookieProfile').value }));
+    m.className = 'small ' + (r.ok ? 'ok' : 'bad');
+    m.textContent = `[${r.category}] ${r.message} (Douyin: ${r.douyin_cookies}, hết hạn: ${r.expired_douyin_cookies})`;
+  } catch (e) { m.className = 'small bad'; m.textContent = e.message; }
+});
 $('#uploadCookies').addEventListener('click', async () => {
   const f = $('#cookieFile').files[0], m = $('#cookieMsg');
   if (!f) { m.className = 'small bad'; m.textContent = 'Hãy chọn file cookies.txt trước.'; return; }
