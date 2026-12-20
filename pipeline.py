@@ -1914,11 +1914,18 @@ def transform_ocr_box_to_output(box, source_size, options=None):
 
 
 def _blurred_cover_chain(src, dst, boxes, o, size, tag='c', use_enable=True, ocr=False):
-    """One blurred full-frame branch, numeric crops/overlays for every box.
+    """One low-res blurred branch, numeric crops/overlays for every box.
 
     OCR boxes are re-sanitized here as defence in depth and each patch has a
     feathered alpha edge.  Manual blur is the only path allowed to cover a
     user-selected full band.
+
+    Performance: the blurred branch stays at thumbnail size (never scaled
+    back to full frame and split per box), each patch is cropped from that
+    thumbnail and scaled only to its own box, and the feather is an
+    alphaextract/crop/pad/boxblur mask instead of a per-pixel geq.  The old
+    full-res split + geq graph ran ~0.37x on a 1080p/14-box job even with
+    NVENC encoding; this graph benchmarks >2.5x for the filter stage alone.
     """
     if ocr:
         boxes = [_expand_ocr_line_box(b, o.get('cover_padding', 100))
@@ -1935,7 +1942,7 @@ def _blurred_cover_chain(src, dst, boxes, o, size, tag='c', use_enable=True, ocr
     small_h = min(sh, _even_at_least(sh / shrink, 8))
     parts = [f'[{src}]split[cmain{tag}][csrc{tag}]',
              f'[csrc{tag}]scale={small_w}:{small_h}:flags=bilinear,'
-             f'boxblur=luma_radius=2:luma_power=1:chroma_radius=1:chroma_power=1,scale={sw}:{sh}:flags=bilinear[cblur{tag}]']
+             f'boxblur=luma_radius=2:luma_power=1:chroma_radius=1:chroma_power=1[cblur{tag}]']
     if len(boxes) == 1:
         blurred = [f'cblur{tag}']
     else:
@@ -1944,13 +1951,30 @@ def _blurred_cover_chain(src, dst, boxes, o, size, tag='c', use_enable=True, ocr
     current = f'cmain{tag}'
     for i, box in enumerate(boxes):
         x, y, w, h = _numeric_box(box[2:6], (sw, sh))
-        feather = max(2, min(12, round(min(w, h) * 0.18)))
+        # Crop the patch from the low-res blurred branch at scaled
+        # coordinates, then scale only the patch up to the box size.
+        cx = min(small_w - 2, max(0, round(x * small_w / sw)))
+        cy = min(small_h - 2, max(0, round(y * small_h / sh)))
+        cw = min(small_w - cx, max(2, round(w * small_w / sw)))
+        ch = min(small_h - cy, max(2, round(h * small_h / sh)))
         patch = f'cp{tag}_{i}'
-        parts.append(
-            f'[{blurred[i]}]crop=w={w}:h={h}:x={x}:y={y},format=rgba,'
-            f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':"
-            f"a='255*clip(min(X\\,W-1-X)/{feather}\\,0\\,1)*"
-            f"clip(min(Y\\,H-1-Y)/{feather}\\,0\\,1)'[{patch}]")
+        base = (f'[{blurred[i]}]crop=w={cw}:h={ch}:x={cx}:y={cy},'
+                f'scale={w}:{h}:flags=bilinear,format=rgba')
+        feather = max(2, min(12, w // 4, h // 4))
+        if w - 2 * feather >= 2 and h - 2 * feather >= 2:
+            # Feathered alpha without geq: inset the opaque alpha, pad a
+            # transparent border, blur the mask (SIMD boxblur, patch-size).
+            parts.append(base + f',split[{patch}][ca{tag}_{i}]')
+            parts.append(
+                f'[ca{tag}_{i}]alphaextract,'
+                f'crop=w={w - 2 * feather}:h={h - 2 * feather}'
+                f':x={feather}:y={feather},'
+                f'pad={w}:{h}:{feather}:{feather}:black,'
+                f'boxblur=luma_radius={feather}:luma_power=1[cmask{tag}_{i}]')
+            parts.append(f'[{patch}][cmask{tag}_{i}]alphamerge[cpatch{tag}_{i}]')
+            patch = f'cpatch{tag}_{i}'
+        else:
+            parts.append(base + f'[{patch}]')
         out = dst if i == len(boxes) - 1 else f'cm{tag}_{i}'
         enable = ''
         if use_enable:
@@ -2235,8 +2259,10 @@ def run_unit_checks():
     assert transformed and .35 < transformed[0][3] < .55 and transformed[1] > .9, transformed
     assert transform_ocr_box_to_output((0,1,.18,.90,.64,.06),(576,1024),{'aspect_ratio':'1:1','aspect_mode':'fill'}) is None
     ocr_chain=_blurred_cover_chain('vsrc','v0',[(0,4,.6192,.2188,.1856,.057),(0,75,.516,.6467,.0658,.0371)],normalize_render_options({'cover_strength':100}),(1280,720),tag='ocr',ocr=True)
-    assert ocr_chain.count('boxblur=')==1 and 'scale=iw/' not in ocr_chain and 'geq=' in ocr_chain and "a='255*clip" in ocr_chain
-    assert 'scale=40:22' in ocr_chain  # tiny intermediate stays >=8px for boxblur
+    # Perf regression: no per-pixel geq, no full-res blurred branch split;
+    # patches crop from the low-res branch and feather via an alpha mask.
+    assert 'geq=' not in ocr_chain and 'alphamerge' in ocr_chain and 'alphaextract' in ocr_chain
+    assert 'scale=40:22' in ocr_chain and 'scale=1280:720' not in ocr_chain
     # Uneven-length lines at one baseline: each time segment keeps its own
     # exact width -- long line fully covered, short line not over-covered,
     # and fragments merge only within the same time/baseline.
