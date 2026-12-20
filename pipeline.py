@@ -898,8 +898,7 @@ def _probe_encoder(name):
     """Encoder có trong ffmpeg chưa chắc dùng được (thiếu GPU/driver): thử encode thật 3 khung."""
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
     cmd = ['ffmpeg','-hide_banner','-loglevel','error','-f','lavfi','-i',
-           'testsrc=size=256x144:rate=10','-frames:v','3','-c:v',name,
-           '-pix_fmt','nv12' if name != 'libx264' else 'yuv420p','-f','null','-']
+           'testsrc=size=256x144:rate=10','-frames:v','3'] + video_codec_args(name) + ['-f','null','-']
     try:
         return subprocess.run(cmd,capture_output=True,timeout=10,creationflags=flags).returncode == 0
     except Exception:
@@ -988,7 +987,7 @@ def video_codec_args(encoder, speed='balanced'):
     speed = speed if speed in ('fast','balanced','quality') else 'balanced'
     if encoder == 'h264_nvenc':
         preset,cq = {'fast':('p2','24'),'balanced':('p4','21'),'quality':('p6','19')}[speed]
-        return ['-c:v',encoder,'-preset',preset,'-rc','vbr','-cq',cq,'-b:v','0','-surfaces','8','-rc-lookahead','0','-zerolatency','1','-pix_fmt','nv12']
+        return ['-c:v',encoder,'-preset',preset,'-rc','vbr','-cq',cq,'-b:v','0','-surfaces','16','-rc-lookahead','0','-pix_fmt','nv12']
     if encoder == 'h264_qsv':
         preset,q = {'fast':'veryfast','balanced':'medium','quality':'slow'}[speed], {'fast':'24','balanced':'21','quality':'19'}[speed]
         return ['-c:v',encoder,'-preset',preset,'-global_quality',q,'-async_depth','1','-look_ahead','0','-pix_fmt','nv12']
@@ -1035,10 +1034,141 @@ def run_unit_checks():
         af,asz=aspect_filter('v0','v1',(1920,1080),{'aspect_ratio':'9:16','aspect_mode':mode,'aspect_offset_x':25})
         assert asz==(1080,1920) and needle in af and 'setsar=1' in af
     assert video_codec_args('libx264','balanced')[1:6]==['libx264','-preset','veryfast','-crf','20']
+    _watchdog_unit_check()
     assert '-surfaces' in video_codec_args('h264_nvenc','fast') and '-async_depth' in video_codec_args('h264_qsv','fast')
     assert 'h264_nvenc' in video_codec_args('h264_nvenc','fast') and 'h264_qsv' in video_codec_args('h264_qsv','quality') and 'h264_amf' in video_codec_args('h264_amf','balanced')
     assert 'noise=' not in nc and 'chroma_radius=1' in nc and 'trunc(iw*' in nc and 'luma_radius=30' not in nc
     return f"{len(VOICES)} ngôn ngữ × 2 giới × {len(VOICE_PROFILES)} phong cách; nhạc/phụ đề/che chữ/tỉ lệ khung đạt"
+
+RENDER_STALL_TIMEOUT = 25.0
+
+class RenderStalledError(RuntimeError):
+    """FFmpeg còn chạy nhưng frame/thời gian xuất không tiến triển."""
+    def __init__(self, encoder, timeout):
+        self.encoder = encoder
+        super().__init__(f'Xuất bằng {encoder} bị đứng khung hình quá {timeout:.0f} giây.')
+
+def _sanitized_ffmpeg_cmd(cmd):
+    """Lệnh chẩn đoán không lộ tên file/đường dẫn/phụ đề của người dùng."""
+    out=[]; skip=False
+    for i,arg in enumerate(cmd):
+        arg=str(arg)
+        if skip:
+            out.append('<input>'); skip=False; continue
+        if arg=='-i':
+            out.append(arg); skip=True; continue
+        if i==len(cmd)-1 and not arg.startswith('-'):
+            out.append('<output>'); continue
+        if arg=='-filter_complex':
+            out.append(arg); continue
+        if i and cmd[i-1]=='-filter_complex':
+            arg=re.sub(r"subtitles=[^:;]+", 'subtitles=<srt>', arg)
+            arg=re.sub(r"force_style='[^']*'", "force_style='<style>'", arg)
+            out.append(arg[:700]); continue
+        out.append(arg)
+    return ' '.join(out)
+
+def _terminate_process(proc):
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate(); proc.wait(timeout=3)
+    except Exception:
+        try:
+            proc.kill(); proc.wait(timeout=3)
+        except Exception:
+            pass
+
+def _run_ffmpeg_progress(cmd, cwd, dur, progress=None, log=None, encoder='ffmpeg', stall_timeout=RENDER_STALL_TIMEOUT):
+    """Chạy FFmpeg với watchdog theo frame/out_time thật.
+
+    Heartbeat vẫn gọi progress cùng mốc để UI bỏ ETA cũ khi đứng; log chỉ ghi
+    khi có tiến triển và tối đa mỗi 15 giây, tránh spam như ảnh chụp lỗi.
+    """
+    import queue, threading
+    from collections import deque
+    flags=subprocess.CREATE_NO_WINDOW if sys.platform=='win32' else 0
+    proc=subprocess.Popen(cmd,cwd=cwd,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                          text=True,creationflags=flags)
+    lines=queue.Queue(); errors=deque(maxlen=40)
+    def pump(stream, sink):
+        try:
+            for line in stream:
+                sink(line.rstrip())
+        except Exception:
+            pass
+        finally:
+            if sink is lines.put:
+                lines.put(None)
+    threading.Thread(target=pump,args=(proc.stdout,lines.put),daemon=True).start()
+    threading.Thread(target=pump,args=(proc.stderr,errors.append),daemon=True).start()
+    stats={}; started=time.monotonic(); last_advance=started; last_log=started
+    best_frame=-1; best_sec=-1.0; last_reported=-1.0; last_heartbeat=started; logged_advance=False
+    while True:
+        try:
+            line=lines.get(timeout=0.25)
+        except queue.Empty:
+            line=''
+        now=time.monotonic()
+        if line is None:
+            break
+        if line and '=' in line:
+            k,v=line.strip().split('=',1); stats[k]=v
+            frame=int(stats.get('frame') or 0) if str(stats.get('frame','')).isdigit() else best_frame
+            sec=best_sec
+            for key in ('out_time_ms','out_time_us'):
+                if stats.get(key):
+                    try: sec=max(sec,int(stats[key])/1e6)
+                    except Exception: pass
+            if frame>best_frame or sec>best_sec+0.05:
+                best_frame=max(best_frame,frame); best_sec=max(best_sec,sec); last_advance=now
+                if progress and (best_sec-last_reported>=0.25 or best_sec>=dur):
+                    last_reported=best_sec; last_heartbeat=now
+                    progress(min(1,best_sec/dur),round(min(best_sec,dur),1),round(dur,1),'giây video đã xuất')
+                if log and now-last_log>=15:
+                    last_log=now; logged_advance=True
+                    log(f"Đang xuất ({encoder}): {stats.get('fps','?')} fps, tốc độ {stats.get('speed','?')}, khung {best_frame}, {min(best_sec,dur):.1f}/{dur:.1f} giây.")
+        if progress and now-last_heartbeat>=5:
+            last_heartbeat=now
+            sec=max(0.0,best_sec)
+            progress(min(1,sec/dur),round(min(sec,dur),1),round(dur,1),'giây video đã xuất')
+        if proc.poll() is None and now-last_advance>=stall_timeout:
+            if log:
+                log(f"Xuất bằng {encoder} đứng ở khung {max(0,best_frame)}, {max(0,best_sec):.1f}/{dur:.1f} giây quá {stall_timeout:.0f} giây; dừng FFmpeg để chuyển encoder dự phòng.")
+            _terminate_process(proc)
+            raise RenderStalledError(encoder,stall_timeout)
+        if proc.poll() is not None and lines.empty():
+            break
+    proc.wait()
+    if proc.returncode:
+        raise RuntimeError(('\n'.join(errors))[-700:] or 'Xuất video thất bại')
+    if progress: progress(1,round(dur,1),round(dur,1),'giây video đã xuất')
+    if log:
+        elapsed=max(0.01,time.monotonic()-started); frames=int(stats.get('frame') or 0) if str(stats.get('frame','')).isdigit() else 0
+        log(f"Xuất xong ({encoder}): {frames/elapsed:.1f} fps, tốc độ {stats.get('speed','?')}, {elapsed:.1f} giây.")
+    return stats
+
+def _watchdog_unit_check():
+    import tempfile
+    code=("import time; print('frame=0',flush=True); "
+          "print('out_time_ms=1000000',flush=True); time.sleep(5)")
+    started=time.monotonic()
+    try:
+        _run_ffmpeg_progress([sys.executable,'-c',code],tempfile.gettempdir(),10,
+                             encoder='h264_nvenc',stall_timeout=0.3)
+    except RenderStalledError as e:
+        assert e.encoder=='h264_nvenc' and time.monotonic()-started<3
+    else:
+        raise AssertionError('watchdog did not stop stalled process')
+    ok=("print('frame=30',flush=True); print('out_time_ms=1000000',flush=True); "
+        "print('progress=end',flush=True)")
+    stats=_run_ffmpeg_progress([sys.executable,'-c',ok],tempfile.gettempdir(),1,
+                               encoder='libx264',stall_timeout=2)
+    assert stats.get('frame')=='30'
+    safe=_sanitized_ffmpeg_cmd(['ffmpeg','-i','private-name.mp4','-filter_complex',
+                                "subtitles=secret.srt:force_style='FontName=Arial'",'out.mp4'])
+    assert 'private-name' not in safe and 'secret.srt' not in safe and '<output>' in safe
+
 
 def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=None, progress=None, log=None, encoder=None):
     """Chạy ffmpeg trong thư mục job; options=None giữ nguyên hành vi cũ.
@@ -1103,7 +1233,8 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
         else:
             chain += ";[v0]scale='trunc(iw/2)*2':'trunc(ih/2)*2'[veven]"
             base = 'veven'
-        chain += f";[{base}]subtitles={srt_name}:force_style='{subtitle_style(o)}'[vout]" if srt_name else f';[{base}]null[vout]'
+        chain += f";[{base}]subtitles={srt_name}:force_style='{subtitle_style(o)}'[vtmp]" if srt_name else f';[{base}]null[vtmp]'
+        chain += ';[vtmp]setpts=PTS-STARTPTS[vout]'
         chains.append(chain)
         encoder = encoder or choose_video_encoder(o)
         vmap, vcodec = '[vout]', video_codec_args(encoder, o['export_speed'])
@@ -1122,34 +1253,16 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
         cmd += ['-filter_complex', ';'.join(chains)]
     cmd += ['-map', vmap, '-map', amap] + vcodec + acodec
     # Không +faststart: tránh ghi lại toàn file sau encode; MP4 vẫn phát/tải lên bình thường.
-    cmd += ['-max_muxing_queue_size', '256', '-shortest', out_name]
+    source_dur = max(0.5, duration(Path(job_dir) / source_name))
+    cmd += ['-max_muxing_queue_size', '256', '-t', f'{source_dur:.3f}', out_name]
+    try: (Path(job_dir) / out_name).unlink(missing_ok=True)
+    except Exception: pass
     if log:
         mode = {'fast':'Nhanh','balanced':'Cân bằng','quality':'Chất lượng'}[o['export_speed']]
         log(f"Xuất video một lượt: encoder={encoder}, chế độ={mode}, tỉ lệ={o['aspect_ratio']}/{o['aspect_mode']}, luồng lọc={threads}" + (' (copy stream, không encode lại).' if encoder=='copy' else '.'))
-    if not progress and not log:
-        run(cmd, cwd=job_dir); return
-    dur=max(0.5,duration(Path(job_dir)/source_name)); cmd[1:1]=['-progress','pipe:1','-nostats']
-    flags=subprocess.CREATE_NO_WINDOW if sys.platform=='win32' else 0
-    proc=subprocess.Popen(cmd,cwd=job_dir,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,creationflags=flags)
-    err=[]
-    import threading; threading.Thread(target=lambda: err.append(proc.stderr.read()),daemon=True).start()
-    stats={}; started=time.time(); last_log=started
-    for line in proc.stdout:
-        if '=' in line:
-            k,v=line.strip().split('=',1); stats[k]=v
-        if line.startswith('out_time_ms='):
-            try:
-                sec=int(line.split('=',1)[1])/1e6
-                if progress: progress(min(1,sec/dur),round(min(sec,dur),1),round(dur,1),'giây video đã xuất')
-                if log and time.time()-last_log >= 10:
-                    last_log=time.time(); log(f"Đang xuất: {stats.get('fps') if stats.get('fps') not in (None,'0.00') else '?'} fps, tốc độ {stats.get('speed','?')}, khung {stats.get('frame','?')}.")
-            except Exception: pass
-    proc.wait()
-    if proc.returncode: raise RuntimeError((err[0] if err else '')[-700:] or 'Xuất video thất bại')
-    if progress: progress(1,round(dur,1),round(dur,1),'giây video đã xuất')
-    if log:
-        elapsed=max(0.01,time.time()-started); frames=int(stats.get('frame') or 0)
-        log(f"Xuất xong: {frames/elapsed:.1f} fps, tốc độ {stats.get('speed','?')}, {elapsed:.1f} giây.")
+        log('Lệnh FFmpeg (đã ẩn tên file): ' + _sanitized_ffmpeg_cmd(cmd))
+    cmd[1:1]=['-progress','pipe:1','-nostats']
+    _run_ffmpeg_progress(cmd, job_dir, source_dur, progress=progress, log=log, encoder=encoder)
 
 
 def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, progress=None, log=None):
@@ -1160,18 +1273,25 @@ def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, pro
     needs_encode = bool(srt_name or o['cover_mode'] != 'none' or o['aspect_ratio'] != 'original')
     chosen = choose_video_encoder(o) if needs_encode else 'copy'
     cover_modes = [o['cover_mode']] + (['none'] if o['cover_mode'] != 'none' else [])
-    last = None
+    last = None; stalled = set()
     for cover_mode in cover_modes:
         encoders = [chosen] if chosen == 'copy' else None
         encoder_iter = iter(encoders) if encoders else _encoder_sequence(chosen)
         for encoder in encoder_iter:
+            if encoder in stalled:
+                continue
             oo = dict(o); oo['cover_mode'] = cover_mode
             try:
                 return _render_once(job_dir, source_name, wav_name, srt_name, out_name, oo, progress, log=log, encoder=encoder)
+            except RenderStalledError as e:
+                last = e; stalled.add(encoder)
+                if log:
+                    log(f"{encoder} bị đứng khung hình nên bị loại trong job này; tự chuyển encoder dự phòng tiếp theo.")
             except Exception as e:
                 last = e
                 if log:
-                    log(f"Xuất bằng {encoder} chưa được, tự thử encoder dự phòng hoặc tắt che text gốc nếu cần.")
+                    detail = re.sub(r'\s+', ' ', str(e)).strip()[:220]
+                    log(f"Xuất bằng {encoder} chưa được ({detail}), tự thử encoder dự phòng hoặc tắt che text gốc nếu cần.")
     raise RuntimeError('Xuất video thất bại. Hãy thử lại; nếu vẫn lỗi, đổi kiểu che text gốc hoặc tắt che text.') from last
 
 def _encoder_sequence(chosen):
