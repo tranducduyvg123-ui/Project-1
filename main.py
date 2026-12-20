@@ -52,8 +52,10 @@ class Options(BaseModel):
     def _migrate_cover_mode(cls, v):
         return 'blur' if v in ('black', 'noise_inpaint', 'noise') else v
     cover_region: Literal['bottom', 'top', 'custom'] = 'bottom'
-    cover_y: int = Field(82, ge=0, le=95)
-    cover_height: int = Field(15, ge=5, le=60)
+    cover_x: float = Field(0, ge=0, le=96)
+    cover_y: float = Field(82, ge=0, le=96)
+    cover_width: float = Field(100, ge=4, le=100)
+    cover_height: float = Field(15, ge=4, le=60)
     cover_opacity: float = Field(0.85, ge=0, le=1)
     cover_blur: int = Field(20, ge=1, le=50)
     cover_strength: int = Field(60, ge=0, le=100)

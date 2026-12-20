@@ -60,4 +60,12 @@ for needle in ('sub_italic','sub_weight','sub_line_spacing','loadFonts','/api/fo
     assert needle in js, f'typography JS lost: {needle}'
 for needle in ('available_subtitle_fonts','ass_from_srt','sub_letter_spacing','Italic=','Underline='):
     assert needle in _pipe, f'typography pipeline lost: {needle}'
+# Cover UI: mode-specific controls + draggable manual rectangle end-to-end
+for needle in ('data-cover-section="none"','data-cover-section="blur"','data-cover-section="ocr_bbox"','id="coverX"','id="coverWidth"','data-cover-handle="se"','id="coverCoords"'):
+    assert needle in html, f'cover section HTML lost: {needle}'
+for needle in ('function syncCoverSections','function effectiveCoverRect','function initCoverDrag','setPointerCapture','cover_x: Number','cover_width: Number'):
+    assert needle in js, f'cover drag JS lost: {needle}'
+for needle in ('.cover-section[hidden]','#coverPreview.editable','data-cover-handle="se"','.tabs{grid-template-columns:repeat(4,minmax(0,1fr))!important'):
+    assert needle in css, f'cover drag CSS lost: {needle}'
+assert "'cover_x': 0" in _pipe and "'cover_width': 100" in _pipe and '[(0, 0, x, y, w, h)]' in _pipe
 print('ci_check OK')

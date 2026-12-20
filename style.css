@@ -383,3 +383,37 @@ main{padding-bottom:18px}.layout{gap:12px}
 .typo-toggles .typo:has(input:checked){border-color:#2dd4bf;background:rgba(45,212,191,.14)}
 #subFont{font-size:14px}
 #fontHint{display:block;margin-top:4px}
+
+/* Cover modes: only relevant controls + draggable manual region */
+.cover-section[hidden]{display:none!important}
+.cover-note{margin:7px 0}
+.cover-coords{margin:0;padding:8px 9px;border:1px solid rgba(45,212,191,.35);border-radius:10px;background:rgba(45,212,191,.08);color:#99f6e4;font-size:12.5px;font-weight:700;align-self:stretch;display:flex;align-items:center}
+#coverPreview{box-sizing:border-box;border:2px solid rgba(45,212,191,.9);border-radius:7px;background:rgba(148,163,184,.28);box-shadow:inset 0 0 0 1px rgba(0,0,0,.35),0 0 0 1px rgba(255,255,255,.18);touch-action:none;user-select:none}
+#coverPreviewLabel{position:absolute;left:6px;top:5px;padding:2px 6px;border-radius:999px;background:rgba(4,47,46,.82);color:#ccfbf1;font-size:10px;font-weight:750;pointer-events:none;white-space:nowrap}
+#coverPreview i{position:absolute;width:13px;height:13px;border:2px solid #04211d;border-radius:50%;background:#2dd4bf;box-shadow:0 1px 5px rgba(0,0,0,.55);opacity:0;pointer-events:none}
+#coverPreview.editable{cursor:move}
+#coverPreview.editable i{opacity:1;pointer-events:auto}
+#coverPreview.dragging{border-color:#facc15}
+#coverPreview:focus-visible{outline:3px solid #facc15;outline-offset:2px}
+#coverPreview [data-cover-handle="nw"]{left:-8px;top:-8px;cursor:nwse-resize}
+#coverPreview [data-cover-handle="n"]{left:calc(50% - 7px);top:-8px;cursor:ns-resize}
+#coverPreview [data-cover-handle="ne"]{right:-8px;top:-8px;cursor:nesw-resize}
+#coverPreview [data-cover-handle="e"]{right:-8px;top:calc(50% - 7px);cursor:ew-resize}
+#coverPreview [data-cover-handle="se"]{right:-8px;bottom:-8px;cursor:nwse-resize}
+#coverPreview [data-cover-handle="s"]{left:calc(50% - 7px);bottom:-8px;cursor:ns-resize}
+#coverPreview [data-cover-handle="sw"]{left:-8px;bottom:-8px;cursor:nesw-resize}
+#coverPreview [data-cover-handle="w"]{left:-8px;top:calc(50% - 7px);cursor:ew-resize}
+/* Keep all four Style tabs on one row at laptop scaling */
+.tabs{grid-template-columns:repeat(4,minmax(0,1fr))!important;flex-wrap:nowrap!important}
+.tab{min-width:0!important;white-space:nowrap!important}
+@media(max-width:640px){.tab{font-size:11px;padding-inline:1px}#coverPreviewLabel{display:none}}
+#coverPreview{right:auto}
+#coverPreview:not(.editable) #coverPreviewLabel{display:none}
+#coverPreview [data-cover-handle="nw"]{left:2px;top:2px}
+#coverPreview [data-cover-handle="n"]{top:2px}
+#coverPreview [data-cover-handle="ne"]{right:2px;top:2px}
+#coverPreview [data-cover-handle="e"]{right:2px}
+#coverPreview [data-cover-handle="se"]{right:2px;bottom:2px}
+#coverPreview [data-cover-handle="s"]{bottom:2px}
+#coverPreview [data-cover-handle="sw"]{left:2px;bottom:2px}
+#coverPreview [data-cover-handle="w"]{left:2px}

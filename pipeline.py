@@ -1390,7 +1390,8 @@ RENDER_DEFAULTS = {
     'sub_box': False, 'sub_box_opacity': 0.6,
     'sub_position': 'bottom', 'sub_margin_v': 30,
     'cover_mode': 'none', 'cover_region': 'bottom',
-    'cover_y': 82, 'cover_height': 15, 'cover_opacity': 0.85, 'cover_blur': 20,
+    'cover_x': 0, 'cover_y': 82, 'cover_width': 100, 'cover_height': 15,
+    'cover_opacity': 0.85, 'cover_blur': 20,
     'cover_strength': 60, 'cover_sensitivity': 50, 'cover_padding': 100,
     'music_enabled': False, 'music_volume': 0.15, 'music_fade_in': 2.0,
     'music_fade_out': 3.0, 'music_ducking': True, 'music_file': '',
@@ -1507,17 +1508,20 @@ def normalize_render_options(opts=None):
     if o['cover_mode'] in ('black','noise_inpaint','noise'): o['cover_mode']='blur'
     o['cover_mode'] = o['cover_mode'] if o['cover_mode'] in ('none', 'blur', 'ocr_bbox') else 'none'
     o['cover_region'] = o['cover_region'] if o['cover_region'] in ('bottom', 'top', 'custom') else 'bottom'
-    o['cover_y'] = _clamp(o['cover_y'], 0, 95, 82)
-    o['cover_height'] = _clamp(o['cover_height'], 5, 60, 15)
+    o['cover_x'] = _clamp(o.get('cover_x', 0), 0, 96, 0.0)
+    o['cover_y'] = _clamp(o['cover_y'], 0, 96, 82.0)
+    o['cover_width'] = _clamp(o.get('cover_width', 100), 4, 100, 100.0)
+    o['cover_height'] = _clamp(o['cover_height'], 4, 60, 15.0)
     o['cover_opacity'] = _clamp(o['cover_opacity'], 0.0, 1.0, 0.85)
     o['cover_blur'] = _clamp(o['cover_blur'], 1, 50, 20)
     o['cover_strength'] = _clamp(o['cover_strength'], 0, 100, 60)
     o['cover_sensitivity'] = _clamp(o['cover_sensitivity'], 0, 100, 50)
     o['cover_padding'] = _clamp(o.get('cover_padding', 100), 0, 200, 100)
     if o['cover_region'] == 'bottom':
-        o['cover_y'], o['cover_height'] = 82, 18
+        o['cover_x'], o['cover_y'], o['cover_width'], o['cover_height'] = 0, 82, 100, 18
     elif o['cover_region'] == 'top':
-        o['cover_y'], o['cover_height'] = 0, 15
+        o['cover_x'], o['cover_y'], o['cover_width'], o['cover_height'] = 0, 0, 100, 15
+    o['cover_width'] = min(o['cover_width'], 100 - o['cover_x'])
     o['cover_height'] = min(o['cover_height'], 100 - o['cover_y'])
     o['music_enabled'] = bool(o.get('music_enabled'))
     o['music_volume'] = _clamp(o.get('music_volume', 0.15), 0.0, 1.0, 0.15)
@@ -2229,7 +2233,7 @@ def _blurred_cover_chain(src, dst, boxes, o, size, tag='c', use_enable=True, ocr
     if not boxes or not size:
         return f'[{src}]null[{dst}]'
     sw, sh = _even_at_least(size[0]), _even_at_least(size[1])
-    strength = o['cover_strength'] / 100
+    strength = (o['cover_strength'] if ocr else o.get('cover_blur', 20) * 2) / 100
     shrink = max(4, round(6 + strength * 26))
     small_w = min(sw, _even_at_least(sw / shrink, 8))
     small_h = min(sh, _even_at_least(sh / shrink, 8))
@@ -2252,7 +2256,8 @@ def _blurred_cover_chain(src, dst, boxes, o, size, tag='c', use_enable=True, ocr
         ch = min(small_h - cy, max(2, round(h * small_h / sh)))
         patch = f'cp{tag}_{i}'
         base = (f'[{blurred[i]}]crop=w={cw}:h={ch}:x={cx}:y={cy},'
-                f'scale={w}:{h}:flags=bilinear,format=rgba')
+                f'scale={w}:{h}:flags=bilinear,format=rgba'
+                + ('' if ocr else f",colorchannelmixer=aa={o.get('cover_opacity', 1):.3f}"))
         feather = max(2, min(12, w // 4, h // 4))
         if w - 2 * feather >= 2 and h - 2 * feather >= 2:
             # Feathered alpha without geq: inset the opaque alpha, pad a
@@ -2527,6 +2532,18 @@ def run_unit_checks():
     nc=_blur_chain('0:v','v0',0,.82,1,.15,normalize_render_options({'cover_strength':100}),'t')
     assert normalize_render_options({'cover_mode':'black'})['cover_mode']=='blur'
     assert normalize_render_options({'cover_mode':'noise_inpaint'})['cover_mode']=='blur'
+    _manual = normalize_render_options({'cover_mode':'blur','cover_region':'custom',
+        'cover_x':12.5,'cover_y':70,'cover_width':55,'cover_height':20})
+    assert (_manual['cover_x'],_manual['cover_y'],_manual['cover_width'],_manual['cover_height']) == (12.5,70,55,20)
+    _clamped = normalize_render_options({'cover_mode':'blur','cover_region':'custom',
+        'cover_x':90,'cover_y':95,'cover_width':80,'cover_height':40})
+    assert _clamped['cover_width'] == 10 and _clamped['cover_height'] == 5
+    _preset = normalize_render_options({'cover_mode':'blur','cover_region':'bottom',
+        'cover_x':30,'cover_width':20})
+    assert (_preset['cover_x'],_preset['cover_width']) == (0,100)
+    _manual_chain = _blur_chain('vsrc','v0',.125,.7,.55,.2,
+        normalize_render_options({'cover_mode':'blur','cover_region':'custom','cover_blur':35,'cover_opacity':.6}),'manualtest',(1280,720))
+    assert 'overlay=x=160:y=504' in _manual_chain and 'colorchannelmixer=aa=0.600' in _manual_chain
     assert normalize_render_options({'export_speed':'bad'})['export_speed']=='balanced'
     ao=normalize_render_options({'aspect_ratio':'9/16','aspect_mode':'crop','aspect_offset_x':999,'aspect_offset_y':-999})
     assert ao['aspect_ratio']=='9:16' and ao['aspect_mode']=='fill' and ao['aspect_offset_x']==50 and ao['aspect_offset_y']==-50
@@ -2955,12 +2972,13 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
         # Normalize timestamps before split/overlay enable so t=0 is the first
         # frame even when the source container starts at a nonzero PTS.
         chain = '[0:v]settb=AVTB,setpts=PTS-STARTPTS[vsrc]'
-        y, h = o['cover_y'] / 100, o['cover_height'] / 100
+        x, y = o['cover_x'] / 100, o['cover_y'] / 100
+        w, h = o['cover_width'] / 100, o['cover_height'] / 100
         stage = o.get('_cover_stage') or 'detailed'
         if o['cover_mode'] == 'blur':
             if not size: raise RuntimeError('Không đọc được kích thước video để che text gốc.')
             chain += ';' + _blurred_cover_chain(
-                'vsrc', 'v0', [(0, 0, 0, y, 1, h)], o, size, tag='manual', use_enable=False)
+                'vsrc', 'v0', [(0, 0, x, y, w, h)], o, size, tag='manual', use_enable=False)
         elif o['cover_mode'] == 'ocr_bbox':
             if not size: raise RuntimeError('Không đọc được kích thước video để che text gốc.')
             segs = o.get('_ocr_segments')

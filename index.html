@@ -92,7 +92,7 @@
           <div id="aspectBg" hidden></div><div id="aspectScene">
           <div class="orig origtop">TEXT GỐC Ở TRÊN · ORIGINAL TITLE</div>
           <div class="orig origbot">原始字幕<br><span>Phụ đề gốc cháy sẵn trong video</span></div>
-          <div id="coverPreview"></div>
+          <div id="coverPreview" tabindex="0" role="slider" aria-label="Vùng làm mờ thủ công: kéo để di chuyển, kéo góc/cạnh để thay đổi kích thước, phím mũi tên để chỉnh" aria-valuetext="X 0%, Y 82%, rộng 100%, cao 18%"><span id="coverPreviewLabel">Kéo vùng blur</span><i data-cover-handle="nw"></i><i data-cover-handle="n"></i><i data-cover-handle="ne"></i><i data-cover-handle="e"></i><i data-cover-handle="se"></i><i data-cover-handle="s"></i><i data-cover-handle="sw"></i><i data-cover-handle="w"></i></div>
           <div id="ocrBoxes" hidden aria-label="Khung OCR xem trước"></div>
           <span id="subPreviewText">Đây là phụ đề mới sau khi dịch</span></div>
           <div class="safezone" id="safeZone" hidden><span>Vùng an toàn</span><i class="safe-bottom">Chừa nút &amp; caption</i></div></div>
@@ -137,21 +137,32 @@
             <button type="button" data-cover="blur"><strong>Làm mờ (blur)</strong><span>Mờ cả dải đã chọn, vẫn thấy vệt mờ.</span></button>
             <button type="button" data-cover="ocr_bbox" class="wide"><strong>OCR cao cấp tự dò chữ — làm mờ đúng bbox</strong><span>Tự dò từng dòng chữ gốc, chỉ che đúng khung chữ đó — không che cả dải.</span></button>
           </div>
-          <div class="grid">
-            <label class="sr">Cách che <select id="coverMode"><option value="none">Không che</option><option value="ocr_bbox">OCR tự dò chữ (chỉ che chỗ chữ)</option><option value="blur" selected>Làm mờ (blur)</option></select></label>
-            <label>Vùng che <select id="coverRegion"><option value="bottom">Dưới cùng</option><option value="top">Trên cùng</option><option value="custom">Tùy chỉnh</option></select></label>
-            <label>Độ mạnh làm mờ OCR <span><input id="coverStrength" type="range" min="0" max="100" value="60"> <output id="coverStrengthOut">60%</output></span></label>
-            <label>Độ nhạy OCR <span><input id="coverSensitivity" type="range" min="0" max="100" value="70"> <output id="coverSensitivityOut">70%</output></span></label>
-            <label>Đệm che OCR mỗi dòng <span><input id="coverPadding" type="range" min="0" max="200" value="100"> <output id="coverPaddingOut">100%</output></span></label>
-          </div>
-          <details class="advanced"><summary>Nâng cao</summary><div class="grid">
-            <label>Vị trí Y tùy chỉnh (%) <span><input id="coverY" type="range" min="0" max="95" value="82"> <output id="coverYOut">82%</output></span></label>
-            <label>Chiều cao vùng (%) <span><input id="coverHeight" type="range" min="4" max="50" value="18"> <output id="coverHeightOut">18%</output></span></label>
-            <label>Độ mạnh blur <span><input id="coverBlur" type="range" min="1" max="50" value="20"> <output id="coverBlurOut">20</output></span></label>
-            <label>Độ đục vùng che <span><input id="coverOpacity" type="range" min="0" max="100" value="100"> <output id="coverOpacityOut">100%</output></span></label>
-          </div></details>
-          <div class="inline"><button type="button" class="ghost" id="ocrPreviewBtn">Dò OCR trên khung file đã chọn</button><span id="ocrPreviewMsg" class="small muted">Chưa dò thật: khung vàng trên hình chỉ là mẫu nhỏ đúng dòng chữ.</span></div>
-          <p class="small muted">OCR chỉ che dòng chữ đủ tin cậy, có giới hạn chiều cao/diện tích và mép mờ dần. Không dò thấy chữ thì không che cả dải để tránh làm mờ nhầm hình.</p>
+          <label class="sr">Cách che <select id="coverMode"><option value="none">Không che</option><option value="ocr_bbox">OCR tự dò chữ (chỉ che chỗ chữ)</option><option value="blur" selected>Làm mờ (blur)</option></select></label>
+          <section class="cover-section" data-cover-section="none" hidden>
+            <p class="small muted cover-note">Text gốc được giữ nguyên. Chọn Làm mờ hoặc OCR nếu cần che chữ cũ.</p>
+          </section>
+          <section class="cover-section" data-cover-section="blur">
+            <p class="small muted cover-note">Kéo trực tiếp vùng mờ trên khung xem trước; kéo góc/cạnh để đổi kích thước. Kéo hoặc chỉnh tọa độ sẽ tự chuyển sang Tùy chỉnh.</p>
+            <div class="grid">
+              <label>Vùng che <select id="coverRegion"><option value="bottom">Dưới cùng</option><option value="top">Trên cùng</option><option value="custom">Tùy chỉnh</option></select></label>
+              <p class="cover-coords" id="coverCoords" role="status">X 0% · Y 82% · Rộng 100% · Cao 18%</p>
+              <label>Tọa độ X (%) <span><input id="coverX" type="range" min="0" max="96" step="0.5" value="0"> <output id="coverXOut">0%</output></span></label>
+              <label>Tọa độ Y (%) <span><input id="coverY" type="range" min="0" max="96" step="0.5" value="82"> <output id="coverYOut">82%</output></span></label>
+              <label>Chiều rộng vùng (%) <span><input id="coverWidth" type="range" min="4" max="100" step="0.5" value="100"> <output id="coverWidthOut">100%</output></span></label>
+              <label>Chiều cao vùng (%) <span><input id="coverHeight" type="range" min="4" max="60" step="0.5" value="18"> <output id="coverHeightOut">18%</output></span></label>
+              <label>Độ mạnh blur <span><input id="coverBlur" type="range" min="1" max="50" value="20"> <output id="coverBlurOut">20</output></span></label>
+              <label>Độ đục vùng che <span><input id="coverOpacity" type="range" min="0" max="100" value="100"> <output id="coverOpacityOut">100%</output></span></label>
+            </div>
+          </section>
+          <section class="cover-section" data-cover-section="ocr_bbox" hidden>
+            <div class="grid">
+              <label>Độ mạnh làm mờ OCR <span><input id="coverStrength" type="range" min="0" max="100" value="60"> <output id="coverStrengthOut">60%</output></span></label>
+              <label>Độ nhạy OCR <span><input id="coverSensitivity" type="range" min="0" max="100" value="70"> <output id="coverSensitivityOut">70%</output></span></label>
+              <label>Đệm che OCR mỗi dòng <span><input id="coverPadding" type="range" min="0" max="200" value="100"> <output id="coverPaddingOut">100%</output></span></label>
+            </div>
+            <div class="inline"><button type="button" class="ghost" id="ocrPreviewBtn">Dò OCR trên khung file đã chọn</button><span id="ocrPreviewMsg" class="small muted">Chưa dò thật: khung vàng trên hình chỉ là mẫu nhỏ đúng dòng chữ.</span></div>
+            <p class="small muted">OCR chỉ che dòng chữ đủ tin cậy, có giới hạn chiều cao/diện tích và mép mờ dần. Không dò thấy chữ thì không che cả dải để tránh làm mờ nhầm hình.</p>
+          </section>
         </div>
         <div class="tabpanel" data-panel="aspect" hidden>
           <div class="grid aspectgrid">

@@ -56,7 +56,8 @@ function options() {
     sub_box: $('#subBox').checked, sub_box_opacity: Number($('#subBoxOpacity').value) / 100,
     sub_position: $('#subPosition').value, sub_margin_v: Number($('#subMarginV').value),
     cover_mode: $('#coverMode').value, cover_region: $('#coverRegion').value,
-    cover_y: Number($('#coverY').value), cover_height: Number($('#coverHeight').value),
+    cover_x: Number($('#coverX').value), cover_y: Number($('#coverY').value),
+    cover_width: Number($('#coverWidth').value), cover_height: Number($('#coverHeight').value),
     cover_opacity: Number($('#coverOpacity').value) / 100, cover_blur: Number($('#coverBlur').value),
     cover_strength: Number($('#coverStrength').value), cover_sensitivity: Number($('#coverSensitivity').value), cover_padding: Number($('#coverPadding').value),
     music_enabled: $('#musicEnabled').checked, music_id: window._musicId || null,
@@ -339,11 +340,102 @@ $('#testKey').addEventListener('click', async () => {
 });
 
 /* ---------- Xem trước style phụ đề + vùng che ---------- */
+const fmtPct = v => String(Math.round(Number(v) * 10) / 10).replace(/\.0$/, '');
+function effectiveCoverRect(o) {
+  if (o.cover_region === 'bottom') return {x:0, y:82, w:100, h:18};
+  if (o.cover_region === 'top') return {x:0, y:0, w:100, h:15};
+  const x = Math.max(0, Math.min(96, o.cover_x || 0));
+  const y = Math.max(0, Math.min(96, o.cover_y || 0));
+  return {x, y, w:Math.max(4, Math.min(100 - x, o.cover_width || 100)),
+          h:Math.max(4, Math.min(100 - y, o.cover_height || 18))};
+}
+function syncCoverSections(mode = $('#coverMode').value) {
+  document.querySelectorAll('[data-cover-section]').forEach(section => {
+    section.hidden = section.dataset.coverSection !== mode;
+  });
+  document.querySelectorAll('[data-cover]').forEach(button => {
+    const selected = button.dataset.cover === mode;
+    button.classList.toggle('sel', selected);
+    button.setAttribute('aria-pressed', String(selected));
+  });
+  const editing = mode === 'blur' && document.querySelector('.tab[data-tab="cover"]')?.classList.contains('active');
+  $('#coverPreview')?.classList.toggle('editable', Boolean(editing));
+}
+function setCoverRect(rect) {
+  const x = Math.max(0, Math.min(96, rect.x)), y = Math.max(0, Math.min(96, rect.y));
+  $('#coverRegion').value = 'custom';
+  $('#coverX').value = x; $('#coverY').value = y;
+  $('#coverWidth').value = Math.max(4, Math.min(100 - x, rect.w));
+  $('#coverHeight').value = Math.max(4, Math.min(100 - y, rect.h));
+  updatePreview();
+}
+function initCoverDrag() {
+  const cov = $('#coverPreview'), scene = $('#aspectScene');
+  if (!cov || !scene || cov.dataset.dragReady) return;
+  cov.dataset.dragReady = '1';
+  let drag = null;
+  cov.addEventListener('pointerdown', event => {
+    if ($('#coverMode').value !== 'blur') return;
+    event.preventDefault(); cov.focus();
+    const start = effectiveCoverRect(options());
+    drag = {handle:event.target.dataset?.coverHandle || 'move', start,
+            px:event.clientX, py:event.clientY, rect:scene.getBoundingClientRect()};
+    cov.setPointerCapture?.(event.pointerId);
+    cov.classList.add('dragging');
+  });
+  cov.addEventListener('pointermove', event => {
+    if (!drag) return;
+    const dx = (event.clientX - drag.px) / Math.max(1, drag.rect.width) * 100;
+    const dy = (event.clientY - drag.py) / Math.max(1, drag.rect.height) * 100;
+    const r = {...drag.start}, hnd = drag.handle;
+    if (hnd === 'move') { r.x += dx; r.y += dy; }
+    if (hnd.includes('e')) r.w += dx;
+    if (hnd.includes('s')) r.h += dy;
+    if (hnd.includes('w')) { r.x += dx; r.w -= dx; }
+    if (hnd.includes('n')) { r.y += dy; r.h -= dy; }
+    if (r.w < 4) { if (hnd.includes('w')) r.x -= 4 - r.w; r.w = 4; }
+    if (r.h < 4) { if (hnd.includes('n')) r.y -= 4 - r.h; r.h = 4; }
+    r.x = Math.max(0, Math.min(100 - r.w, r.x));
+    r.y = Math.max(0, Math.min(100 - r.h, r.y));
+    setCoverRect(r);
+  });
+  const stop = () => { drag = null; cov.classList.remove('dragging'); };
+  cov.addEventListener('pointerup', stop); cov.addEventListener('pointercancel', stop);
+  cov.addEventListener('keydown', event => {
+    if (!event.key.startsWith('Arrow')) return;
+    event.preventDefault();
+    const step = event.altKey ? 0.5 : 1, r = effectiveCoverRect(options());
+    if (event.shiftKey) {
+      if (event.key === 'ArrowLeft') r.w -= step;
+      if (event.key === 'ArrowRight') r.w += step;
+      if (event.key === 'ArrowUp') r.h -= step;
+      if (event.key === 'ArrowDown') r.h += step;
+    } else {
+      if (event.key === 'ArrowLeft') r.x -= step;
+      if (event.key === 'ArrowRight') r.x += step;
+      if (event.key === 'ArrowUp') r.y -= step;
+      if (event.key === 'ArrowDown') r.y += step;
+    }
+    setCoverRect(r);
+  });
+  $('#coverRegion').addEventListener('change', () => {
+    const region = $('#coverRegion').value;
+    if (region === 'bottom') Object.assign($('#coverX'), {value:0});
+    if (region !== 'custom') {
+      const r = effectiveCoverRect({...options(), cover_region:region});
+      $('#coverX').value = r.x; $('#coverY').value = r.y;
+      $('#coverWidth').value = r.w; $('#coverHeight').value = r.h;
+    }
+    updatePreview();
+  });
+  ['coverX','coverY','coverWidth','coverHeight'].forEach(id =>
+    $('#'+id).addEventListener('input', () => { $('#coverRegion').value = 'custom'; }));
+}
 function updatePreview() {
   const pairs = [['subSize','subSizeOut',''],['subOutline','subOutlineOut',''],['subMarginV','subMarginVOut',''],
     ['subWeight','subWeightOut',''],['subShadow','subShadowOut',''],
     ['subLetterSpacing','subLetterSpacingOut',''],['subLineSpacing','subLineSpacingOut',''],
-    ['subBoxOpacity','subBoxOpacityOut','%'],['coverY','coverYOut','%'],['coverHeight','coverHeightOut','%'],
+    ['subBoxOpacity','subBoxOpacityOut','%'],['coverX','coverXOut','%'],['coverY','coverYOut','%'],['coverWidth','coverWidthOut','%'],['coverHeight','coverHeightOut','%'],
     ['coverOpacity','coverOpacityOut','%'],['coverBlur','coverBlurOut',''],
     ['coverStrength','coverStrengthOut','%'],['coverSensitivity','coverSensitivityOut','%'],['coverPadding','coverPaddingOut','%'],
     ['aspectOffsetX','aspectOffsetXOut',''],['aspectOffsetY','aspectOffsetYOut','']];
@@ -364,15 +456,17 @@ function updatePreview() {
   box.style.alignItems = o.sub_position === 'top' ? 'flex-start' : 'flex-end';
   txt.style.margin = '0';
   const cov = $('#coverPreview');
-  let y = o.cover_y, h = o.cover_height;
-  if (o.cover_region === 'bottom') { y = 82; h = 18; }
-  if (o.cover_region === 'top') { y = 0; h = 15; }
+  const rect = effectiveCoverRect(o);
   // OCR must never preview as a full-width band: only its text boxes show.
   cov.style.display = o.cover_mode === 'blur' ? 'block' : 'none';
-  cov.style.top = y + '%'; cov.style.height = Math.min(h, 100 - y) + '%';
-  cov.style.background = 'rgba(255,255,255,.25)';
-  cov.style.border = 'none';
+  cov.style.left = rect.x + '%'; cov.style.top = rect.y + '%';
+  cov.style.width = rect.w + '%'; cov.style.height = rect.h + '%';
+  cov.style.opacity = String(Math.max(.15, o.cover_opacity));
   cov.style.backdropFilter = o.cover_mode === 'blur' ? `blur(${Math.min(o.cover_blur, 24)}px)` : 'none';
+  const coordText = `X ${fmtPct(rect.x)}% · Y ${fmtPct(rect.y)}% · Rộng ${fmtPct(rect.w)}% · Cao ${fmtPct(rect.h)}%`;
+  $('#coverCoords').textContent = coordText;
+  cov.setAttribute('aria-valuetext', coordText);
+  syncCoverSections(o.cover_mode);
   const previewItem = selectedFiles.find(x => x.selected);
   const previewKey = previewItem ? previewItem.file.name + ':' + previewItem.file.size : '';
   if (window._ocrPreviewSensitivity !== undefined &&
@@ -404,7 +498,7 @@ function updatePreview() {
   const aw=$('#aspectWarning'); if(aw){aw.hidden=!(o.aspect_mode==='fit'&&bars>0.35); aw.textContent=aw.hidden?'':`Cảnh báo: Vừa khung tạo khoảng ${Math.round(bars*100)}% viền đen. Nên chọn Lấp đầy/cắt hoặc Nền mờ.`;}
   $('#aspectPreviewLabel').textContent=o.aspect_ratio==='original'?`Khung nguồn ${previewItem?.width ? previewItem.width+'×'+previewItem.height : 'mẫu 16:9'} — chỉnh ở các tab dưới, xem trước đổi ngay.`:`Xem trước ${o.aspect_ratio} · ${modes[o.aspect_mode]} · lệch ${o.aspect_offset_x}/${o.aspect_offset_y}`;
   $('#previewState').textContent='Đang xem: tỉ lệ '+(o.aspect_ratio==='original'?'gốc':o.aspect_ratio+' '+modes[o.aspect_mode])+'; che text gốc = '+names[o.cover_mode];
-  $('#configSummary').textContent=`Tỉ lệ: ${o.aspect_ratio==='original'?'gốc':o.aspect_ratio+' ('+modes[o.aspect_mode]+', lệch '+o.aspect_offset_x+'/'+o.aspect_offset_y+')'}. Phụ đề: ${o.sub_font} ${o.sub_size}px, đậm ${o.sub_weight}${o.sub_italic?', nghiêng':''}${o.sub_underline?', gạch chân':''}, bóng ${o.sub_shadow}, giãn chữ ${o.sub_letter_spacing}, giãn dòng ${o.sub_line_spacing}, chữ ${o.sub_color.toUpperCase()}, viền ${o.sub_outline_color.toUpperCase()} ${o.sub_outline}px, ${o.sub_box?'có hộp nền':'không hộp nền'}, ${o.sub_position==='top'?'trên':'dưới'}. Che text gốc: ${names[o.cover_mode]}${o.cover_mode==='ocr_bbox'?' (độ nhạy '+o.cover_sensitivity+'%)':''}.`;
+  $('#configSummary').textContent=`Tỉ lệ: ${o.aspect_ratio==='original'?'gốc':o.aspect_ratio+' ('+modes[o.aspect_mode]+', lệch '+o.aspect_offset_x+'/'+o.aspect_offset_y+')'}. Phụ đề: ${o.sub_font} ${o.sub_size}px, đậm ${o.sub_weight}${o.sub_italic?', nghiêng':''}${o.sub_underline?', gạch chân':''}, bóng ${o.sub_shadow}, giãn chữ ${o.sub_letter_spacing}, giãn dòng ${o.sub_line_spacing}, chữ ${o.sub_color.toUpperCase()}, viền ${o.sub_outline_color.toUpperCase()} ${o.sub_outline}px, ${o.sub_box?'có hộp nền':'không hộp nền'}, ${o.sub_position==='top'?'trên':'dưới'}. Che text gốc: ${names[o.cover_mode]}${o.cover_mode==='blur'?' ('+coordText+')':o.cover_mode==='ocr_bbox'?' (độ nhạy '+o.cover_sensitivity+'%, đệm '+o.cover_padding+'%)':''}.`;
 }
 const OCR_SAMPLE_BOXES = [
   {x:.18,y:.06,w:.64,h:.055,score:.82},
@@ -457,7 +551,7 @@ async function previewOcrBoxes() {
 }
 $('#ocrPreviewBtn')?.addEventListener('click', previewOcrBoxes);
 document.querySelectorAll('.stylebox input, .stylebox select').forEach(el => el.addEventListener('input', updatePreview));
-updatePreview();
+initCoverDrag(); updatePreview();
 
 let lastJobs=[];
 const _poll=poll;
@@ -465,16 +559,16 @@ $('#clearDone').addEventListener('click',async()=>{for(const jb of lastJobs.filt
 $('#clearAll').addEventListener('click',async()=>{if(!confirm('Xóa tất cả mục không đang chạy khỏi hàng đợi?'))return;for(const jb of lastJobs.filter(x=>x.status!=='running'))await api(`/api/jobs/${jb.id}`,{method:'DELETE'}).catch(()=>{});lastKey='';poll();});
 init();
 
-function syncCoverCards(){document.querySelectorAll('[data-cover]').forEach(b=>b.classList.toggle('sel',b.dataset.cover===$('#coverMode').value));}
+function syncCoverCards(){syncCoverSections();}
 document.addEventListener('click',e=>{const b=e.target.closest('[data-cover]');if(b){$('#coverMode').value=b.dataset.cover;syncCoverCards();updatePreview();}});
 $('#coverMode').addEventListener('change',syncCoverCards); syncCoverCards();
 $('#sampleText').addEventListener('input',()=>{$('#subPreviewText').textContent=$('#sampleText').value||' ';});
 const PRESETS={old:{subSize:16,subColor:'#ffffff',subOutline:1.5,subBold:false,subBox:false,coverMode:'none'},
 yellow:{subSize:26,subColor:'#ffe600',subOutline:2.5,subBold:true,subBox:false,coverMode:'none'},
 box:{subSize:24,subColor:'#ffffff',subOutline:0,subBold:true,subBox:true,subBoxOpacity:65,coverMode:'none'},
-blur:{subSize:24,subBold:true,coverMode:'blur',coverRegion:'bottom',coverHeight:18},
+blur:{subSize:24,subBold:true,coverMode:'blur',coverRegion:'bottom',coverX:0,coverY:82,coverWidth:100,coverHeight:18},
 ocr:{subSize:24,subBold:true,coverMode:'ocr_bbox',coverSensitivity:70},
-reset:{sampleText:'Đây là phụ đề mới sau khi dịch',subFont:'Arial',subSize:24,subColor:'#ffffff',subPosition:'bottom',subOutlineColor:'#000000',subOutline:2,subMarginV:30,subBold:true,subItalic:false,subUnderline:false,subWeight:700,subShadow:2,subShadowColor:'#000000',subLetterSpacing:0,subLineSpacing:1.15,subBox:false,subBoxOpacity:60,coverMode:'blur',coverRegion:'bottom',coverStrength:60,coverSensitivity:70,coverPadding:100,coverY:82,coverHeight:18,coverBlur:20,coverOpacity:100,aspectRatio:'original',aspectMode:'blur_pad',aspectOffsetX:0,aspectOffsetY:0,safeZoneToggle:false}};
+reset:{sampleText:'Đây là phụ đề mới sau khi dịch',subFont:'Arial',subSize:24,subColor:'#ffffff',subPosition:'bottom',subOutlineColor:'#000000',subOutline:2,subMarginV:30,subBold:true,subItalic:false,subUnderline:false,subWeight:700,subShadow:2,subShadowColor:'#000000',subLetterSpacing:0,subLineSpacing:1.15,subBox:false,subBoxOpacity:60,coverMode:'blur',coverRegion:'bottom',coverStrength:60,coverSensitivity:70,coverPadding:100,coverX:0,coverY:82,coverWidth:100,coverHeight:18,coverBlur:20,coverOpacity:100,aspectRatio:'original',aspectMode:'blur_pad',aspectOffsetX:0,aspectOffsetY:0,safeZoneToggle:false}};
 document.addEventListener('click',e=>{const sw=e.target.closest('[data-color-target]');if(sw){const el=$('#'+sw.dataset.colorTarget);if(el){el.value=sw.dataset.colorValue;updatePreview();}return;}
  const b=e.target.closest('[data-preset]');if(!b)return;const pr=PRESETS[b.dataset.preset];
  Object.entries(pr).forEach(([k,v])=>{const el=$('#'+k);if(!el)return;if(el.type==='checkbox')el.checked=v;else el.value=v;});
