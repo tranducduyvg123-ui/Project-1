@@ -302,3 +302,34 @@ main{width:100%;max-width:none;margin:0;padding:16px 20px 32px;box-sizing:border
 .jobmeta b{color:var(--ink);font-weight:650}
 .job .acts{flex-wrap:wrap;justify-content:flex-end}
 @media(max-width:760px){.jobhead{flex-direction:column}.jobthumb{width:100%;max-height:180px}.job .top{flex-direction:column}.job .acts{justify-content:flex-start}}
+
+/* Queue polish: compact hierarchy, technical log behind toggle */
+main{padding-bottom:18px}.layout{gap:12px}
+.queuepanel,.topup{padding:12px}.queuepanel h2,.topup h2{font-size:15px;margin:0 0 8px}
+.qhead{gap:8px}.pill{padding:1px 8px;font-size:11.5px;color:var(--muted)}.pill.bad{color:#fca5a5;border-color:#7f1d1d}
+.qfilters{gap:5px;margin-top:7px}.qtools{gap:5px;margin:6px 0 2px}
+.qfilters button,.qtools button{padding:4px 8px;font-size:12px;border-radius:8px}
+.job{padding:10px 12px;margin:8px 0;border-radius:12px}
+.jobhead{gap:10px}.jobthumb{width:96px;border-radius:8px}
+.job .title{font-size:15px;line-height:1.35}
+.jobstatus{gap:7px;margin-top:4px}.badge{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;font-size:12px;line-height:1.35;white-space:nowrap}
+.badge::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
+.progressnum{font-size:15px}.jobstatus .small{font-size:12.5px}
+.job .acts{gap:5px}.job .acts button{padding:4px 8px;font-size:12px;border-radius:8px}
+.track{margin:8px 0 3px}.track div{height:5px}.labels{font-size:11.5px;line-height:1.3}
+.pbar{height:6px;margin-top:6px}.pbar.big{height:8px}
+.jobmeta{gap:4px 10px;margin:6px 0 0;font-size:12px}
+.outs{margin-top:6px}.empty{padding:22px 10px}
+.joblog{margin-top:7px;border-top:1px solid rgba(255,255,255,.06);padding-top:6px}
+.joblog>summary,.techdetails>summary{font-size:12.5px;line-height:1.35}
+.logpanel{max-height:132px;padding:8px 9px;border-radius:9px;font-size:12px;line-height:1.45}
+.techdetails{margin-top:6px}.techdetails>summary{color:#8ea3b8}
+.techlog{max-height:104px;opacity:.86;word-break:break-all}
+.dash{grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+.dash span{padding:7px 8px;border-radius:9px;font-size:11.5px;line-height:1.25;white-space:nowrap}
+.dash b{font-size:19px;line-height:1.15;margin-top:1px}
+.topup-title{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;margin:10px 0 7px;font-weight:700;line-height:1.35;overflow-wrap:anywhere}
+.topup-status{margin:7px 0 0;line-height:1.45}.topup-empty{margin:10px 0 6px}
+.topup .jobmeta{margin-top:7px}.activity{margin-top:9px;border-top:1px solid rgba(255,255,255,.06);padding-top:7px}
+.activity>summary{font-size:12.5px}#activityLog{max-height:92px;margin-top:6px;padding:8px 9px;border-radius:9px;font-size:11.5px;line-height:1.45;overflow:auto}
+@media(max-width:760px){.jobthumb{width:100%;max-height:150px}.dash{grid-template-columns:repeat(2,minmax(0,1fr))}.logpanel{max-height:118px}}

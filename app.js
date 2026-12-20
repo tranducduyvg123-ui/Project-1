@@ -174,6 +174,16 @@ function logClass(line){
   if(/hoàn thành|đã lưu|đã dùng/i.test(line))return 'ok';
   return 'info';
 }
+function isTechnicalLog(line){
+  const text=String(line||'');
+  return /Lệnh FFmpeg|filter_complex|\[0:v\]|\[vsrc\]|\[cmainocr\]|geq=|overlay=|boxblur=|STARTPTS|scale=[^ ]+flags=/i.test(text)||text.length>360;
+}
+function splitLogs(log){
+  const normal=[],technical=[];
+  (log||[]).forEach(line=>(isTechnicalLog(line)?technical:normal).push(line));
+  return {normal,technical};
+}
+function logLinesHtml(lines){return lines.map(line=>`<span class="logline ${logClass(line)}">${esc(line)}</span>`).join('');}
 function fmtClock(sec){if(sec==null||!isFinite(sec))return '—';sec=Math.max(0,Math.round(sec));const h=Math.floor(sec/3600),m=Math.floor(sec%3600/60),x=sec%60;return h?`${h}:${String(m).padStart(2,'0')}:${String(x).padStart(2,'0')}`:`${m}:${String(x).padStart(2,'0')}`;}
 function elapsed(j){if(!j.started_at)return null;return ((j.finished_at||Date.now()/1000)-j.started_at);}
 function jobMeta(j){const m=j.meta||{},o=j.options||{};const bits=[];
@@ -204,7 +214,7 @@ function card(j) {
     ${jobMeta(j)}
     ${j.error ? `<p class="small bad">${esc(j.error)}</p>` : ''}
     ${outs ? `<div class="outs">${outs}</div>` : ''}
-    <details data-id="${j.id}"${open.has(j.id) ? ' open' : ''}><summary>Nhật ký</summary><pre class="logpanel">${j.log.map(line=>`<span class="logline ${logClass(line)}">${esc(line)}</span>`).join('')}</pre></details>
+    ${(()=>{const logs=splitLogs(j.log);return `<details class="joblog" data-id="${j.id}"${open.has(j.id) ? ' open' : ''}><summary>Nhật ký <span class="muted">· ${logs.normal.length} dòng</span></summary><pre class="logpanel">${logLinesHtml(logs.normal)||'<span class="logline">Chưa có nhật ký.</span>'}</pre>${logs.technical.length?`<details class="techdetails" data-id="${j.id}:tech"${open.has(j.id+':tech')?' open':''}><summary>Chi tiết kỹ thuật · lệnh FFmpeg</summary><pre class="logpanel techlog">${logLinesHtml(logs.technical)}</pre></details>`:''}</details>`;})()}
     </div></div>
   </article>`;
 }
@@ -222,10 +232,10 @@ async function poll() {
   if (keepScroll) return;
   $('#queuePills').innerHTML=`<span class="pill">Tổng ${jobs.length}</span><span class="pill">Đang chạy ${c('running')}</span><span class="pill">Đang chờ ${c('queued')}</span><span class="pill">Xong ${c('done')}</span>${c('error')?`<span class="pill bad">Lỗi ${c('error')}</span>`:''}`;
   const run=jobs.find(j=>j.status==='running');
-  $('#topupBody').innerHTML=`<div class="dash"><span>Chờ<b>${c('queued')}</b></span><span>Đang chạy<b>${c('running')}</b></span><span>Hoàn thành<b>${c('done')}</b></span><span>Lỗi<b>${c('error')}</b></span></div>`+
-   (run?`<p><strong>${esc(run.title)}</strong></p><div class="pbar big"><div class="pfill" style="width:${run.progress||0}%"></div></div><p class="small">${STEP[run.step]||'Đang xử lý'}: <b>${Math.round(run.stage_progress||0)}%</b> · Tổng: <b>${Math.round(run.progress||0)}%</b>${run.detail?`<br>${esc(run.detail.current??'')}/${esc(run.detail.total??'')} ${esc(run.detail.label||'')}`:''}${run.eta_seconds!=null?`<br>Còn khoảng ${fmtEta(run.eta_seconds)}`:''}<br>Đã chạy ${fmtClock(elapsed(run))}</p>${jobMeta(run)}`:'<p class="small muted">Chưa có tác vụ đang chạy. Cấu hình hiện tại sẽ áp dụng cho tác vụ mới.</p>')+
-   `<p class="small muted">${esc($('#taskSummary').textContent||'')} ${esc($('#providerLine').textContent||'')}</p>`;
-  const logs=(run?run.log.slice(-4):jobs.flatMap(j=>j.log.slice(-1))).map(x=>esc(x));
+  $('#topupBody').innerHTML=`<div class="dash"><span>Chờ<b>${c('queued')}</b></span><span>Đang chạy<b>${c('running')}</b></span><span>Xong<b>${c('done')}</b></span><span>Lỗi<b>${c('error')}</b></span></div>`+
+   (run?`<p class="topup-title" title="${esc(run.title)}">${esc(run.title)}</p><div class="pbar big"><div class="pfill" style="width:${run.progress||0}%"></div></div><p class="small topup-status"><b>${STEP[run.step]||'Đang xử lý'} ${Math.round(run.stage_progress||0)}%</b> · Tổng <b>${Math.round(run.progress||0)}%</b>${run.detail?` · ${esc(run.detail.current??'')}/${esc(run.detail.total??'')} ${esc(run.detail.label||'')}`:''}<br>Đã chạy ${fmtClock(elapsed(run))}${run.eta_seconds!=null?` · còn khoảng ${fmtEta(run.eta_seconds)}`:''}</p>${jobMeta(run)}`:`<p class="small muted topup-empty">Chưa có tác vụ đang chạy.</p><p class="small muted">${esc($('#taskSummary').textContent||'')} ${esc($('#providerLine').textContent||'')}</p>`);
+  const activity=(run?splitLogs(run.log).normal.slice(-3):jobs.flatMap(j=>splitLogs(j.log).normal.slice(-1)).slice(-3));
+  const logs=[...new Set(activity)].map(x=>esc(x));
   $('#activityLog').innerHTML=logs.length?logs.join('<br>'):'Chưa có hoạt động.';
   const shown = queueFilter==='all' ? jobs : jobs.filter(j=>j.status===queueFilter);
   $('#jobs').innerHTML = shown.length ? shown.map(card).join('') : jobs.length ? '<div class="empty"><strong>Không có mục nào ở bộ lọc này</strong></div>' : '<div class="empty"><strong>Hàng đợi đang trống</strong><p>Dán link hoặc chọn file, chọn ngôn ngữ rồi thêm vào hàng đợi.</p></div>'; document.querySelectorAll('.logpanel').forEach(el=>el.scrollTop=el.scrollHeight);
