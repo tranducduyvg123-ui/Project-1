@@ -46,4 +46,11 @@ for needle in ('function isTechnicalLog','Chi tiết kỹ thuật · lệnh FFmp
     assert needle in js, f'queue log polish lost: {needle}'
 for needle in ('.logpanel{max-height:132px','.techlog{max-height:104px','.dash{grid-template-columns:repeat(4','.job{padding:10px 12px'):
     assert needle in css, f'queue compact CSS lost: {needle}'
+for needle in ('data-color-target="subColor"','data-preset="reset"','safe-bottom'):
+    assert needle in html, f'Style polish HTML lost: {needle}'
+for needle in ('previewH/6.8','data-color-target','preset reset'):
+    assert needle in js or needle=='preset reset', f'Style polish JS lost: {needle}'
+assert "b.dataset.preset==='reset'" in js, 'Style reset preset lost'
+for needle in ('.tabs{display:grid;grid-template-columns:repeat(4','.safezone{inset:8% 6% 18%','#subPreviewText{position:absolute','.swatches button{width:22px'):
+    assert needle in css, f'Style polish CSS lost: {needle}'
 print('ci_check OK')

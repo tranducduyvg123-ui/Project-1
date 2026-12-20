@@ -342,7 +342,7 @@ function updatePreview() {
     ['aspectOffsetX','aspectOffsetXOut',''],['aspectOffsetY','aspectOffsetYOut','']];
   pairs.forEach(([i,o,s]) => { $('#'+o).textContent = $('#'+i).value + s; });
   const txt = $('#subPreviewText'), o = options();
-  txt.style.fontFamily = o.sub_font; txt.style.maxWidth='92%'; txt.style.overflowWrap='anywhere'; txt.style.textAlign='center'; txt.style.boxSizing='border-box';
+  txt.style.fontFamily = o.sub_font; txt.style.maxWidth='88%'; txt.style.overflowWrap='break-word'; txt.style.textAlign='center'; txt.style.boxSizing='border-box';
   txt.style.color = o.sub_color; txt.style.fontWeight = o.sub_bold ? '700' : '400';
   txt.style.webkitTextStroke = o.sub_outline ? `${Math.max(1, o.sub_outline / 2)}px ${o.sub_outline_color}` : '0';
   txt.style.background = o.sub_box ? `rgba(0,0,0,${o.sub_box_opacity})` : 'transparent';
@@ -350,7 +350,7 @@ function updatePreview() {
   const box = $('#subPreview');
   if (txt.parentElement !== box) box.append(txt); // burned subtitle uses final canvas, not cropped source scene
   box.style.alignItems = o.sub_position === 'top' ? 'flex-start' : 'flex-end';
-  txt.style.margin = `${Math.min(o.sub_margin_v, 80)}px 0`;
+  txt.style.margin = '0';
   const cov = $('#coverPreview');
   let y = o.cover_y, h = o.cover_height;
   if (o.cover_region === 'bottom') { y = 82; h = 18; }
@@ -374,7 +374,12 @@ function updatePreview() {
   const ratios={'9:16':9/16,'16:9':16/9,'1:1':1,'4:5':4/5};
   const modes={fit:'Vừa khung',fill:'Lấp đầy/cắt',blur_pad:'Nền mờ'};
   const sr=(previewItem?.width && previewItem?.height) ? previewItem.width/previewItem.height : 16/9, tr=o.aspect_ratio==='original' ? sr : (ratios[o.aspect_ratio]||sr);
-  box.style.aspectRatio=String(tr); box.style.width=`min(100%, calc(52vh * ${tr}))`; box.style.marginInline='auto'; txt.style.fontSize=Math.max(10,o.sub_size*(box.clientWidth||384)/288)+'px';
+  box.style.aspectRatio=String(tr); box.style.width=`min(100%, calc(44vh * ${tr}))`; box.style.marginInline='auto';
+  const previewW=box.clientWidth||384, previewH=box.clientHeight||previewW/tr;
+  txt.style.fontSize=Math.max(10,Math.min(o.sub_size*previewW/288,previewH/6.8,34))+'px';
+  const safeMargin=Math.max(6,Math.min(o.sub_margin_v*previewH/540,previewH*.16));
+  txt.style.top=o.sub_position==='top'?safeMargin+'px':'auto';
+  txt.style.bottom=o.sub_position==='top'?'auto':safeMargin+'px';
   const scene=$('#aspectScene'), bg=$('#aspectBg');
   let sw,sh;
   if(o.aspect_ratio==='original'||o.aspect_mode==='fill'){ if(sr>tr){sh=100;sw=100*sr/tr;}else{sw=100;sh=100*tr/sr;} }
@@ -454,12 +459,17 @@ const PRESETS={old:{subSize:16,subColor:'#ffffff',subOutline:1.5,subBold:false,s
 yellow:{subSize:26,subColor:'#ffe600',subOutline:2.5,subBold:true,subBox:false,coverMode:'none'},
 box:{subSize:24,subColor:'#ffffff',subOutline:0,subBold:true,subBox:true,subBoxOpacity:65,coverMode:'none'},
 blur:{subSize:24,subBold:true,coverMode:'blur',coverRegion:'bottom',coverHeight:18},
-ocr:{subSize:24,subBold:true,coverMode:'ocr_bbox',coverSensitivity:70}};
-document.addEventListener('click',e=>{const b=e.target.closest('[data-preset]');if(!b)return;const pr=PRESETS[b.dataset.preset];
+ocr:{subSize:24,subBold:true,coverMode:'ocr_bbox',coverSensitivity:70},
+reset:{sampleText:'Đây là phụ đề mới sau khi dịch',subFont:'Arial',subSize:24,subColor:'#ffffff',subPosition:'bottom',subOutlineColor:'#000000',subOutline:2,subMarginV:30,subBold:true,subBox:false,subBoxOpacity:60,coverMode:'blur',coverRegion:'bottom',coverStrength:60,coverSensitivity:70,coverPadding:100,coverY:82,coverHeight:18,coverBlur:20,coverOpacity:100,aspectRatio:'original',aspectMode:'blur_pad',aspectOffsetX:0,aspectOffsetY:0,safeZoneToggle:false}};
+document.addEventListener('click',e=>{const sw=e.target.closest('[data-color-target]');if(sw){const el=$('#'+sw.dataset.colorTarget);if(el){el.value=sw.dataset.colorValue;updatePreview();}return;}
+ const b=e.target.closest('[data-preset]');if(!b)return;const pr=PRESETS[b.dataset.preset];
  Object.entries(pr).forEach(([k,v])=>{const el=$('#'+k);if(!el)return;if(el.type==='checkbox')el.checked=v;else el.value=v;});
+ if(b.dataset.preset==='reset'){$('#subPreviewText').textContent=$('#sampleText').value;$('#safeZone').hidden=true;}
+ document.querySelectorAll('[data-preset]').forEach(x=>{const on=x===b;x.classList.toggle('sel',on);x.setAttribute('aria-pressed',on);});
  syncCoverCards();updatePreview();
- const tab=pr.coverMode==='none'?'sub':'cover';
+ const tab=b.dataset.preset==='reset'?'sub':(pr.coverMode==='none'?'sub':'cover');
  document.querySelector(`.tab[data-tab="${tab}"]`).click();});
+document.querySelectorAll('.stylebox input,.stylebox select').forEach(el=>el.addEventListener('input',()=>document.querySelectorAll('[data-preset].sel').forEach(x=>{x.classList.remove('sel');x.setAttribute('aria-pressed','false');})));
 /* Tabs gọn cho hộp Phụ đề & che text gốc */
 document.querySelectorAll('.tab[data-tab]').forEach(btn => btn.addEventListener('click', () => {
   document.querySelectorAll('.tab[data-tab]').forEach(b => {

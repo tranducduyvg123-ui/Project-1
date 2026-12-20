@@ -95,7 +95,7 @@
           <div id="coverPreview"></div>
           <div id="ocrBoxes" hidden aria-label="Khung OCR xem trước"></div>
           <span id="subPreviewText">Đây là phụ đề mới sau khi dịch</span></div>
-          <div class="safezone" id="safeZone" hidden><span>Vùng an toàn Shorts/Reels/TikTok</span></div></div>
+          <div class="safezone" id="safeZone" hidden><span>Vùng an toàn</span><i class="safe-bottom">Chừa nút &amp; caption</i></div></div>
           <p class="small muted center" id="aspectPreviewLabel">Khung mẫu 16:9 — chỉnh ở các tab dưới, xem trước đổi ngay.</p>
           <p id="previewState" class="small previewstate" role="status"></p></div>
         <div class="stylecontrols"><div class="tabs" role="tablist" aria-label="Phụ đề và che text gốc">
@@ -109,11 +109,11 @@
           <div class="grid">
             <label>Font chữ <select id="subFont"><option>Arial</option><option>DejaVu Sans</option><option>Tahoma</option><option>Verdana</option></select></label>
             <label>Cỡ chữ <span><input id="subSize" type="range" min="12" max="48" value="24"> <output id="subSizeOut">24</output></span></label>
-            <label>Màu chữ <input id="subColor" type="color" value="#ffffff"></label>
+            <label>Màu chữ <span class="colorrow"><input id="subColor" type="color" value="#ffffff"><span class="swatches" aria-label="Màu chữ nhanh"><button type="button" data-color-target="subColor" data-color-value="#ffffff" style="--sw:#ffffff" aria-label="Chữ trắng"></button><button type="button" data-color-target="subColor" data-color-value="#ffe600" style="--sw:#ffe600" aria-label="Chữ vàng"></button><button type="button" data-color-target="subColor" data-color-value="#7dd3fc" style="--sw:#7dd3fc" aria-label="Chữ xanh nhạt"></button><button type="button" data-color-target="subColor" data-color-value="#fda4af" style="--sw:#fda4af" aria-label="Chữ hồng nhạt"></button></span></span></label>
             <label>Vị trí <select id="subPosition"><option value="bottom">Dưới</option><option value="top">Trên</option></select></label>
           </div>
           <details class="advanced"><summary>Nâng cao</summary><div class="grid">
-            <label>Màu viền <input id="subOutlineColor" type="color" value="#000000"></label>
+            <label>Màu viền <span class="colorrow"><input id="subOutlineColor" type="color" value="#000000"><span class="swatches" aria-label="Màu viền nhanh"><button type="button" data-color-target="subOutlineColor" data-color-value="#000000" style="--sw:#000000" aria-label="Viền đen"></button><button type="button" data-color-target="subOutlineColor" data-color-value="#ffffff" style="--sw:#ffffff" aria-label="Viền trắng"></button><button type="button" data-color-target="subOutlineColor" data-color-value="#7c2d12" style="--sw:#7c2d12" aria-label="Viền nâu"></button><button type="button" data-color-target="subOutlineColor" data-color-value="#1e3a8a" style="--sw:#1e3a8a" aria-label="Viền xanh đậm"></button></span></span></label>
             <label>Độ dày viền <span><input id="subOutline" type="range" min="0" max="6" value="2"> <output id="subOutlineOut">2</output></span></label>
             <label>Khoảng cách mép <span><input id="subMarginV" type="range" min="0" max="200" value="30"> <output id="subMarginVOut">30</output></span></label>
             <label class="check"><input id="subBold" type="checkbox" checked> Chữ đậm</label>
@@ -161,6 +161,7 @@
             <button type="button" class="ghost" data-preset="box">Hộp nền đen</button>
             <button type="button" class="ghost" data-preset="blur">Che mờ đáy + phụ đề</button>
             <button type="button" class="ghost" data-preset="ocr">OCR tự dò bbox</button>
+            <button type="button" class="ghost preset-reset" data-preset="reset">Đặt lại mặc định</button>
           </div>
           <div class="summarybox"><strong>Cấu hình sẽ áp dụng cho tác vụ mới</strong><p id="configSummary" class="small"></p></div>
         </div></div></div>
