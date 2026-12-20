@@ -373,6 +373,37 @@ def retry(jid: str):
     return {'ok': True}
 
 
+@app.post('/api/jobs/{jid}/pause')
+def pause_job(jid: str):
+    return _job_action(jid, True)
+@app.post('/api/jobs/{jid}/resume')
+def resume_job(jid: str):
+    return _job_action(jid, False)
+def _job_action(jid, paused):
+    if not jobs.store.get(jid): raise HTTPException(404)
+    try: jobs.store.set_paused(jid, paused)
+    except ValueError as e: raise HTTPException(409, str(e))
+    return {'ok': True, 'paused': paused}
+@app.post('/api/jobs/{jid}/cancel')
+def cancel_job(jid: str):
+    if not jobs.store.get(jid): raise HTTPException(404)
+    try: jobs.store.request_cancel(jid)
+    except ValueError as e: raise HTTPException(409, str(e))
+    return {'ok': True}
+@app.get('/api/jobs/{jid}/thumbnail')
+def job_thumbnail(jid: str):
+    j=jobs.store.get(jid)
+    if not j: raise HTTPException(404)
+    d=jobs.store.dir(jid); thumb=d/'thumb.jpg'
+    if not thumb.is_file():
+        src=None
+        for o in j.get('outputs') or []:
+            if Path(o.get('path','')).is_file(): src=Path(o['path']); break
+        if src is None and j.get('file') and (d/j['file']).is_file(): src=d/j['file']
+        if src is None: raise HTTPException(404,'Chưa có thumbnail.')
+        r=subprocess.run(['ffmpeg','-y','-v','error','-ss','1','-i',str(src),'-frames:v','1','-vf','scale=320:-2',str(thumb)],capture_output=True,timeout=30)
+        if r.returncode or not thumb.is_file(): raise HTTPException(404,'Không tạo được thumbnail.')
+    return FileResponse(thumb, media_type='image/jpeg')
 @app.delete('/api/jobs/{jid}')
 def delete(jid: str):
     j = jobs.store.get(jid)

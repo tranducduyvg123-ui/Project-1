@@ -2500,14 +2500,14 @@ def _run_ffmpeg_progress(cmd, cwd, dur, progress=None, log=None, encoder='ffmpeg
                 best_frame=max(best_frame,frame); best_sec=max(best_sec,sec); last_advance=now
                 if progress and (best_sec-last_reported>=0.25 or best_sec>=dur):
                     last_reported=best_sec; last_heartbeat=now
-                    progress(min(1,best_sec/dur),round(min(best_sec,dur),1),round(dur,1),'giây video đã xuất')
+                    progress(min(1,best_sec/dur),round(min(best_sec,dur),1),round(dur,1),f"giây · {encoder} · {stats.get('fps','?')} fps · {stats.get('speed','?')} · khung {max(0,best_frame)}")
                 if log and now-last_log>=15:
                     last_log=now; logged_advance=True
                     log(f"Đang xuất ({encoder}): {stats.get('fps','?')} fps, tốc độ {stats.get('speed','?')}, khung {best_frame}, {min(best_sec,dur):.1f}/{dur:.1f} giây.")
         if progress and now-last_heartbeat>=5:
             last_heartbeat=now
             sec=max(0.0,best_sec)
-            progress(min(1,sec/dur),round(min(sec,dur),1),round(dur,1),'giây video đã xuất')
+            progress(min(1,sec/dur),round(min(sec,dur),1),round(dur,1),f"giây · {encoder} · {stats.get('fps','?')} fps · {stats.get('speed','?')} · khung {max(0,best_frame)}")
         if proc.poll() is None and now-last_advance>=stall_timeout:
             if log:
                 log(f"Xuất bằng {encoder} đứng ở khung {max(0,best_frame)}, {max(0,best_sec):.1f}/{dur:.1f} giây quá {stall_timeout:.0f} giây; dừng FFmpeg để chuyển encoder dự phòng.")

@@ -40,7 +40,7 @@ class Store:
         jid = uuid.uuid4().hex[:10]
         job = {'id': jid, 'created': time.time(), 'source': source, 'url': url, 'file': filename,
                'title': source if url else Path(source).stem, 'options': options, 'status': 'queued', 'step': None,
-               'steps': [], 'progress': 0, 'stage_progress': 0, 'detail': None, 'eta_seconds': None, 'started_at': None, 'log': [], 'outputs': [], 'error': None}
+               'steps': ['download','transcribe','translate','dub','render'], 'progress': 0, 'stage_progress': 0, 'detail': None, 'eta_seconds': None, 'started_at': None, 'finished_at': None, 'paused': False, 'cancel_requested': False, 'meta': {}, 'log': [], 'outputs': [], 'error': None}
         with self.lock:
             self.jobs[jid] = job
             self._save()
@@ -71,10 +71,23 @@ class Store:
     def retry(self, jid):
         with self.lock:
             j = self.jobs[jid]
-            j.update(status='queued', step=None, progress=0, stage_progress=0, detail=None, eta_seconds=None, started_at=None, error=None, outputs=[], log=[])
+            j.update(status='queued', step=None, progress=0, stage_progress=0, detail=None, eta_seconds=None, started_at=None, finished_at=None, paused=False, cancel_requested=False, meta={}, error=None, outputs=[], log=[])
             self._save()
         self.q.put(jid)
 
+    def set_paused(self, jid, paused):
+        with self.lock:
+            j=self.jobs[jid]
+            if j['status'] in ('done','error','cancelled'): raise ValueError('Job đã kết thúc.')
+            j['paused']=bool(paused); self._save()
+    def request_cancel(self, jid):
+        with self.lock:
+            j=self.jobs[jid]
+            if j['status'] in ('done','error','cancelled'): raise ValueError('Job đã kết thúc.')
+            j['cancel_requested']=True; j['paused']=False
+            if j['status'] in ('queued','paused'):
+                j.update(status='cancelled',step=None,eta_seconds=None,finished_at=time.time())
+            self._save()
     def delete(self, jid):
         with self.lock:
             self.jobs.pop(jid, None)
@@ -125,7 +138,7 @@ def export_copy(src, title, lang):
 
 def process(jid):
     job = store.get(jid)
-    if not job:
+    if not job or job.get('status')=='cancelled':
         return
     o = {**P.RENDER_DEFAULTS, 'langs': ['vi'], 'dub': True, 'subs': True,
          'gender': 'female', 'bg_volume': 0.12, 'voice_profile':'natural','voice_rate':0,'voice_pitch':0,'voice_volume':0, **(job.get('options') or {})}
@@ -133,14 +146,35 @@ def process(jid):
     def log(m):
         j=store.get(jid) or {}; stage=j.get('step'); pct=j.get('stage_progress')
         store.log(jid, (f"[{stage} {round(pct or 0)}%] " if stage else '')+str(m))
+    def _meta(**kw):
+        j=store.get(jid) or {}; m={**(j.get('meta') or {}),**{k:v for k,v in kw.items() if v not in (None,'','?')}}
+        store.update(jid,meta=m)
+    _orig_log=log
+    def log(m):
+        s=str(m)
+        mm=re.search(r'encoder=([\w.-]+).*?tỉ lệ=([^/,]+)/([^,]+)',s)
+        if mm:_meta(encoder=mm.group(1),aspect=f"{mm.group(2)} · {mm.group(3)}")
+        mm=re.search(r'Đang xuất \(([^)]+)\): ([\d.]+) fps, tốc độ ([^,]+), khung (\d+)',s)
+        if mm:_meta(encoder=mm.group(1),fps=mm.group(2),speed=mm.group(3),frame=int(mm.group(4)))
+        mm=re.search(r'Giọng thực tế đang dùng: ([^ ]+)',s) or re.search(r'Giọng thực tế: ([^.]+)\.',s)
+        if mm:_meta(voice=mm.group(1))
+        _orig_log(m)
+    class _Cancelled(Exception): pass
+    def checkpoint():
+        while True:
+            j=store.get(jid) or {}
+            if j.get('cancel_requested'): raise _Cancelled('Đã hủy theo yêu cầu.')
+            if not j.get('paused'): return
+            store.update(jid,eta_seconds=None); time.sleep(0.5)
     langs = o['langs']
-    steps = (['download'] if job['url'] else []) + ['transcribe'] + ['translate'] + (['dub'] if o['dub'] else []) + ['render']
+    steps = ['download','transcribe','translate','dub','render']
     per_lang = ['translate'] + (['dub'] if o['dub'] else []) + ['render']
     weights={'download':10,'transcribe':25,'translate':15,'dub':30,'render':20}
-    units=([('download',None)] if job['url'] else [])+[('transcribe',None)]+[(n,l) for l in langs for n in per_lang]
+    units=[('download',None),('transcribe',None)]+[(n,l) for l in langs for n in per_lang]
     total=sum(weights[n] for n,_ in units); done_weight=0.0; started=time.time(); cur=[None,None]
     stage_state={'key':None,'started':started,'frac':0.0,'advance_at':started}
     def report(frac=0,current=None,total_count=None,label=None):
+        if (store.get(jid) or {}).get('cancel_requested'): raise _Cancelled('Đã hủy theo yêu cầu.')
         frac=max(0,min(1,float(frac or 0))); overall=100*(done_weight+weights.get(cur[0],0)*frac)/max(1,total)
         now=time.time(); key=(cur[0],cur[1])
         if stage_state['key'] != key or frac < stage_state['frac']-0.001:
@@ -164,8 +198,9 @@ def process(jid):
         nonlocal done_weight; done_weight+=weights[name]; report(1)
     def cb(name,lang=None):
         return lambda frac,current=None,total_count=None,label=None: (cur.__setitem__(0,name),cur.__setitem__(1,lang),report(frac,current,total_count,label))[2]
-    store.update(jid, status='running', error=None, steps=steps, step=None, progress=0, stage_progress=0, detail=None, eta_seconds=None, started_at=started, outputs=[])
+    store.update(jid, status='running', error=None, steps=steps, step=None, progress=0, stage_progress=0, detail=None, eta_seconds=None, started_at=started, finished_at=None, outputs=[], meta={'aspect':f"{o.get('aspect_ratio','original')} · {o.get('aspect_mode','fit')}",'export_speed':o.get('export_speed','balanced'),'voice':('Đang chờ giọng thực tế' if o['dub'] else 'Không lồng tiếng'),'langs':langs})
     try:
+        checkpoint()
         if job['url']:
             step('download')
             existing = d / job['file'] if job.get('file') else None
@@ -178,7 +213,7 @@ def process(jid):
                 store.update(jid, title=title, file=name)
             finish('download')
         else:
-            name = job['file']
+            step('download'); name = job['file']; log('File local đã sẵn sàng, bỏ qua tải.'); finish('download')
         source = d / name
         if o.get('music_enabled'):
             mid = str(o.get('music_id') or '')
@@ -191,7 +226,7 @@ def process(jid):
             log(f"Nhạc nền: {found[0].name}, âm lượng {round(float(o.get('music_volume', 0.15)) * 100)}%"
                 + (', tự giảm khi có giọng đọc.' if o.get('music_ducking', True) else '.'))
 
-        step('transcribe')
+        checkpoint(); step('transcribe')
         tkey = _digest({'file': name, 'size': source.stat().st_size,
                         'whisper': os.environ.get('WHISPER_MODEL', 'large-v3-turbo'), 'asr_backend': 'fw-cuda-auto-v2'})
         cached = _cache_load(d / 'transcript-cache.json', tkey)
@@ -207,7 +242,7 @@ def process(jid):
 
         outputs = []
         for lang in langs:
-            step('translate',lang)
+            checkpoint(); step('translate',lang)
             if lang == src_lang:
                 tr = segs
                 log(f'Ngôn ngữ gốc đã là {P.LANG_NAMES[lang]}, bỏ qua bước dịch.')
@@ -229,13 +264,15 @@ def process(jid):
             finish('translate')
 
             wav = None
+            if not o['dub']:
+                step('dub',lang); finish('dub')
             if o['dub']:
-                step('dub',lang); log(f'Đang tạo giọng đọc {P.LANG_NAMES[lang]}...')
+                checkpoint(); step('dub',lang); log(f'Đang tạo giọng đọc {P.LANG_NAMES[lang]}...')
                 wav = f'dub_{lang}.wav'
                 P.build_dub(source, tr, lang, o['gender'], o['bg_volume'], d, d / wav, log, voice_profile=o.get('voice_profile','natural'), voice_rate=o.get('voice_rate',0), voice_pitch=o.get('voice_pitch',0), voice_volume=o.get('voice_volume',0), tick=lambda c,t: cb('dub',lang)(c/max(1,t),c,t,'câu đã lồng tiếng'))
                 finish('dub')
 
-            step('render',lang); log('Đang xuất video...')
+            checkpoint(); step('render',lang); log('Đang xuất video...')
             srt = None
             if o['subs']:
                 srt = f'subs_{lang}.srt'
@@ -247,13 +284,15 @@ def process(jid):
             final = export_copy(d / out, title, lang)
             if wav:
                 (d / wav).unlink(missing_ok=True)  # file âm thanh tạm khá nặng
-            outputs.append({'lang': lang, 'name': out, 'size': final.stat().st_size, 'path': str(final)})
+            outputs.append({'lang': lang, 'name': out, 'size': final.stat().st_size, 'path': str(final)}); _meta(output=str(final),output_name=final.name)
             store.update(jid, outputs=list(outputs))
             log(f'Đã lưu: {final}')
-        store.update(jid, status='done', step=None, progress=100, stage_progress=100, detail=None, eta_seconds=0)
+        store.update(jid, status='done', step=None, progress=100, stage_progress=100, detail=None, eta_seconds=0, finished_at=time.time(), paused=False)
         log('Hoàn thành.')
+    except _Cancelled as e:
+        store.update(jid, status='cancelled', step=None, eta_seconds=None, finished_at=time.time(), paused=False, error=None); log(str(e))
     except Exception as e:
-        store.update(jid, status='error', error=str(e)[:700])
+        store.update(jid, status='error', error=str(e)[:700], finished_at=time.time(), paused=False)
         log('Lỗi: ' + str(e)[:300])
 
 

@@ -147,6 +147,7 @@ document.addEventListener('click', async e => {
     if (b.dataset.act === 'open') await api('/api/open', post({ job_id: b.dataset.id, name: b.dataset.name }));
     if (b.dataset.act === 'reveal') await api('/api/open', post({ job_id: b.dataset.id, name: b.dataset.name, reveal: true }));
     if (b.dataset.act === 'retry') await api(`/api/jobs/${b.dataset.id}/retry`, { method: 'POST' });
+    if (['pause','resume','cancel'].includes(b.dataset.act)) await api(`/api/jobs/${b.dataset.id}/${b.dataset.act}`, { method: 'POST' });
     if (b.dataset.act === 'del') { if (!confirm('Xóa video này khỏi hàng đợi? Các file đã xuất trong thư mục video của bạn vẫn được giữ.')) return; await api(`/api/jobs/${b.dataset.id}`, { method: 'DELETE' }); }
     poll();
   } catch (err) { alert(err.message); }
@@ -156,6 +157,7 @@ document.addEventListener('toggle', e => {
 }, true);
 
 function track(j) {
+  j={...j,steps:(j.steps&&j.steps.length===5)?j.steps:['download','transcribe','translate','dub','render']};
   const idx = j.steps.indexOf(j.step);
   const cls = k => j.status === 'done' ? 'done'
     : j.status === 'error' ? (idx >= 0 ? (k < idx ? 'done' : k === idx ? 'fail' : '') : '')
@@ -172,28 +174,44 @@ function logClass(line){
   if(/hoàn thành|đã lưu|đã dùng/i.test(line))return 'ok';
   return 'info';
 }
+function fmtClock(sec){if(sec==null||!isFinite(sec))return '—';sec=Math.max(0,Math.round(sec));const h=Math.floor(sec/3600),m=Math.floor(sec%3600/60),x=sec%60;return h?`${h}:${String(m).padStart(2,'0')}:${String(x).padStart(2,'0')}`:`${m}:${String(x).padStart(2,'0')}`;}
+function elapsed(j){if(!j.started_at)return null;return ((j.finished_at||Date.now()/1000)-j.started_at);}
+function jobMeta(j){const m=j.meta||{},o=j.options||{};const bits=[];
+ if(m.encoder)bits.push(`Encoder <b>${esc(m.encoder)}</b>${m.fps?` · ${esc(m.fps)} fps`:''}${m.speed?` · ${esc(m.speed)}`:''}${m.frame!=null?` · khung ${esc(m.frame)}`:''}`);
+ if(m.voice)bits.push(`Giọng <b>${esc(m.voice)}</b>`);
+ bits.push(`Khung <b>${esc(m.aspect||((o.aspect_ratio||'original')+' · '+(o.aspect_mode||'fit')))}</b>`);
+ if(m.output_name)bits.push(`Đầu ra <b title="${esc(m.output||'')}">${esc(m.output_name)}</b>`);
+ return bits.length?`<div class="jobmeta">${bits.map(x=>`<span>${x}</span>`).join('')}</div>`:'';}
 function card(j) {
-  const status = { queued: 'Đang chờ', running: 'Đang xử lý', done: 'Hoàn thành', error: 'Lỗi' }[j.status];
-  const stCls = j.status === 'error' ? 'bad' : j.status === 'done' ? 'ok' : 'muted';
-  const outs = j.outputs.map(o => `<span class="o">${esc(langNames[o.lang] || o.lang)}
+  const status = j.paused&&j.status==='running'?'Đang tạm dừng':{ queued: 'Đang chờ', running: 'Đang xử lý', done: 'Hoàn thành', error: 'Lỗi', cancelled:'Đã hủy' }[j.status]||j.status;
+  const outs = (j.outputs||[]).map(o => `<span class="o">${esc(langNames[o.lang] || o.lang)}
       <span class="muted small">${(o.size / 1048576).toFixed(1)} MB</span>
       <button class="ghost" data-act="open" data-id="${j.id}" data-name="${esc(o.name)}">Mở video</button>
       <button class="ghost" data-act="reveal" data-id="${j.id}" data-name="${esc(o.name)}">Hiện trong thư mục</button></span>`).join('');
+  const thumb = j.url&&linkThumb(j.url)?linkThumb(j.url):`/api/jobs/${j.id}/thumbnail`;
+  const active=['queued','running'].includes(j.status);
   return `<article class="job">
-    <div class="top"><div><div class="title">${esc(j.title)}</div><span class="badge st-${j.status}">${status}</span> <span class="progressnum">${Math.round(j.progress||0)}%</span>${j.status==='running'&&j.step?`<span class="small muted"> · ${STEP[j.step]} ${Math.round(j.stage_progress||0)}%${j.detail?` · ${esc(j.detail.current??'')}/${esc(j.detail.total??'')} ${esc(j.detail.label||'')}`:''}${j.eta_seconds!=null?` · còn khoảng ${fmtEta(j.eta_seconds)}`:''}</span>`:''}</div>
-      <div class="acts">${j.status === 'error' || j.status === 'done' ? `<button class="ghost" data-act="retry" data-id="${j.id}">${j.status === 'done' ? 'Chạy lại' : 'Thử lại'}</button>` : ''}
-        ${j.status !== 'running' ? `<button class="ghost danger" data-act="del" data-id="${j.id}">Xóa</button>` : ''}</div></div>
-    ${j.steps.length ? track(j) : ''}<div class="pbar"><div class="pfill ${j.status}" style="width:${j.progress||0}%"></div></div>
+    <div class="jobhead"><img class="jobthumb" src="${esc(thumb)}" alt="" loading="lazy" onerror="this.classList.add('noimg');this.removeAttribute('src')">
+    <div class="jobmain"><div class="top"><div class="jobtitlewrap"><div class="title">${esc(j.title)}</div>
+      <div class="jobstatus"><span class="badge st-${j.paused?'paused':j.status}">${status}</span> <span class="progressnum">${Math.round(j.progress||0)}%</span>
+      <span class="small muted">Đã chạy ${fmtClock(elapsed(j))}${j.status==='running'&&j.eta_seconds!=null?` · còn khoảng ${fmtEta(j.eta_seconds)}`:''}${j.status==='running'&&j.step?` · ${STEP[j.step]||j.step} ${Math.round(j.stage_progress||0)}%${j.detail?` · ${esc(j.detail.current??'')}/${esc(j.detail.total??'')} ${esc(j.detail.label||'')}`:''}`:''}</span></div></div>
+      <div class="acts">
+        ${active?`<button class="ghost" data-act="${j.paused?'resume':'pause'}" data-id="${j.id}">${j.paused?'Tiếp tục':'Tạm dừng'}</button><button class="ghost danger" data-act="cancel" data-id="${j.id}">Hủy</button>`:''}
+        ${['error','done','cancelled'].includes(j.status)?`<button class="ghost" data-act="retry" data-id="${j.id}">${j.status==='done'?'Chạy lại':'Thử lại'}</button>`:''}
+        ${j.status!=='running'?`<button class="ghost danger" data-act="del" data-id="${j.id}">Xóa</button>`:''}
+      </div></div>
+    ${track(j)}<div class="pbar"><div class="pfill ${j.status}" style="width:${j.progress||0}%"></div></div>
+    ${jobMeta(j)}
     ${j.error ? `<p class="small bad">${esc(j.error)}</p>` : ''}
     ${outs ? `<div class="outs">${outs}</div>` : ''}
     <details data-id="${j.id}"${open.has(j.id) ? ' open' : ''}><summary>Nhật ký</summary><pre class="logpanel">${j.log.map(line=>`<span class="logline ${logClass(line)}">${esc(line)}</span>`).join('')}</pre></details>
+    </div></div>
   </article>`;
 }
-
 async function poll() {
   let jobs;
   try { jobs = await api('/api/jobs'); lastJobs=jobs; } catch { return; }
-  const key = JSON.stringify(jobs);
+  const key = JSON.stringify(jobs)+(jobs.some(j=>j.status==='running')?Math.floor(Date.now()/1000):'');
   if (key === lastKey) return;
   lastKey = key;
   const c = s => jobs.filter(j => j.status === s).length;
@@ -205,9 +223,9 @@ async function poll() {
   $('#queuePills').innerHTML=`<span class="pill">Tổng ${jobs.length}</span><span class="pill">Đang chạy ${c('running')}</span><span class="pill">Đang chờ ${c('queued')}</span><span class="pill">Xong ${c('done')}</span>${c('error')?`<span class="pill bad">Lỗi ${c('error')}</span>`:''}`;
   const run=jobs.find(j=>j.status==='running');
   $('#topupBody').innerHTML=`<div class="dash"><span>Chờ<b>${c('queued')}</b></span><span>Đang chạy<b>${c('running')}</b></span><span>Hoàn thành<b>${c('done')}</b></span><span>Lỗi<b>${c('error')}</b></span></div>`+
-   (run?`<p><strong>${esc(run.title)}</strong></p><div class="pbar big"><div class="pfill" style="width:${run.progress||0}%"></div></div><p class="small">${STEP[run.step]||'Đang xử lý'}: <b>${Math.round(run.stage_progress||0)}%</b> · Tổng: <b>${Math.round(run.progress||0)}%</b>${run.detail?`<br>${esc(run.detail.current??'')}/${esc(run.detail.total??'')} ${esc(run.detail.label||'')}`:''}${run.eta_seconds!=null?`<br>Còn khoảng ${fmtEta(run.eta_seconds)}`:''}</p>`:'<p class="small muted">Chưa có tác vụ đang chạy. Cấu hình hiện tại sẽ áp dụng cho tác vụ mới.</p>')+
+   (run?`<p><strong>${esc(run.title)}</strong></p><div class="pbar big"><div class="pfill" style="width:${run.progress||0}%"></div></div><p class="small">${STEP[run.step]||'Đang xử lý'}: <b>${Math.round(run.stage_progress||0)}%</b> · Tổng: <b>${Math.round(run.progress||0)}%</b>${run.detail?`<br>${esc(run.detail.current??'')}/${esc(run.detail.total??'')} ${esc(run.detail.label||'')}`:''}${run.eta_seconds!=null?`<br>Còn khoảng ${fmtEta(run.eta_seconds)}`:''}<br>Đã chạy ${fmtClock(elapsed(run))}</p>${jobMeta(run)}`:'<p class="small muted">Chưa có tác vụ đang chạy. Cấu hình hiện tại sẽ áp dụng cho tác vụ mới.</p>')+
    `<p class="small muted">${esc($('#taskSummary').textContent||'')} ${esc($('#providerLine').textContent||'')}</p>`;
-  const logs=jobs.flatMap(j=>j.log.slice(-3).map(x=>esc(j.title)+': '+esc(x))).slice(-3);
+  const logs=(run?run.log.slice(-4):jobs.flatMap(j=>j.log.slice(-1))).map(x=>esc(x));
   $('#activityLog').innerHTML=logs.length?logs.join('<br>'):'Chưa có hoạt động.';
   const shown = queueFilter==='all' ? jobs : jobs.filter(j=>j.status===queueFilter);
   $('#jobs').innerHTML = shown.length ? shown.map(card).join('') : jobs.length ? '<div class="empty"><strong>Không có mục nào ở bộ lọc này</strong></div>' : '<div class="empty"><strong>Hàng đợi đang trống</strong><p>Dán link hoặc chọn file, chọn ngôn ngữ rồi thêm vào hàng đợi.</p></div>'; document.querySelectorAll('.logpanel').forEach(el=>el.scrollTop=el.scrollHeight);
