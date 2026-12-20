@@ -2155,7 +2155,23 @@ def _limit_ocr_boxes(boxes, max_boxes):
     return sorted(boxes, key=lambda b: (b[0], b[3], b[2]))
 
 
-def _merge_ocr_boxes(segs, max_boxes=24, sensitivity=50):
+def _ocr_max_boxes(duration_seconds=0):
+    """Tracked line capacity scaled by duration.
+
+    A 75-second drama clip changes burned-in subtitle roughly every
+    1.5-2.5 seconds, i.e. 30-50 distinct line geometries.  The old flat
+    cap of 24 silently dropped the rest, leaving original text visible
+    for half the video -- the exact failure in Luis's 2026-12-21 render.
+    Simultaneous-area guards still prevent a broad blur at any moment.
+    """
+    try:
+        dur=float(duration_seconds or 0)
+    except (TypeError,ValueError):
+        dur=0
+    return max(64, min(192, int(dur/1.2)+32))
+
+
+def _merge_ocr_boxes(segs, max_boxes=128, sensitivity=50):
     """Merge same-line fragments only; excess boxes are dropped, not unioned."""
     boxes = _sanitize_ocr_boxes(segs, sensitivity=sensitivity)
     changed = True
@@ -2352,7 +2368,7 @@ def _ocr_confidence_stats(raw, frame_count):
             'frame_coverage': frames_hit / max(1, frame_count)}
 
 
-def _cluster_ocr_detections(raw, interval, duration, max_boxes=24, scene_cuts=()):
+def _cluster_ocr_detections(raw, interval, duration, max_boxes=None, scene_cuts=()):
     """Keep persistent text, but one exact-width box per line/time segment.
 
     Lines at the same baseline with uneven lengths must not collapse into a
@@ -2455,6 +2471,7 @@ def _cluster_ocr_detections(raw, interval, duration, max_boxes=24, scene_cuts=()
             if box:
                 boxes.append((covered * (0.5 + max_score), box))
     boxes.sort(key=lambda item: item[0], reverse=True)
+    max_boxes = max_boxes or _ocr_max_boxes(duration)
     merged = _merge_ocr_boxes([box for _priority, box in boxes[:max_boxes]],
                               max_boxes=max_boxes)
     # Pad intervals by half the sampling interval AFTER merging, so lines
@@ -2586,7 +2603,7 @@ def _blurred_cover_chain(src, dst, boxes, o, size, tag='c', use_enable=True, ocr
     """
     if ocr:
         boxes = [_expand_ocr_line_box(b, o.get('cover_padding', 100))
-                 for b in _merge_ocr_boxes(boxes, max_boxes=24,
+                 for b in _merge_ocr_boxes(boxes, max_boxes=128,
                                            sensitivity=o.get('cover_sensitivity', 50))]
     else:
         boxes = [tuple(map(float, b[:6])) for b in boxes if len(b) >= 6]
@@ -2663,66 +2680,231 @@ def _blur_chain(src, dst, x, y, w, h, o, tag, enable=None, size=(1280, 720)):
 # weak 1.5-CPU VM.  Half-res is the shipped trade-off; every failure path
 # (no cv2, mask too broad, predicted/actual time over budget, pipe error)
 # falls back to the existing feathered blur chain, never to a broad band.
-INPAINT_MAX_MASK_COVERAGE = 0.45
+INPAINT_MAX_MASK_COVERAGE = 0.62
 INPAINT_MIN_MASK_COVERAGE = 0.004
 
+# LaMa (big-lama) ONNX, Apache-2.0, 208 MB fp32, fixed 512x512 input.
+# Downloaded once on first OCR-cover use into the app-data cache (never
+# bundled: it would grow the 569 MB installer by ~200 MB, and never sent
+# to an API: inference is local ONNX Runtime CPU).  CPU inference is
+# ~1.6 s per 512x512 crop on a modern laptop CPU, so LaMa is used for
+# one clean plate per tracked subtitle segment -- not per frame, which
+# could never meet the 5-minute budget -- and Telea/blur handle frames
+# whose background moved away from the plate.
+LAMA_MODEL_URL = 'https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx'
+LAMA_MODEL_BYTES = 208044816
+LAMA_MODEL_SHA256 = '1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6'
+LAMA_SECONDS_PER_PLATE = 1.8
+_LAMA_SESSION = None
+_LAMA_SESSION_TRIED = False
 
-def _text_glyph_mask(cv2, np, roi):
-    """Exact glyph-stroke mask inside one OCR line ROI, or None.
 
-    Local background = large-kernel median; glyphs (white core, black
-    outline, coloured text) deviate strongly from it while skin/cloth/
-    scenery gradients do not.  Oversized components (a face filling the
-    box) are dropped, and a mask covering most of the box is rejected so
-    inpainting can never repaint a whole region.
+def _glyph_components(cv2, np, cand, h, w):
+    """Glyph-like connected components of a candidate mask.
+
+    Returns (seed_mask, score, components).  Components touching the ROI
+    side edges or much wider than tall are background (suit, car, wall),
+    not glyphs, and are down-weighted; this polarity scoring is what
+    separates white subtitle cores from a dark suit filling the box.
+    """
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(
+        (cand > 0).astype(np.uint8), 8)
+    keep = np.zeros(count, bool)
+    score = 0.0
+    comps = []
+    for i in range(1, count):
+        x, y, cw, ch, area = [int(v) for v in stats[i]]
+        if not (0.20 * h <= ch <= 1.08 * h and cw <= max(2.8 * h, 24)
+                and max(4, 0.0012 * w * h) <= area <= 0.18 * w * h
+                and area / max(1, cw * ch) <= 0.92):
+            continue
+        keep[i] = True
+        comps.append((x, y, cw, ch, area))
+        weight = 1.0
+        if x <= 1 or x + cw >= w - 1:
+            weight *= 0.35
+        if cw > 1.8 * h:
+            weight *= 0.5
+        score += area * weight
+    seed = np.where(keep[labels], 255, 0).astype(np.uint8)
+    return seed, score * (1.0 + min(len(comps), 14) / 14.0), comps
+
+
+def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
+    """Glyph mask inside one OCR line ROI, or None.
+
+    Burned-in subtitles are usually a bright core with a dark outline
+    (or the reverse).  The old mask unioned near-white AND near-black
+    pixels, so on a dark suit / car background the mask merged into the
+    background, exceeded the coverage cap, and was rejected -- leaving
+    the original text untouched.  Now each polarity is scored by its
+    glyph-like components and only the winning polarity seeds the mask;
+    dilation swallows the outline.  ``fill_boxes`` fills each glyph's
+    bounding box instead of just strokes: LaMa reconstructs far better
+    from a complete glyph mask than from a stroke skeleton.
     """
     h, w = roi.shape[:2]
     if h < 8 or w < 16:
         return None
-    if w >= 480:
-        # Segment at half resolution (median/components dominate cost);
-        # glyph geometry survives, mask is upscaled and dilated after.
-        small = cv2.resize(roi, (w // 2, max(4, h // 2)),
-                           interpolation=cv2.INTER_AREA)
-        smask = _text_glyph_mask(cv2, np, small)
-        if smask is None:
-            return None
-        mask = cv2.resize(smask, (w, h), interpolation=cv2.INTER_NEAREST)
-        dil = max(2, min(7, round(h * 0.09)))
-        mask = cv2.dilate(mask, np.ones((dil, dil), np.uint8))
-        coverage = float(np.mean(mask > 0))
-        if coverage > INPAINT_MAX_MASK_COVERAGE:
-            return None
-        return mask
-    k = max(9, min(51, (h // 2) | 1))
-    background = cv2.medianBlur(roi, k)
-    dist = cv2.absdiff(roi, background).max(axis=2)
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-    # Otsu on the distance map, floored so compression noise stays out.
-    otsu, _ = cv2.threshold(dist, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    thresh = max(28.0, min(90.0, float(otsu)))
-    mask = (dist > thresh).astype(np.uint8) * 255
-    # Near-white cores / near-black outlines count even on busy backgrounds.
-    mask |= cv2.inRange(gray, 222, 255)
-    mask |= cv2.inRange(gray, 0, 38)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE,
-                            np.ones((3, 3), np.uint8))
-    # Drop components too large to be glyphs (face, torso, scenery block).
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(
-        (mask > 0).astype(np.uint8), 8)
-    if count > 1:
-        keep = np.zeros(count, bool); keep[0] = True
-        for i in range(1, count):
-            cw, ch, area = stats[i, 2], stats[i, 3], stats[i, 4]
-            keep[i] = area <= 0.35 * w * h and ch <= 0.98 * h
-        mask = np.where(keep[labels], mask, 0).astype(np.uint8)
-    # Dilate proportional to line height to swallow outline + antialiasing.
-    dil = max(2, min(7, round(h * 0.09)))
-    mask = cv2.dilate(mask, np.ones((dil, dil), np.uint8))
+    candidates = [cv2.inRange(gray, t, 255) for t in (165, 195, 220)]
+    candidates += [cv2.inRange(gray, 0, t) for t in (45, 70, 95)]
+    scored = [_glyph_components(cv2, np, c, h, w) for c in candidates]
+    seed, score, comps = max(scored, key=lambda item: item[1])
+    if score <= 0 or not comps:
+        # Coloured text on a busy background: local-contrast fallback.
+        k = max(9, min(51, (h // 2) | 1))
+        dist = cv2.absdiff(roi, cv2.medianBlur(roi, k)).max(axis=2)
+        seed, score, comps = _glyph_components(
+            cv2, np, (dist > 52).astype(np.uint8) * 255, h, w)
+        if score <= 0 or not comps:
+            return None
+    if fill_boxes:
+        # LaMa is a large-mask model: mask the whole glyph band of the
+        # OCR line.  Component masks miss shaded glyph interiors (the
+        # 2026-12-21 render left grey CJK strokes over a white dress);
+        # the OCR box geometry is more reliable than stroke colour.
+        mask = np.zeros((h, w), np.uint8)
+        inset_y = max(1, round(h * 0.06))
+        cv2.rectangle(mask, (0, inset_y), (w - 1, h - 1 - inset_y), 255, -1)
+        cap = 0.95
+    else:
+        dil = max(2, min(9, round(h * 0.16)))
+        mask = cv2.dilate(seed, np.ones((dil, dil), np.uint8))
+        cap = INPAINT_MAX_MASK_COVERAGE
     coverage = float(np.mean(mask > 0))
-    if coverage < INPAINT_MIN_MASK_COVERAGE or coverage > INPAINT_MAX_MASK_COVERAGE:
+    if coverage < INPAINT_MIN_MASK_COVERAGE or coverage > cap:
         return None
     return mask
+
+
+def _glyph_residual(cv2, np, roi):
+    """Fraction of ROI still covered by glyph-like seed components."""
+    h, w = roi.shape[:2]
+    if h < 8 or w < 16:
+        return 0.0
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    best = 0.0
+    for cand in [cv2.inRange(gray, t, 255) for t in (180, 210)] + \
+            [cv2.inRange(gray, 0, t) for t in (55, 85)]:
+        seed, _score, comps = _glyph_components(cv2, np, cand, h, w)
+        if comps:
+            best = max(best, float(np.mean(seed > 0)))
+    return best
+
+
+def _lama_model_path():
+    local = os.environ.get('LOCALAPPDATA')
+    base = Path(local) / 'VideoDubTool' if local else \
+        Path.home() / '.cache' / 'video-dub-tool'
+    return base / 'models' / 'lama_fp32.onnx'
+
+
+def _ensure_lama_model(log=None, allow_download=True):
+    """Return verified local LaMa model path or None (Telea fallback)."""
+    path = _lama_model_path()
+    try:
+        if path.is_file() and path.stat().st_size == LAMA_MODEL_BYTES:
+            return path
+    except OSError:
+        pass
+    if not allow_download or os.environ.get('VDT_NO_LAMA_DOWNLOAD') == '1':
+        return None
+    import urllib.request
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix('.onnx.tmp')
+        if log:
+            log('Tải mô hình LaMa che text tự nhiên một lần duy nhất '
+                '(208 MB, Apache-2.0, chạy hoàn toàn trên máy; '
+                'không gửi khung hình tới API).')
+        digest = hashlib.sha256()
+        got = 0
+        with urllib.request.urlopen(LAMA_MODEL_URL, timeout=120) as resp, \
+                open(tmp, 'wb') as fh:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                fh.write(chunk); digest.update(chunk); got += len(chunk)
+        if got != LAMA_MODEL_BYTES or digest.hexdigest() != LAMA_MODEL_SHA256:
+            tmp.unlink(missing_ok=True)
+            if log:
+                log('Mô hình LaMa tải về không khớp kiểm tra toàn vẹn; '
+                    'dùng che text Telea dự phòng.')
+            return None
+        tmp.replace(path)
+        return path
+    except Exception:
+        try:
+            path.with_suffix('.onnx.tmp').unlink(missing_ok=True)
+        except Exception:
+            pass
+        if log:
+            log('Chưa tải được mô hình LaMa; dùng che text Telea dự phòng.')
+        return None
+
+
+def _lama_session(log=None, allow_download=True):
+    global _LAMA_SESSION, _LAMA_SESSION_TRIED
+    if _LAMA_SESSION is not None:
+        return _LAMA_SESSION
+    if _LAMA_SESSION_TRIED and not allow_download:
+        return None
+    model = _ensure_lama_model(log=log, allow_download=allow_download)
+    _LAMA_SESSION_TRIED = True
+    if model is None:
+        return None
+    try:
+        import onnxruntime as ort
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = max(1, min(8, os.cpu_count() or 4))
+        opts.inter_op_num_threads = 1
+        _LAMA_SESSION = ort.InferenceSession(
+            str(model), sess_options=opts,
+            providers=['CPUExecutionProvider'])
+        return _LAMA_SESSION
+    except Exception:
+        if log:
+            log('Không khởi tạo được LaMa trên máy này; dùng Telea dự phòng.')
+        return None
+
+
+def _lama_inpaint_roi(session, cv2, np, roi, mask):
+    """LaMa reconstruct one ROI; composite only inside the mask."""
+    h, w = roi.shape[:2]
+    ys, xs = np.where(mask > 0)
+    if len(xs) == 0:
+        return roi
+    # Square context crop around the mask: LaMa needs surrounding
+    # background, and squashing a wide thin strip to 512x512 alone
+    # would distort glyphs/background structure.
+    cx, cy = (xs.min() + xs.max()) / 2, (ys.min() + ys.max()) / 2
+    side = int(max(xs.max() - xs.min(), ys.max() - ys.min()) * 1.9)
+    side = max(side, h * 3, 96)
+    x0 = int(max(0, min(w - 1, cx - side / 2)))
+    y0 = int(max(0, min(h - 1, cy - side / 2)))
+    x1, y1 = min(w, x0 + side), min(h, y0 + side)
+    crop = roi[y0:y1, x0:x1]
+    cmask = mask[y0:y1, x0:x1]
+    image = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB), (512, 512),
+                       interpolation=cv2.INTER_LINEAR)
+    m512 = cv2.resize(cmask, (512, 512), interpolation=cv2.INTER_NEAREST)
+    feeds = {}
+    for inp in session.get_inputs():
+        feeds[inp.name] = (m512[None, None].astype(np.float32) / 255.0
+                           if 'mask' in inp.name.lower()
+                           else image.transpose(2, 0, 1)[None].astype(np.float32) / 255.0)
+    out = session.run(None, feeds)[0][0].transpose(1, 2, 0)
+    filled = cv2.cvtColor(
+        cv2.resize(np.clip(out, 0, 255).astype(np.uint8),
+                   (x1 - x0, y1 - y0), interpolation=cv2.INTER_LINEAR),
+        cv2.COLOR_RGB2BGR)
+    result = roi.copy()
+    patch = result[y0:y1, x0:x1]
+    cv2.copyTo(filled, cv2.GaussianBlur(cmask, (0, 0), 1.2), patch)
+    result[y0:y1, x0:x1] = patch
+    return result
 
 
 def _inpaint_roi(cv2, np, roi, mask):
@@ -2744,34 +2926,159 @@ def _inpaint_roi(cv2, np, roi, mask):
     return out
 
 
-def inpaint_frame_boxes(frame, boxes, size, o, state=None):
-    """Inpaint every active OCR box in one BGR frame; return (frame, used).
+def _blur_roi(cv2, np, roi, mask=None):
+    """Last-resort exact-box blur: text must not survive a failed mask."""
+    k = max(9, min(51, (roi.shape[0] // 2) | 1))
+    blurred = cv2.GaussianBlur(roi, (k, k), 0)
+    if mask is None:
+        mask = np.full(roi.shape[:2], 255, np.uint8)
+        feather = max(2, min(12, roi.shape[1] // 4, roi.shape[0] // 4))
+        mask[feather:-feather or None, feather:-feather or None] = 255
+        mask = cv2.GaussianBlur(mask, (0, 0), feather / 2)
+    out = roi.copy()
+    cv2.copyTo(blurred, mask, out)
+    return out
 
-    state carries the previous fixed ROI per box index for temporal
-    smoothing: the reconstructed patch is EMA-blended (0.65 new / 0.35 old)
-    inside the mask so per-frame segmentation jitter does not flicker,
-    and reset whenever the box identity or geometry changes.
+
+def _plate_key(box):
+    return (tuple(round(float(v), 3) for v in box[2:6]),
+            tuple((round(a, 2), round(b, 2)) for a, b in _box_intervals(box)))
+
+
+def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None):
+    """One LaMa clean plate per tracked segment, within time budget.
+
+    Plates are prioritised by covered duration; segments beyond the
+    plate budget still get per-frame Telea/blur, so total time stays
+    inside the background overlap window.
+    """
+    session = _lama_session(log=log, allow_download=True)
+    if session is None:
+        return {}
+    try:
+        import cv2
+        import numpy as np
+    except Exception:
+        return {}
+    segments = []
+    for box in boxes:
+        for a, b in _box_intervals(box):
+            if b - a >= 0.4:
+                segments.append((b - a, a, b, box))
+    segments.sort(key=lambda item: -item[0])
+    max_plates = max(0, int(budget * 0.55 / LAMA_SECONDS_PER_PLATE))
+    segments = segments[:max_plates]
+    if not segments:
+        return {}
+    cap = cv2.VideoCapture(str(Path(job_dir) / source_name))
+    plates = {}
+    started = time.monotonic()
+    try:
+        for _span, a, b, box in segments:
+            if time.monotonic() - started > budget * 0.6:
+                break
+            cap.set(cv2.CAP_PROP_POS_MSEC, (a + b) / 2 * 1000)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            if frame.shape[1] != size[0] or frame.shape[0] != size[1]:
+                frame = cv2.resize(frame, size)
+            x, y, w, h = _numeric_box(box[2:6], size)
+            mx, my = min(32, w // 6), min(24, h)
+            x0, y0 = max(0, x - mx), max(0, y - my)
+            x1, y1 = min(size[0], x + w + mx), min(size[1], y + h + my)
+            roi = frame[y0:y1, x0:x1]
+            mask = _text_glyph_mask(cv2, np, roi, fill_boxes=True)
+            if mask is None:
+                continue
+            try:
+                clean = _lama_inpaint_roi(session, cv2, np, roi, mask)
+            except Exception:
+                break
+            plates.setdefault(_plate_key(box), []).append(
+                {'a': a, 'b': b, 'rect': (x0, y0, x1, y1),
+                 'clean': clean, 'mask': mask, 'ref': roi.copy()})
+    finally:
+        cap.release()
+    if log and plates:
+        log(f'LaMa đã tái tạo nền sạch cho {sum(len(v) for v in plates.values())} '
+            f'đoạn chữ gốc ({time.monotonic() - started:.0f} giây, chạy nền).')
+    return plates
+
+
+def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
+    """Remove every active OCR box from one BGR frame; return (frame, used).
+
+    Order per box: LaMa clean plate when the background still matches
+    the plate reference, else glyph-mask Telea, else exact-box blur.
+    A sampled quality gate measures residual glyph coverage after
+    cleaning; a failing ROI is re-cleaned with a filled-box mask and,
+    if glyphs still survive, blurred -- original text is never left
+    visible just because inpainting was imperfect.
     """
     import cv2
     import numpy as np
     used = 0
     state = state if state is not None else {}
+    quality = state.setdefault('quality', {'checked': 0, 'failed': 0,
+                                           'blurred': 0, 'lama': 0})
+    plates = state.get('lama_plates') or {}
     for idx, box in enumerate(boxes):
         x, y, w, h = _numeric_box(box[2:6], size)
-        # Small context margin so Telea sees real background around glyphs.
         mx, my = min(24, w // 8), min(16, h // 2)
         x0, y0 = max(0, x - mx), max(0, y - my)
         x1, y1 = min(size[0], x + w + mx), min(size[1], y + h + my)
         roi = frame[y0:y1, x0:x1]
+        fixed = None
+        for plate in plates.get(_plate_key(box), []):
+            if t is not None and not (plate['a'] - 0.3 <= t <= plate['b'] + 0.3):
+                continue
+            px0, py0, px1, py1 = plate['rect']
+            if (px0, py0, px1, py1) != (x0, y0, x1, y1):
+                continue
+            outside = cv2.dilate(plate['mask'], np.ones((9, 9), np.uint8)) == 0
+            if outside.sum() < 50:
+                continue
+            diff = np.abs(roi.astype(np.int16) - plate['ref'].astype(np.int16))
+            if float(diff[outside].mean()) <= 20.0:
+                fixed = roi.copy()
+                cv2.copyTo(plate['clean'],
+                           cv2.GaussianBlur(plate['mask'], (0, 0), 1.2), fixed)
+                quality['lama'] += 1
+            break
         mask = _text_glyph_mask(cv2, np, roi)
-        if mask is None:
-            state.pop(idx, None)
-            continue
-        fixed = _inpaint_roi(cv2, np, roi, mask)
+        if fixed is None:
+            if mask is None:
+                fixed = _blur_roi(cv2, np, roi)
+                quality['blurred'] += 1
+            else:
+                fixed = _inpaint_roi(cv2, np, roi, mask)
+        # Quality gate on sampled frames (state carries a frame counter).
+        if state.get('gate_frame'):
+            quality['checked'] += 1
+            before = _glyph_residual(cv2, np, roi)
+            after = _glyph_residual(cv2, np, fixed)
+            if mask is not None:
+                # Residual only counts where glyphs actually were; a white
+                # dress/shirt elsewhere in the ROI is not leftover text.
+                zone = cv2.dilate(mask, np.ones((7, 7), np.uint8)) > 0
+                if zone.sum() > 50:
+                    after = min(after, _glyph_residual(
+                        cv2, np, np.where(zone[:, :, None], fixed, 128).astype(np.uint8)))
+            if after > 0.018 and after > 0.35 * max(before, 1e-9):
+                fill = _text_glyph_mask(cv2, np, roi, fill_boxes=True)
+                retry = _inpaint_roi(cv2, np, roi, fill) if fill is not None else fixed
+                if _glyph_residual(cv2, np, retry) < after:
+                    fixed, after = retry, _glyph_residual(cv2, np, retry)
+                if after > 0.018 and after > 0.35 * max(before, 1e-9):
+                    fixed = _blur_roi(cv2, np, roi, fill)
+                    quality['blurred'] += 1
+                    quality['failed'] += 1
         prev = state.get(idx)
-        if prev is not None and prev.shape == fixed.shape:
+        if prev is not None and hasattr(prev, 'shape') and prev.shape == fixed.shape:
             blended = cv2.addWeighted(fixed, 0.65, prev, 0.35, 0)
-            cv2.copyTo(blended, mask, fixed)
+            if mask is not None:
+                cv2.copyTo(blended, mask, fixed)
         state[idx] = fixed.copy()
         frame[y0:y1, x0:x1] = fixed
         used += 1
@@ -2812,7 +3119,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'boxes': [[round(float(v), 4) for v in b[:6]] +
                          [[[round(a, 3), round(z, 3)]
                            for a, z in _box_intervals(b)]] for b in boxes],
-               'padding': o.get('cover_padding'), 'version': 'glyph-telea-v1'}
+               'padding': o.get('cover_padding'), 'version': 'lama-glyph-v2'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -2830,7 +3137,7 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
     """
     o = normalize_render_options(options)
     boxes = [_expand_ocr_line_box(b, o.get('cover_padding', 100))
-             for b in _merge_ocr_boxes(boxes, max_boxes=24,
+             for b in _merge_ocr_boxes(boxes, max_boxes=192,
                                        sensitivity=o.get('cover_sensitivity', 50))]
     if not boxes:
         return None
@@ -2883,7 +3190,14 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
         **hidden_subprocess_kwargs())
     frame_bytes = w * h * 3
     total_frames = max(1, int(dur * fps))
-    state, done, inpainted, started = {}, 0, 0, time.monotonic()
+    plates = {}
+    try:
+        plates = _build_lama_plates(job_dir, source_name, boxes, (w, h),
+                                    budget, log=log)
+    except Exception:
+        plates = {}
+    state = {'lama_plates': plates}
+    done, inpainted, started = 0, 0, time.monotonic()
     try:
         while True:
             raw = decode.stdout.read(frame_bytes)
@@ -2895,7 +3209,8 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
             active = _active_ocr_boxes(boxes, t, tolerance=0.05)
             if active:
                 frame = np.frombuffer(raw, np.uint8).reshape(h, w, 3).copy()
-                frame, used = inpaint_frame_boxes(frame, active, (w, h), o, state)
+                state['gate_frame'] = (done % max(1, int(fps)) == 0)
+                frame, used = inpaint_frame_boxes(frame, active, (w, h), o, state, t=t)
                 inpainted += used
                 raw = frame.tobytes()
             else:
@@ -2936,9 +3251,21 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
         if log:
             log('Che text tự nhiên không tái tạo được vùng chữ nào; dùng che mờ dự phòng.')
         return None
+    quality = state.get('quality') or {}
+    checked = int(quality.get('checked') or 0)
+    failed = int(quality.get('failed') or 0)
+    if checked >= 4 and failed > 0.25 * checked:
+        tmp.unlink(missing_ok=True)
+        if log:
+            log(f'Kiểm tra chất lượng che text: {failed}/{checked} khung mẫu '
+                'còn sót chữ gốc; chuyển sang che mờ đúng vùng chữ để '
+                'không để chữ gốc hiện lên video.')
+        return None
     tmp.replace(out_path)
     if log:
         log(f'Đã che text tự nhiên bằng tái tạo nền (inpaint {inpainted} lượt vùng chữ, '
+            f'LaMa {int(quality.get("lama") or 0)} lượt, kiểm tra chất lượng '
+            f'{checked - failed}/{checked} khung mẫu đạt, '
             f'{time.monotonic() - started:.1f} giây); không dùng dải mờ.')
     return out_name
 
@@ -2967,7 +3294,7 @@ def _inpaint_unit_check():
                 cv2.FONT_HERSHEY_SIMPLEX, 1.4, (255, 255, 255), 3, cv2.LINE_AA)
     roi = frame[580:670, 360:920]
     mask = _text_glyph_mask(cv2, np, roi)
-    assert mask is not None and 0.01 < float(np.mean(mask > 0)) < 0.45
+    assert mask is not None and 0.01 < float(np.mean(mask > 0)) <= INPAINT_MAX_MASK_COVERAGE
     fixed, used = inpaint_frame_boxes(
         frame.copy(), [(0, 2, .28, .80, .44, .13)], (1280, 720), {})
     assert used == 1
@@ -2977,20 +3304,40 @@ def _inpaint_unit_check():
     # A solid block filling the box is not glyphs: mask rejected.
     block = np.full((90, 560, 3), (240, 240, 240), np.uint8)
     assert _text_glyph_mask(cv2, np, block) is None
+    # Regression (2026-12-21 render): white CJK-style glyphs with black
+    # outline over a dark suit background.  The old white+black union
+    # mask merged into the suit and was rejected, leaving text visible.
+    suit = np.zeros((64, 620, 3), np.uint8); suit[:] = (38, 32, 28)
+    for i in range(9):
+        gx = 40 + i * 62
+        cv2.rectangle(suit, (gx, 12), (gx + 40, 52), (0, 0, 0), 5)
+        cv2.line(suit, (gx + 6, 20), (gx + 34, 20), (255, 255, 255), 5)
+        cv2.line(suit, (gx + 20, 14), (gx + 20, 50), (255, 255, 255), 5)
+        cv2.line(suit, (gx + 8, 38), (gx + 32, 38), (255, 255, 255), 4)
+    smask = _text_glyph_mask(cv2, np, suit)
+    assert smask is not None and float(np.mean(smask > 0)) <= INPAINT_MAX_MASK_COVERAGE
+    fill = _text_glyph_mask(cv2, np, suit, fill_boxes=True)
+    assert fill is not None and float(np.mean(fill > 0)) > float(np.mean(smask > 0))
+    cleaned, used2 = inpaint_frame_boxes(
+        suit.copy(), [(0, 2, 0.0, 0.0, 1.0, 1.0)], (620, 64), {},
+        {'gate_frame': True}, t=1.0)
+    assert used2 == 1
+    assert _glyph_residual(cv2, np, cleaned) < _glyph_residual(cv2, np, suit)
+    # LaMa contract constants (download-on-demand, verified, local only).
+    assert LAMA_MODEL_BYTES == 208044816 and len(LAMA_MODEL_SHA256) == 64
+    assert _ocr_max_boxes(75) >= 64 and _ocr_max_boxes(300) >= 128
 
 
 
 def _ocr_sample_interval(duration_seconds):
     """Adaptive sampling: short videos do not need one OCR frame/second."""
     dur = max(1.0, float(duration_seconds or 1.0))
-    if dur <= 45:
+    if dur <= 120:
+        # Detector-only OCR is fast and parallel; 1s sampling catches
+        # short subtitle lines that 1.5s sampling skipped entirely.
         return 1.0
     if dur <= 300:
-        # 90s video: 60 sampled frames instead of 90. Cluster intervals are
-        # padded by half an interval, and glyph-mask inpainting is a no-op
-        # when the line is not actually present, so coarser sampling does
-        # not leave text uncovered at line boundaries.
-        return 1.5
+        return 1.25
     return max(1.5, dur / 200.0)
 
 
@@ -3004,7 +3351,7 @@ def _ocr_cache_key(job_dir, source_name, o):
     relevant = {k: o.get(k) for k in (
         'cover_sensitivity', 'cover_padding')}
     return hashlib.sha256(json.dumps(
-        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v3-det-only'},
+        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v4-lama-tracking'},
         sort_keys=True).encode('utf-8')).hexdigest()
 
 
@@ -3055,7 +3402,7 @@ def _ocr_segments(job_dir, source_name, o, log=None):
             frames = sorted(glob.glob(str(work / '*.jpg')))
             raw = _detect_ocr_raw(frames, interval, dur, o, log=log)
             cuts = cuts_future.result()
-        return _cluster_ocr_detections(raw, interval, dur, max_boxes=24,
+        return _cluster_ocr_detections(raw, interval, dur, max_boxes=_ocr_max_boxes(dur),
                                        scene_cuts=cuts)
     except Exception:
         return []
@@ -3349,12 +3696,12 @@ def ocr_scan_video(source, work_dir, options=None, progress=None, timeout=None):
     emit('masks', 75, 'Đang theo dõi dòng chữ và tạo vùng che…')
     cuts = _scene_cut_times(work, str(source),
                             timeout=max(10.0, deadline - time.monotonic()))
-    boxes = _cluster_ocr_detections(raw, interval, dur, max_boxes=24,
+    boxes = _cluster_ocr_detections(raw, interval, dur, max_boxes=_ocr_max_boxes(dur),
                                     scene_cuts=cuts)
     validation = _validate_ocr_scan_boxes(boxes)
     if not validation['ok']:
         boxes = _limit_ocr_boxes(
-            [b for b in boxes if b[4] <= OCR_MAX_WIDTH and b[5] <= 0.13], 24)
+            [b for b in boxes if b[4] <= OCR_MAX_WIDTH and b[5] <= 0.13], _ocr_max_boxes(dur))
         validation = _validate_ocr_scan_boxes(boxes)
     candidates = []
     for i, frame in enumerate(frames):
@@ -3864,7 +4211,7 @@ def run_unit_checks():
     assert 'h264_nvenc' in video_codec_args('h264_nvenc','fast') and 'h264_qsv' in video_codec_args('h264_qsv','quality') and 'h264_amf' in video_codec_args('h264_amf','balanced')
     assert 'noise=' not in nc and 'chroma_radius=1' in nc and 'iw/' not in nc and 'trunc(iw*' not in nc
     many=[(i,i+1,0.05+(i%5)*0.18,0.05+(i//5)*0.12,0.08,0.03) for i in range(40)]
-    merged=_merge_ocr_boxes(many); assert 0 < len(merged) <= 24
+    merged=_merge_ocr_boxes(many); assert 0 < len(merged) <= 128
     simple=_simplify_ocr_boxes(many); assert 0 < len(simple) <= 8
     assert all(b[5] <= OCR_MAX_HEIGHT and b[4]*b[5] <= OCR_MAX_AREA for b in merged+simple)
     # Screenshot regression: a 65%-high union/face box and a guessed band are
@@ -4297,7 +4644,7 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
                 chain += ';' + _blurred_cover_chain('vsrc', 'v0', boxes, o, size,
                                                     tag='ocrsimple', use_enable=True, ocr=True)
             elif segs:
-                boxes = _merge_ocr_boxes(segs, max_boxes=24,
+                boxes = _merge_ocr_boxes(segs, max_boxes=128,
                                          sensitivity=o['cover_sensitivity'])
                 chain += ';' + _blurred_cover_chain('vsrc', 'v0', boxes, o, size,
                                                     tag='ocr', use_enable=True, ocr=True)

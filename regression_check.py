@@ -392,14 +392,19 @@ def check_voice_ocr_aspect_subtitle_regressions():
     # inside the 5-minute total, cache key tracks boxes.
     P._inpaint_unit_check()
     assert P._inpaint_budget_seconds(300) == 150.0
-    assert P.INPAINT_MAX_MASK_COVERAGE <= 0.45
+    assert P.INPAINT_MAX_MASK_COVERAGE <= 0.62
     pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
     for needle in ('inpaint_ocr_source', '_text_glyph_mask', 'INPAINT_TELEA',
-                   'glyph-telea-v1', "('inpaint', 'none', cleaned)"):
+                   'lama-glyph-v2', "('inpaint', 'none', cleaned)"):
         assert needle in pipe_src, needle
     assert 'opencv-python-headless' in (ROOT / 'requirements.txt').read_text(encoding='utf-8')
     # Speed: detector-only OCR (no cls/rec), parallel engines, learned
     # zone gating, background OCR->inpaint chain, NVENC balanced p3/CQ21.
+    for needle in ('LAMA_MODEL_SHA256', '_build_lama_plates',
+                   '_glyph_residual', '_ocr_max_boxes', 'fill_boxes=True',
+                   'VDT_NO_LAMA_DOWNLOAD'):
+        assert needle in pipe_src, needle
+    assert P._ocr_max_boxes(75) >= 64
     for needle in ('use_cls=False, use_rec=False', 'OCR_DET_ONLY_SCORE',
                    '_ocr_worker_count', "zones = ('bottom',)",
                    "'balanced':('p3','21')", '_cleaned_source'):
@@ -644,8 +649,8 @@ def check_performance_pipeline_regressions():
     # OCR sampling/cache: short clips sample every second for accuracy,
     # and a second call reuses boxes without rescanning.
     assert P._ocr_sample_interval(30) == 1.0
-    assert P._ocr_sample_interval(74) == 1.5
-    assert P._ocr_sample_interval(300) == 1.5
+    assert P._ocr_sample_interval(74) == 1.0
+    assert P._ocr_sample_interval(300) == 1.25
     assert P._ocr_sample_interval(600) >= 3.0
     old_ocr = P._ocr_segments
     calls = []

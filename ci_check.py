@@ -89,7 +89,7 @@ assert '/api/ocr-scan' in _main and 'retry_ocr_scan' in _main, 'OCR scan endpoin
 for needle in ('ocrAiFallback','ocr_ai_fallback','AI vision','Qwen-VL'):
     assert needle not in html and needle not in js and needle not in _main and needle not in _pipe, f'AI vision removal regressed: {needle}'
 assert 'OCR chạy hoàn toàn trên máy' in html, 'local OCR notice lost'
-for needle in ('inpaint_ocr_source','_text_glyph_mask','INPAINT_TELEA','_inpaint_budget_seconds'):
+for needle in ('inpaint_ocr_source','_text_glyph_mask','INPAINT_TELEA','_inpaint_budget_seconds','LAMA_MODEL_SHA256','_build_lama_plates','_glyph_residual','_ocr_max_boxes'):
     assert needle in _pipe, f'natural inpaint cover lost: {needle}'
 assert 'Smart Cover' in html, 'Smart Cover label lost'
 for needle in ('use_cls=False, use_rec=False','_ocr_worker_count',"'balanced':('p3','21')"):
