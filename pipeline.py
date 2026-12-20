@@ -1079,6 +1079,18 @@ def _terminate_process(proc):
         except Exception:
             pass
 
+
+def _ffmpeg_progress_position(stats,best_frame=-1,best_sec=-1.0):
+    """Parse one FFmpeg -progress snapshot; out_time_ms is microseconds."""
+    raw_frame=str(stats.get('frame','')).strip()
+    frame=int(raw_frame) if raw_frame.isdigit() else best_frame
+    sec=best_sec
+    for key in ('out_time_us','out_time_ms'):
+        raw=str(stats.get(key,'')).strip()
+        if raw.lstrip('-').isdigit():
+            sec=max(sec,int(raw)/1e6)
+    return frame,sec
+
 def _run_ffmpeg_progress(cmd, cwd, dur, progress=None, log=None, encoder='ffmpeg', stall_timeout=RENDER_STALL_TIMEOUT):
     """Chạy FFmpeg với watchdog theo frame/out_time thật.
 
@@ -1114,12 +1126,7 @@ def _run_ffmpeg_progress(cmd, cwd, dur, progress=None, log=None, encoder='ffmpeg
             break
         if line and '=' in line:
             k,v=line.strip().split('=',1); stats[k]=v
-            frame=int(stats.get('frame') or 0) if str(stats.get('frame','')).isdigit() else best_frame
-            sec=best_sec
-            for key in ('out_time_ms','out_time_us'):
-                if stats.get(key):
-                    try: sec=max(sec,int(stats[key])/1e6)
-                    except Exception: pass
+            frame,sec=_ffmpeg_progress_position(stats,best_frame,best_sec)
             if frame>best_frame or sec>best_sec+0.05:
                 best_frame=max(best_frame,frame); best_sec=max(best_sec,sec); last_advance=now
                 if progress and (best_sec-last_reported>=0.25 or best_sec>=dur):
@@ -1150,25 +1157,44 @@ def _run_ffmpeg_progress(cmd, cwd, dur, progress=None, log=None, encoder='ffmpeg
 
 def _watchdog_unit_check():
     import tempfile
-    code=("import time; print('frame=0',flush=True); "
-          "print('out_time_ms=1000000',flush=True); time.sleep(5)")
-    started=time.monotonic()
-    try:
-        _run_ffmpeg_progress([sys.executable,'-c',code],tempfile.gettempdir(),10,
-                             encoder='h264_nvenc',stall_timeout=0.3)
-    except RenderStalledError as e:
-        assert e.encoder=='h264_nvenc' and time.monotonic()-started<3
+    # Parser checks are safe in every runtime, including the packaged GUI exe.
+    assert _ffmpeg_progress_position({'frame':'30','out_time_ms':'1000000'})==(30,1.0)
+    assert _ffmpeg_progress_position({'frame':'31','out_time_us':'1250000'},30,1.0)==(31,1.25)
+    assert _ffmpeg_progress_position({'frame':'bad','out_time_ms':'bad'},30,1.0)==(30,1.0)
+    if getattr(sys,'frozen',False):
+        # Packaged selftest: sys.executable is VideoDubTool.exe (console=False),
+        # not Python, so `sys.executable -c ...` cannot simulate FFmpeg progress
+        # and previously tripped the 2-second simulated watchdog. Exercise the
+        # real progress runner with bundled FFmpeg instead, allowing generous
+        # startup time; the real render watchdog below remains 25 seconds.
+        stats=_run_ffmpeg_progress(
+            ['ffmpeg','-hide_banner','-loglevel','error','-progress','pipe:1','-nostats',
+             '-f','lavfi','-i','testsrc=size=160x90:rate=10:duration=1',
+             '-c:v','libx264','-pix_fmt','yuv420p','-f','null','-'],
+            tempfile.gettempdir(),1,encoder='libx264',stall_timeout=15)
+        assert int(stats.get('frame') or 0)>0
     else:
-        raise AssertionError('watchdog did not stop stalled process')
-    ok=("print('frame=30',flush=True); print('out_time_ms=1000000',flush=True); "
-        "print('progress=end',flush=True)")
-    stats=_run_ffmpeg_progress([sys.executable,'-c',ok],tempfile.gettempdir(),1,
-                               encoder='libx264',stall_timeout=2)
-    assert stats.get('frame')=='30'
+        # Source/CI simulation: here sys.executable really is Python. Keep the
+        # short timeouts so a stalled child is proven to be terminated quickly.
+        code=("import time; print('frame=0',flush=True); "
+              "print('out_time_ms=1000000',flush=True); time.sleep(5)")
+        started=time.monotonic()
+        try:
+            _run_ffmpeg_progress([sys.executable,'-c',code],tempfile.gettempdir(),10,
+                                 encoder='h264_nvenc',stall_timeout=0.3)
+        except RenderStalledError as e:
+            assert e.encoder=='h264_nvenc' and time.monotonic()-started<3
+        else:
+            raise AssertionError('watchdog did not stop stalled process')
+        ok=("print('frame=30',flush=True); print('out_time_ms=1000000',flush=True); "
+            "print('progress=end',flush=True)")
+        stats=_run_ffmpeg_progress([sys.executable,'-c',ok],tempfile.gettempdir(),1,
+                                   encoder='libx264',stall_timeout=2)
+        assert stats.get('frame')=='30'
+    assert RENDER_STALL_TIMEOUT==25.0  # real renders keep the stall watchdog
     safe=_sanitized_ffmpeg_cmd(['ffmpeg','-i','private-name.mp4','-filter_complex',
                                 "subtitles=secret.srt:force_style='FontName=Arial'",'out.mp4'])
     assert 'private-name' not in safe and 'secret.srt' not in safe and '<output>' in safe
-
 
 def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=None, progress=None, log=None, encoder=None):
     """Chạy ffmpeg trong thư mục job; options=None giữ nguyên hành vi cũ.
