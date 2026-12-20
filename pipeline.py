@@ -855,64 +855,386 @@ def _numeric_box(box, size):
     return px, py, max(2, pw), max(2, ph)
 
 
+OCR_MAX_WIDTH = 0.97
+OCR_MAX_HEIGHT = 0.17
+OCR_MAX_AREA = 0.15
+OCR_MIN_WIDTH = 0.018
+OCR_MIN_HEIGHT = 0.010
+
+
+def _ocr_confidence_threshold(sensitivity=50):
+    """Higher sensitivity may admit weaker text, but never face-like guesses."""
+    try:
+        sensitivity = float(sensitivity)
+    except (TypeError, ValueError):
+        sensitivity = 50
+    sensitivity = max(0.0, min(100.0, sensitivity))
+    return max(0.58, min(0.92, 0.92 - sensitivity * 0.0034))
+
+
+def _meaningful_ocr_text(text):
+    text = str(text or '').strip()
+    chars = [c for c in text if c.isalnum()]
+    return len(chars) >= 2 and len(chars) / max(1, len(text)) >= 0.35
+
+
+def _coalesce_intervals(intervals, gap=1.5, max_intervals=40):
+    vals = []
+    for item in intervals or []:
+        try:
+            a, b = float(item[0]), float(item[1])
+        except Exception:
+            continue
+        if b >= a:
+            vals.append((max(0.0, a), max(0.0, b)))
+    vals.sort()
+    merged = []
+    for a, b in vals:
+        if merged and a <= merged[-1][1] + gap:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    while len(merged) > max_intervals:
+        gaps = [(merged[i + 1][0] - merged[i][1], i) for i in range(len(merged) - 1)]
+        i = min(gaps)[1]
+        merged[i] = (merged[i][0], merged[i + 1][1])
+        del merged[i + 1]
+    return tuple(merged)
+
+
+def _box_intervals(box):
+    if len(box) > 6 and box[6]:
+        return _coalesce_intervals(box[6])
+    return _coalesce_intervals([(box[0], box[1])])
+
+
+def _sanitize_ocr_box(box, score=None, text=None, sensitivity=50, pad=True):
+    """Return a text-like OCR box or None.
+
+    This is deliberately stricter than RapidOCR itself: a face/body or a
+    whole-frame union is not a subtitle line.  Caps are applied before any
+    merging and again in the FFmpeg chain, so one bad detection can never
+    blur most of the picture.
+    """
+    try:
+        t0, t1, x, y, w, h = [float(v) for v in box[:6]]
+    except Exception:
+        return None
+    if not all(v == v and abs(v) != float('inf') for v in (t0, t1, x, y, w, h)):
+        return None
+    if score is not None:
+        try:
+            if float(score) < _ocr_confidence_threshold(sensitivity):
+                return None
+        except (TypeError, ValueError):
+            return None
+    if text is not None and not _meaningful_ocr_text(text):
+        return None
+    # A tall rectangle needs much stronger evidence than a normal text line;
+    # this rejects gray subtitle-band/face false positives at ordinary scores.
+    if score is not None and float(box[5]) > 0.085 and float(score) < 0.90:
+        return None
+    # Clip a partly off-frame line, but do not shrink an oversized detection
+    # into acceptance: its original size is the evidence it is not one line.
+    if w < OCR_MIN_WIDTH or h < OCR_MIN_HEIGHT:
+        return None
+    if w > OCR_MAX_WIDTH or h > OCR_MAX_HEIGHT or w * h > OCR_MAX_AREA:
+        return None
+    if w / h < 0.8 or w / h > 45:
+        return None
+    if x < 0:
+        w += x; x = 0.0
+    if y < 0:
+        h += y; y = 0.0
+    w = min(w, 1.0 - x); h = min(h, 1.0 - y)
+    if x >= 1 or y >= 1 or w < OCR_MIN_WIDTH or h < OCR_MIN_HEIGHT:
+        return None
+    if pad:
+        x = max(0.0, x - 0.004); y = max(0.0, y - 0.003)
+        w = min(OCR_MAX_WIDTH, 1.0 - x, w + 0.008)
+        h = min(OCR_MAX_HEIGHT, 1.0 - y, h + 0.006)
+    intervals = _box_intervals(box) if len(box) > 6 else _coalesce_intervals([(t0, t1)])
+    if not intervals:
+        intervals = ((max(0.0, t0), max(0.0, t1)),)
+    return [intervals[0][0], intervals[-1][1], x, y, w, h, intervals]
+
+
+def _sanitize_ocr_boxes(segs, sensitivity=50):
+    out = []
+    for seg in segs or []:
+        if len(seg) < 6:
+            continue
+        box = _sanitize_ocr_box(seg, sensitivity=sensitivity, pad=False)
+        if box:
+            out.append(box)
+    return out
+
+
 def _box_union(a, b):
     x0, y0 = min(a[2], b[2]), min(a[3], b[3])
     x1 = max(a[2] + a[4], b[2] + b[4]); y1 = max(a[3] + a[5], b[3] + b[5])
-    return [min(a[0], b[0]), max(a[1], b[1]), x0, y0, x1 - x0, y1 - y0]
+    intervals = _coalesce_intervals(list(_box_intervals(a)) + list(_box_intervals(b)))
+    return [intervals[0][0], intervals[-1][1], x0, y0, x1 - x0, y1 - y0, intervals]
 
 
-def _merge_ocr_boxes(segs, max_boxes=12):
-    """Merge nearby/time-overlapping OCR boxes and hard-cap filter graph size."""
-    boxes = [list(map(float, seg)) for seg in (segs or []) if len(seg) >= 6]
+def _box_iou(a, b):
+    x0, y0 = max(a[2], b[2]), max(a[3], b[3])
+    x1, y1 = min(a[2] + a[4], b[2] + b[4]), min(a[3] + a[5], b[3] + b[5])
+    inter = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+    union = a[4] * a[5] + b[4] * b[5] - inter
+    return inter / union if union else 0.0
+
+
+def _can_merge_ocr_boxes(a, b):
+    """Only fragments of the same text line may union; never distant boxes."""
+    time_close = any(x[0] <= y[1] + 1.25 and y[0] <= x[1] + 1.25
+                     for x in _box_intervals(a) for y in _box_intervals(b))
+    if not time_close:
+        return False
+    vertical_overlap = min(a[3] + a[5], b[3] + b[5]) - max(a[3], b[3])
+    same_line = vertical_overlap >= 0.5 * min(a[5], b[5])
+    if not same_line:
+        return False
+    horizontal_gap = max(b[2] - (a[2] + a[4]), a[2] - (b[2] + b[4]), 0.0)
+    if horizontal_gap > max(0.025, 0.9 * min(a[5], b[5])):
+        return False
+    union = _box_union(a, b)
+    if union[4] > OCR_MAX_WIDTH or union[5] > OCR_MAX_HEIGHT or union[4] * union[5] > OCR_MAX_AREA:
+        return False
+    # A diagonal/empty union is not a text line even if each fragment is.
+    return union[4] * union[5] <= 1.8 * (a[4] * a[5] + b[4] * b[5]) + 0.004
+
+
+def _ocr_box_priority(box):
+    covered = sum(b - a for a, b in _box_intervals(box))
+    return covered * (0.35 + min(0.15, box[4] * box[5]))
+
+
+def _limit_ocr_boxes(boxes, max_boxes):
+    boxes = list(boxes)
+    if len(boxes) > max_boxes:
+        boxes = sorted(boxes, key=_ocr_box_priority, reverse=True)[:max_boxes]
+    # Defence in depth: many individually-small false positives must not add
+    # up to a mostly blurred frame at any one moment.
+    while len(boxes) > 1:
+        worst_time, worst_coverage = None, 0.0
+        for box in boxes:
+            for start, _end in _box_intervals(box):
+                coverage = sum(b[4] * b[5] for b in boxes
+                               if any(a <= start <= z for a, z in _box_intervals(b)))
+                if coverage > worst_coverage:
+                    worst_time, worst_coverage = start, coverage
+        if worst_coverage <= 0.38:
+            break
+        active = [b for b in boxes if any(a <= worst_time <= z for a, z in _box_intervals(b))]
+        boxes.remove(min(active, key=_ocr_box_priority))
+    return sorted(boxes, key=lambda b: (b[0], b[3], b[2]))
+
+
+def _merge_ocr_boxes(segs, max_boxes=24, sensitivity=50):
+    """Merge same-line fragments only; excess boxes are dropped, not unioned."""
+    boxes = _sanitize_ocr_boxes(segs, sensitivity=sensitivity)
     changed = True
     while changed:
         changed = False
         for i in range(len(boxes)):
             for j in range(i + 1, len(boxes)):
-                a, b = boxes[i], boxes[j]
-                time_close = a[0] <= b[1] + 1.0 and b[0] <= a[1] + 1.0
-                near = (a[2] <= b[2] + b[4] + 0.03 and b[2] <= a[2] + a[4] + 0.03 and
-                        a[3] <= b[3] + b[5] + 0.03 and b[3] <= a[3] + a[5] + 0.03)
-                if time_close and near:
-                    boxes[i] = _box_union(a, b); del boxes[j]
+                if _can_merge_ocr_boxes(boxes[i], boxes[j]):
+                    boxes[i] = _box_union(boxes[i], boxes[j]); del boxes[j]
                     changed = True; break
-            if changed: break
-    while len(boxes) > max_boxes:
-        best = None
-        for i in range(len(boxes)):
-            for j in range(i + 1, len(boxes)):
-                u = _box_union(boxes[i], boxes[j])
-                cost = u[4] * u[5] - boxes[i][4] * boxes[i][5] - boxes[j][4] * boxes[j][5]
-                if best is None or cost < best[0]: best = (cost, i, j, u)
-        _, i, j, u = best; boxes[i] = u; del boxes[j]
-    return [tuple(b) for b in sorted(boxes, key=lambda b: (b[0], b[3], b[2]))]
+            if changed:
+                break
+    return [tuple(b) for b in _limit_ocr_boxes(boxes, max_boxes)]
 
 
-def _simplify_ocr_boxes(segs, max_bands=3):
-    """Fallback cover: a few always-on union bands, no per-box enable timing."""
-    bands = []
-    for seg in sorted((list(map(float, s)) for s in (segs or [])), key=lambda s: (s[3], s[2])):
-        hit = next((b for b in bands if seg[3] <= b[3] + b[5] + 0.04 and b[3] <= seg[3] + seg[5] + 0.04), None)
-        if hit is None: bands.append(seg)
-        else: hit[:] = _box_union(hit, seg)
-    while len(bands) > max_bands:
-        bands.sort(key=lambda b: b[3])
-        gaps = [(bands[i + 1][3] - (bands[i][3] + bands[i][5]), i) for i in range(len(bands) - 1)]
-        i = min(gaps)[1]; bands[i] = _box_union(bands[i], bands[i + 1]); del bands[i + 1]
-    return [tuple(b) for b in bands]
+def _simplify_ocr_boxes(segs, max_boxes=8, sensitivity=50):
+    """Stall fallback: fewer timed text boxes, never always-on union bands."""
+    return _merge_ocr_boxes(segs, max_boxes=max_boxes, sensitivity=sensitivity)
 
 
-def _blurred_cover_chain(src, dst, boxes, o, size, tag='c', use_enable=True):
+def _ocr_detection_box(points, frame_w, frame_h, score, text, sensitivity=50,
+                       t0=0.0, t1=0.0):
+    """Validate a RapidOCR quadrilateral and convert it to an axis box."""
+    try:
+        pts = [(float(p[0]), float(p[1])) for p in points]
+        fw, fh = float(frame_w), float(frame_h)
+    except Exception:
+        return None
+    if len(pts) != 4 or fw <= 0 or fh <= 0:
+        return None
+    if any(x < -0.05 * fw or x > 1.05 * fw or y < -0.05 * fh or y > 1.05 * fh
+           for x, y in pts):
+        return None
+    def dist(a, b):
+        return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
+    top, right, bottom, left = (dist(pts[0], pts[1]), dist(pts[1], pts[2]),
+                                dist(pts[2], pts[3]), dist(pts[3], pts[0]))
+    if min(top, bottom) <= 0 or min(left, right) <= 0:
+        return None
+    if min(top, bottom) / max(top, bottom) < 0.55:
+        return None
+    if min(left, right) / max(left, right) < 0.55:
+        return None
+    # Reject a strongly skewed quad; its axis-aligned bounds would cover a
+    # large non-text triangle/rectangle around the actual detection.
+    import math
+    angle = abs(math.degrees(math.atan2(pts[1][1] - pts[0][1], pts[1][0] - pts[0][0])))
+    if min(angle, abs(180 - angle)) > 25:
+        return None
+    polygon_area = abs(sum(pts[i][0] * pts[(i + 1) % 4][1] -
+                           pts[(i + 1) % 4][0] * pts[i][1] for i in range(4))) / 2
+    bbox_w = max(p[0] for p in pts) - min(p[0] for p in pts)
+    bbox_h = max(p[1] for p in pts) - min(p[1] for p in pts)
+    if bbox_w <= 0 or bbox_h <= 0 or polygon_area / (bbox_w * bbox_h) < 0.55:
+        return None
+    # Use edge lengths, not the inflated axis bounds of a slightly rotated box.
+    w = ((top + bottom) / 2) / fw
+    h = ((left + right) / 2) / fh
+    cx = sum(p[0] for p in pts) / 4 / fw
+    cy = sum(p[1] for p in pts) / 4 / fh
+    return _sanitize_ocr_box([t0, t1, cx - w / 2, cy - h / 2, w, h],
+                             score=score, text=text, sensitivity=sensitivity)
+
+
+def _ocr_detections_from_result(result, frame_w, frame_h, sensitivity=50,
+                                t0=0.0, t1=0.0):
+    out = []
+    for item in result or []:
+        try:
+            points, text, score = item[0], item[1], float(item[2])
+        except Exception:
+            continue
+        box = _ocr_detection_box(points, frame_w, frame_h, score, text,
+                                 sensitivity=sensitivity, t0=t0, t1=t1)
+        if box:
+            out.append(box + [score, str(text)])
+    return out
+
+
+def _cluster_ocr_detections(raw, interval, duration, max_boxes=24):
+    """Keep persistent/high-confidence text; drop one-frame false positives."""
+    import statistics
+    clusters = []
+    for det in sorted(raw or [], key=lambda d: (d[0], d[3], d[2])):
+        best, best_score = None, -1.0
+        for cluster in clusters:
+            rep = cluster['rep']
+            iou = _box_iou(det, rep)
+            cx = abs((det[2] + det[4] / 2) - (rep[2] + rep[4] / 2))
+            cy = abs((det[3] + det[5] / 2) - (rep[3] + rep[5] / 2))
+            same_place = (iou >= 0.30 or
+                          (cx <= max(0.03, 0.6 * max(det[4], rep[4])) and
+                           cy <= max(0.025, 0.75 * max(det[5], rep[5])) and
+                           0.5 <= det[4] / max(rep[4], 1e-9) <= 2.0 and
+                           0.5 <= det[5] / max(rep[5], 1e-9) <= 2.0))
+            if same_place and iou > best_score:
+                best, best_score = cluster, iou
+        if best is None:
+            clusters.append({'rep': list(det[:7]), 'items': [det]})
+        else:
+            best['items'].append(det)
+            items = best['items']
+            best['rep'] = [items[0][0], items[-1][1]] + [
+                statistics.median([d[i] for d in items]) for i in range(2, 6)] + [()]
+    boxes = []
+    for cluster in clusters:
+        items = cluster['items']
+        distinct_times = {round(float(d[0]), 3) for d in items}
+        max_score = max(float(d[7]) for d in items)
+        if len(distinct_times) < 2 and max_score < 0.86:
+            continue
+        geometry = [statistics.median([d[i] for d in items]) for i in range(2, 6)]
+        if geometry[3] > 0.085 and not ((len(distinct_times) >= 3 and max_score >= 0.82)
+                                        or max_score >= 0.92):
+            continue
+        intervals = _coalesce_intervals(
+            [(d[0], d[1]) for d in items], gap=max(1.5, float(interval) * 1.6))
+        covered = sum(b - a for a, b in intervals)
+        if duration and covered >= 0.8 * duration and len(distinct_times) >= 3:
+            intervals = ((0.0, float(duration)),)
+        box = _sanitize_ocr_box([intervals[0][0], intervals[-1][1]] + geometry + [intervals],
+                                pad=False)
+        if box:
+            boxes.append((covered * (0.5 + max_score), box))
+    boxes.sort(key=lambda item: item[0], reverse=True)
+    return _merge_ocr_boxes([box for _priority, box in boxes[:max_boxes]],
+                            max_boxes=max_boxes)
+
+
+def ocr_preview_image(path, sensitivity=50):
+    """OCR one preview frame; return only sanitized text-line boxes."""
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+        from PIL import Image
+    except Exception as e:
+        raise RuntimeError('OCR chưa sẵn sàng trong bản cài đặt này.') from e
+    with Image.open(path) as image:
+        fw, fh = image.size
+    result, _ = RapidOCR()(str(path))
+    # A single frame has no persistence evidence, so keep a confidence floor.
+    detections = _ocr_detections_from_result(
+        result, fw, fh, sensitivity=min(float(sensitivity), 70))
+    detections.sort(key=lambda d: d[7], reverse=True)
+    kept = []
+    for det in detections:
+        if any(_box_iou(det, other) >= 0.60 for other in kept):
+            continue
+        kept.append(det)
+        if len(kept) >= 12:
+            break
+    return [{'x': round(d[2], 4), 'y': round(d[3], 4), 'w': round(d[4], 4),
+             'h': round(d[5], 4), 'score': round(float(d[7]), 3)}
+            for d in sorted(kept, key=lambda d: (d[3], d[2]))]
+
+
+def transform_ocr_box_to_output(box, source_size, options=None):
+    """Map a source-normalized box to the aspect canvas; clip crop overflow.
+
+    Returns (clipped_box, visible_fraction), or None when fill/crop removes
+    the box.  Render still blurs in source coordinates before aspect, which
+    also covers the blurred-pad background; this transform is used to drop
+    boxes that cannot be seen and to keep preview geometry honest.
+    """
+    o = normalize_render_options(options)
+    out_size = aspect_output_size(source_size, o)
+    if not out_size:
+        return tuple(box), 1.0
+    sw, sh = float(source_size[0]), float(source_size[1])
+    ow, oh = float(out_size[0]), float(out_size[1])
+    if o['aspect_mode'] == 'fill':
+        scale = max(ow / sw, oh / sh)
+    else:
+        scale = min(ow / sw, oh / sh)
+    scaled_w, scaled_h = sw * scale, sh * scale
+    fx = 0.5 + o['aspect_offset_x'] / 100
+    fy = 0.5 + o['aspect_offset_y'] / 100
+    origin_x = (ow - scaled_w) * fx
+    origin_y = (oh - scaled_h) * fy
+    x = (origin_x + float(box[2]) * scaled_w) / ow
+    y = (origin_y + float(box[3]) * scaled_h) / oh
+    w = float(box[4]) * scaled_w / ow
+    h = float(box[5]) * scaled_h / oh
+    x0, y0 = max(0.0, x), max(0.0, y)
+    x1, y1 = min(1.0, x + w), min(1.0, y + h)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    clipped = list(box)
+    clipped[2:6] = [x0, y0, x1 - x0, y1 - y0]
+    return tuple(clipped), ((x1 - x0) * (y1 - y0)) / max(w * h, 1e-12)
+
+
+def _blurred_cover_chain(src, dst, boxes, o, size, tag='c', use_enable=True, ocr=False):
     """One blurred full-frame branch, numeric crops/overlays for every box.
 
-    The old graph split/scaled/boxblurred per OCR box with expressions such as
-    scale=iw/17:ih/17.  A short text box could shrink to 2 px high, where
-    boxblur radius 2 is invalid; that branch then produced no frames and the
-    overlay waited forever at frame 0 for every encoder.  Here all geometry
-    is precomputed from ffprobe, the tiny intermediate is at least 8x8, and
-    scale-back dimensions are exact.
+    OCR boxes are re-sanitized here as defence in depth and each patch has a
+    feathered alpha edge.  Manual blur is the only path allowed to cover a
+    user-selected full band.
     """
-    boxes = [tuple(map(float, b)) for b in boxes]
+    if ocr:
+        boxes = _merge_ocr_boxes(boxes, max_boxes=24,
+                                 sensitivity=o.get('cover_sensitivity', 50))
+    else:
+        boxes = [tuple(map(float, b[:6])) for b in boxes if len(b) >= 6]
     if not boxes or not size:
         return f'[{src}]null[{dst}]'
     sw, sh = _even_at_least(size[0]), _even_at_least(size[1])
@@ -930,30 +1252,42 @@ def _blurred_cover_chain(src, dst, boxes, o, size, tag='c', use_enable=True):
         parts.append(f"[cblur{tag}]split={len(boxes)}" + ''.join(f'[{b}]' for b in blurred))
     current = f'cmain{tag}'
     for i, box in enumerate(boxes):
-        t0, t1 = box[0], box[1]
         x, y, w, h = _numeric_box(box[2:6], (sw, sh))
+        feather = max(2, min(12, round(min(w, h) * 0.18)))
         patch = f'cp{tag}_{i}'
-        parts.append(f'[{blurred[i]}]crop=w={w}:h={h}:x={x}:y={y}[{patch}]')
+        parts.append(
+            f'[{blurred[i]}]crop=w={w}:h={h}:x={x}:y={y},format=rgba,'
+            f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':"
+            f"a='255*clip(min(X\\,W-1-X)/{feather}\\,0\\,1)*"
+            f"clip(min(Y\\,H-1-Y)/{feather}\\,0\\,1)'[{patch}]")
         out = dst if i == len(boxes) - 1 else f'cm{tag}_{i}'
-        enable = f":enable='between(t,{max(0.0,t0):.2f},{max(t0,t1):.2f})'" if use_enable else ''
+        enable = ''
+        if use_enable:
+            intervals = _coalesce_intervals(_box_intervals(box), max_intervals=40)
+            expr = '+'.join(f'between(t,{a:.2f},{max(a,b):.2f})' for a, b in intervals)
+            enable = f":enable='{expr}'"
         parts.append(f'[{current}][{patch}]overlay=x={x}:y={y}{enable}[{out}]')
         current = out
     return ';'.join(parts)
 
 
 def _blur_chain(src, dst, x, y, w, h, o, tag, enable=None, size=(1280, 720)):
-    """Compatibility wrapper for one manual/OCR region."""
+    """Compatibility wrapper for one manual region."""
     t0, t1 = enable if enable else (0.0, 0.0)
     return _blurred_cover_chain(src, dst, [(t0, t1, x, y, w, h)], o, size,
                                 tag=tag, use_enable=bool(enable))
 
 
 def _ocr_segments(job_dir, source_name, o):
-    """Dò chữ gốc bằng RapidOCR trên khung hình mẫu; trả [(start,end,x,y,w,h)] theo tỉ lệ.
-    Trả [] nếu thiếu thư viện/không thấy chữ để render tự lùi về che vùng."""
+    """Detect persistent text lines; return timed, sanitized OCR boxes.
+
+    No valid OCR means [] and render covers nothing.  It must not fall back
+    to a full manual band, because the user asked for exact text boxes.
+    """
     import glob, os, shutil
     try:
         from rapidocr_onnxruntime import RapidOCR
+        from PIL import Image
     except Exception:
         return []
     work = Path(job_dir) / 'ocr_frames'
@@ -962,31 +1296,22 @@ def _ocr_segments(job_dir, source_name, o):
         dur = max(1.0, duration(Path(job_dir) / source_name))
         interval = max(1.0, dur / 240)  # tối đa ~240 khung mẫu
         run(['ffmpeg', '-y', '-v', 'error', '-i', source_name,
-             '-vf', f'fps=1/{interval:.3f},scale=960:-2', '-q:v', '4',
+             '-vf', f'fps=1/{interval:.3f},scale=960:-2,setsar=1', '-q:v', '4',
              str(work / '%05d.jpg')], cwd=job_dir)
         engine = RapidOCR()
-        threshold = 0.90 - o['cover_sensitivity'] * 0.005
         raw = []
         for i, frame in enumerate(sorted(glob.glob(str(work / '*.jpg')))):
             try:
-                from PIL import Image
-                fw, fh = Image.open(frame).size
+                with Image.open(frame) as image:
+                    fw, fh = image.size
                 result, _ = engine(frame)
             except Exception:
                 continue
-            if not result:
-                continue
             t0 = i * interval
-            for box, _text, score in result:
-                if float(score) < threshold:
-                    continue
-                xs = [float(pt[0]) for pt in box]; ys = [float(pt[1]) for pt in box]
-                x = max(0.0, min(xs) / fw - 0.01); y = max(0.0, min(ys) / fh - 0.008)
-                w = min(1 - x, (max(xs) - min(xs)) / fw + 0.02)
-                h = min(1 - y, (max(ys) - min(ys)) / fh + 0.016)
-                if w >= 0.02 and h >= 0.012:
-                    raw.append([t0, t0 + interval, x, y, w, h])
-        return _merge_ocr_boxes(raw, max_boxes=12)
+            raw.extend(_ocr_detections_from_result(
+                result, fw, fh, sensitivity=o['cover_sensitivity'],
+                t0=t0, t1=min(dur, t0 + interval)))
+        return _cluster_ocr_detections(raw, interval, dur, max_boxes=24)
     except Exception:
         return []
     finally:
@@ -1126,12 +1451,28 @@ def video_codec_args(encoder, speed='balanced'):
     return ['-c:v','libx264','-preset',preset,'-crf',crf,'-threads','4','-x264opts','rc-lookahead=10:sync-lookahead=0','-pix_fmt','yuv420p']
 
 def _video_size(path):
+    """Display-oriented coded size (swap for 90/270-degree rotation)."""
     try:
-        out = run(['ffprobe','-v','error','-select_streams','v:0','-show_entries','stream=width,height','-of','csv=p=0',str(path)]).decode().strip()
-        w,h = out.split(',')[:2]; return int(w),int(h)
+        out = run(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+                   '-show_entries', 'stream=width,height:stream_tags=rotate:stream_side_data=rotation',
+                   '-of', 'json', str(path)])
+        stream = json.loads(out.decode())['streams'][0]
+        w, h = int(stream['width']), int(stream['height'])
+        rotation = 0
+        try:
+            rotation = int((stream.get('tags') or {}).get('rotate') or 0)
+        except Exception:
+            pass
+        for side in stream.get('side_data_list') or []:
+            try:
+                rotation = int(side.get('rotation') or rotation)
+            except Exception:
+                pass
+        if abs(rotation) % 180 == 90:
+            w, h = h, w
+        return w, h
     except Exception:
         return None
-
 
 def run_unit_checks():
     """Kiểm tra hồi quy không cần mạng: catalog giọng, tuning, nhạc, phụ đề/che chữ."""
@@ -1168,10 +1509,34 @@ def run_unit_checks():
     assert 'h264_nvenc' in video_codec_args('h264_nvenc','fast') and 'h264_qsv' in video_codec_args('h264_qsv','quality') and 'h264_amf' in video_codec_args('h264_amf','balanced')
     assert 'noise=' not in nc and 'chroma_radius=1' in nc and 'iw/' not in nc and 'trunc(iw*' not in nc
     many=[(i,i+1,0.05+(i%5)*0.18,0.05+(i//5)*0.12,0.08,0.03) for i in range(40)]
-    merged=_merge_ocr_boxes(many); assert 0 < len(merged) <= 12
-    simple=_simplify_ocr_boxes(many); assert 0 < len(simple) <= 3
-    ocr_chain=_blurred_cover_chain('vsrc','v0',[(0,4,.6192,.2188,.1856,.057),(0,75,.516,.6467,.0658,.0371)],normalize_render_options({'cover_strength':100}),(1280,720),tag='ocr')
-    assert ocr_chain.count('boxblur=')==1 and 'scale=iw/' not in ocr_chain and 'crop=w=238:h=42:x=792:y=156' in ocr_chain
+    merged=_merge_ocr_boxes(many); assert 0 < len(merged) <= 24
+    simple=_simplify_ocr_boxes(many); assert 0 < len(simple) <= 8
+    assert all(b[5] <= OCR_MAX_HEIGHT and b[4]*b[5] <= OCR_MAX_AREA for b in merged+simple)
+    # Screenshot regression: a 65%-high union/face box and a guessed band are
+    # rejected; only the actual subtitle line survives.
+    screenshot=[(0,74,0,0,1,.65),(0,74,.22,.70,.56,.09),(0,74,.18,.82,.64,.055)]
+    assert len(_merge_ocr_boxes(screenshot))==2 and max(b[5] for b in _merge_ocr_boxes(screenshot)) <= .09
+    assert _sanitize_ocr_box((0,1,.2,.2,.5,.4)) is None
+    assert _sanitize_ocr_box((0,1,.1,.8,.8,.05),score=.60,text='phụ đề gốc',sensitivity=70) is None
+    assert _sanitize_ocr_box((0,1,.1,.8,.8,.05),score=.95,text='!!!',sensitivity=70) is None
+    distant=_merge_ocr_boxes([(0,2,.1,.05,.5,.04),(0,2,.1,.85,.5,.04)])
+    assert len(distant)==2 and all(b[5] <= .05 for b in distant)
+    det=_ocr_detections_from_result([
+        ([[100,600],[700,600],[700,640],[100,640]],'phụ đề gốc',.96),
+        ([[200,50],[700,50],[700,450],[200,450]],'khuôn mặt',.99),
+        ([[100,100],[700,250],[650,300],[50,150]],'skewed text',.99),
+    ],960,720,sensitivity=70,t0=0,t1=1)
+    assert len(det)==1 and det[0][5] < .08, det
+    clustered=_cluster_ocr_detections(
+        det+_ocr_detections_from_result([([[100,600],[700,600],[700,640],[100,640]],'câu tiếp theo',.94)],960,720,sensitivity=70,t0=1,t1=2)
+        +_ocr_detections_from_result([([[300,100],[600,100],[600,180],[300,180]],'false face',.72)],960,720,sensitivity=70,t0=0,t1=1),
+        interval=1,duration=10)
+    assert len(clustered)==1 and clustered[0][3] > .75, clustered
+    transformed=transform_ocr_box_to_output((0,1,.18,.45,.64,.06),(576,1024),{'aspect_ratio':'1:1','aspect_mode':'fill'})
+    assert transformed and .35 < transformed[0][3] < .55 and transformed[1] > .9, transformed
+    assert transform_ocr_box_to_output((0,1,.18,.90,.64,.06),(576,1024),{'aspect_ratio':'1:1','aspect_mode':'fill'}) is None
+    ocr_chain=_blurred_cover_chain('vsrc','v0',[(0,4,.6192,.2188,.1856,.057),(0,75,.516,.6467,.0658,.0371)],normalize_render_options({'cover_strength':100}),(1280,720),tag='ocr',ocr=True)
+    assert ocr_chain.count('boxblur=')==1 and 'scale=iw/' not in ocr_chain and 'geq=' in ocr_chain and "a='255*clip" in ocr_chain
     assert 'scale=40:22' in ocr_chain  # tiny intermediate stays >=8px for boxblur
     # Fallback regression: detailed+simple OCR stall at frame 0, no-cover must
     # still be attempted with the same encoder (not banned across stages).
@@ -1185,7 +1550,7 @@ def run_unit_checks():
     try:
         globals()['_render_once']=_fake_render_once
         globals()['choose_video_encoder']=lambda options=None:'h264_nvenc'
-        globals()['_ocr_segments']=lambda *a,**k:[(0,4,.6,.2,.18,.05)]
+        globals()['_ocr_segments']=lambda *a,**k:[(0,4,0,0,1,.65),(0,4,.6,.2,.18,.05)]
         assert render('/tmp','in.mp4','voice.wav','sub.srt','out.mp4',{'cover_mode':'ocr_bbox','aspect_ratio':'1:1','aspect_mode':'fill'})=='ok'
         assert _attempts==[('detailed','ocr_bbox','h264_nvenc'),('simple','ocr_bbox','h264_nvenc'),('none','none','h264_nvenc')],_attempts
     finally:
@@ -1433,17 +1798,25 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
             if not size: raise RuntimeError('Không đọc được kích thước video để che text gốc.')
             segs = o.get('_ocr_segments')
             if segs is None: segs = _ocr_segments(job_dir, source_name, o)
+            segs = _sanitize_ocr_boxes(segs, sensitivity=o['cover_sensitivity'])
+            if segs and o['aspect_ratio'] != 'original' and o['aspect_mode'] == 'fill':
+                segs = [b for b in segs
+                        if (transform_ocr_box_to_output(b, size, o) or (None, 0))[1] >= 0.15]
             if segs and stage == 'simple':
-                boxes = _simplify_ocr_boxes(segs)
+                boxes = _simplify_ocr_boxes(segs, sensitivity=o['cover_sensitivity'])
                 chain += ';' + _blurred_cover_chain('vsrc', 'v0', boxes, o, size,
-                                                    tag='ocrsimple', use_enable=False)
+                                                    tag='ocrsimple', use_enable=True, ocr=True)
             elif segs:
-                boxes = _merge_ocr_boxes(segs, max_boxes=12)
+                boxes = _merge_ocr_boxes(segs, max_boxes=24,
+                                         sensitivity=o['cover_sensitivity'])
                 chain += ';' + _blurred_cover_chain('vsrc', 'v0', boxes, o, size,
-                                                    tag='ocr', use_enable=True)
+                                                    tag='ocr', use_enable=True, ocr=True)
             else:
-                chain += ';' + _blurred_cover_chain(
-                    'vsrc', 'v0', [(0, 0, 0, y, 1, h)], o, size, tag='ocrfallback', use_enable=False)
+                # Exact OCR was requested: covering a guessed full band is
+                # the screenshot bug, so leave the picture untouched.
+                chain += ';[vsrc]null[v0]'
+                if log:
+                    log('OCR không thấy dòng chữ đủ tin cậy; không che cả dải để tránh làm mờ nhầm hình.')
         else:
             chain += ';[vsrc]null[v0]'
         afilter, asize = aspect_filter('v0', 'v1', size, o)

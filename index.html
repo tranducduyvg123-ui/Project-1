@@ -93,7 +93,7 @@
           <div class="orig origtop">TEXT GỐC Ở TRÊN · ORIGINAL TITLE</div>
           <div class="orig origbot">原始字幕<br><span>Phụ đề gốc cháy sẵn trong video</span></div>
           <div id="coverPreview"></div>
-          <div id="ocrBoxes" hidden><span class="bbox" style="top:6%">OCR · tiêu đề gốc · 82%</span><span class="bbox" style="top:62%">OCR · phụ đề gốc · 97%</span><span class="bbox" style="top:80%">OCR · dòng nhỏ · 74%</span></div>
+          <div id="ocrBoxes" hidden aria-label="Khung OCR xem trước"></div>
           <span id="subPreviewText">Đây là phụ đề mới sau khi dịch</span></div>
           <div class="safezone" id="safeZone" hidden><span>Vùng an toàn Shorts/Reels/TikTok</span></div></div>
           <p class="small muted center" id="aspectPreviewLabel">Khung mẫu 16:9 — chỉnh ở các tab dưới, xem trước đổi ngay.</p>
@@ -140,7 +140,8 @@
             <label>Độ mạnh blur <span><input id="coverBlur" type="range" min="1" max="50" value="20"> <output id="coverBlurOut">20</output></span></label>
             <label>Độ đục vùng che <span><input id="coverOpacity" type="range" min="0" max="100" value="100"> <output id="coverOpacityOut">100%</output></span></label>
           </div></details>
-          <p class="small muted">Chỉ còn làm mờ vùng thủ công và OCR cao cấp tự dò chữ; OCR không dò thấy sẽ lùi về làm mờ vùng.</p>
+          <div class="inline"><button type="button" class="ghost" id="ocrPreviewBtn">Dò OCR trên khung file đã chọn</button><span id="ocrPreviewMsg" class="small muted">Chưa dò thật: khung vàng trên hình chỉ là mẫu nhỏ đúng dòng chữ.</span></div>
+          <p class="small muted">OCR chỉ che dòng chữ đủ tin cậy, có giới hạn chiều cao/diện tích và mép mờ dần. Không dò thấy chữ thì không che cả dải để tránh làm mờ nhầm hình.</p>
         </div>
         <div class="tabpanel" data-panel="aspect" hidden>
           <div class="grid aspectgrid">

@@ -80,6 +80,7 @@ function renderFiles(){
  const fc=selectedFiles.map((x,i)=>`<article class="videocard ${x.selected?'':'off'}"><label class="vcheck"><input type="checkbox" data-filecheck="${i}" ${x.selected?'checked':''}><span>Chọn</span></label>${x.thumb?`<img class="vthumb" src="${x.thumb}" alt="">`:'<div class="vthumb vplaceholder">▶</div>'}<div class="vmeta"><b title="${esc(x.file.name)}">${esc(x.file.name)}</b><small>${fmtSize(x.file.size)} · ${fmtDur(x.duration)}${x.width?` · ${x.width}×${x.height}`:''}</small></div><button type="button" class="ghost vpreview" data-previewfile="${i}">Xem</button><button type="button" data-rmfile="${i}" aria-label="Bỏ file">✕</button></article>`).join('');
  $('#fileNames').innerHTML=(links.length||selectedFiles.length)?`<div class="vtools"><span>${links.filter(u=>linkState.get(u)).length+selectedFiles.filter(x=>x.selected).length}/${links.length+selectedFiles.length} video đã chọn</span><button type="button" class="ghost" data-selectall="1">Chọn tất cả</button><button type="button" class="ghost" data-selectall="0">Bỏ chọn</button></div>`+lc+fc:'';
  updateCounts();
+ if (typeof updatePreview === 'function') updatePreview();
 }
 async function probeFile(x){const v=document.createElement('video');v.muted=true;v.playsInline=true;v.preload='metadata';v.src=x.url;await new Promise(r=>{v.onloadedmetadata=r;v.onerror=r;setTimeout(r,4000);});x.duration=v.duration;x.width=v.videoWidth;x.height=v.videoHeight;try{v.currentTime=Math.min(1,(v.duration||2)/10);await new Promise(r=>{v.onseeked=r;v.onerror=r;setTimeout(r,3000);});const c=document.createElement('canvas');c.width=320;c.height=Math.max(90,Math.round(320*(v.videoHeight||9)/(v.videoWidth||16)));c.getContext('2d').drawImage(v,0,0,c.width,c.height);x.thumb=c.toDataURL('image/jpeg',.72);}catch{}renderFiles();}
 function addFiles(list){[...list].filter(f=>f.type.startsWith('video/')||/\.(mp4|mov|mkv|webm|avi)$/i.test(f.name)).forEach(f=>{if(!selectedFiles.some(x=>x.file.name===f.name&&x.file.size===f.size)){const x={file:f,selected:true,url:URL.createObjectURL(f),thumb:'',duration:NaN,width:0,height:0};selectedFiles.push(x);probeFile(x);}});renderFiles();}
@@ -295,23 +296,32 @@ function updatePreview() {
   txt.style.background = o.sub_box ? `rgba(0,0,0,${o.sub_box_opacity})` : 'transparent';
   txt.style.padding = o.sub_box ? '2px 10px' : '0';
   const box = $('#subPreview');
+  if (txt.parentElement !== box) box.append(txt); // burned subtitle uses final canvas, not cropped source scene
   box.style.alignItems = o.sub_position === 'top' ? 'flex-start' : 'flex-end';
   txt.style.margin = `${Math.min(o.sub_margin_v, 80)}px 0`;
   const cov = $('#coverPreview');
   let y = o.cover_y, h = o.cover_height;
   if (o.cover_region === 'bottom') { y = 82; h = 18; }
   if (o.cover_region === 'top') { y = 0; h = 15; }
-  cov.style.display = o.cover_mode === 'none' ? 'none' : 'block';
+  // OCR must never preview as a full-width band: only its text boxes show.
+  cov.style.display = o.cover_mode === 'blur' ? 'block' : 'none';
   cov.style.top = y + '%'; cov.style.height = Math.min(h, 100 - y) + '%';
-  cov.style.background = o.cover_mode === 'ocr_bbox' ? 'rgba(255,230,0,.18)' : 'rgba(255,255,255,.25)';
-  cov.style.border = o.cover_mode === 'ocr_bbox' ? '2px dashed #ffe600' : 'none';
-  cov.style.backdropFilter = (o.cover_mode === 'blur' || o.cover_mode === 'ocr_bbox')
-    ? `blur(${Math.min(o.cover_mode === 'blur' ? o.cover_blur : o.cover_strength / 4, 24)}px)` : 'none';
+  cov.style.background = 'rgba(255,255,255,.25)';
+  cov.style.border = 'none';
+  cov.style.backdropFilter = o.cover_mode === 'blur' ? `blur(${Math.min(o.cover_blur, 24)}px)` : 'none';
+  const previewItem = selectedFiles.find(x => x.selected);
+  const previewKey = previewItem ? previewItem.file.name + ':' + previewItem.file.size : '';
+  if (window._ocrPreviewSensitivity !== undefined &&
+      (window._ocrPreviewSensitivity !== o.cover_sensitivity || window._ocrPreviewFile !== previewKey)) {
+    window._ocrPreviewSensitivity = undefined; window._ocrPreviewFile = undefined;
+    renderOcrBoxes(OCR_SAMPLE_BOXES, false);
+    const msg = $('#ocrPreviewMsg'); if (msg) msg.textContent = 'File hoặc độ nhạy đã đổi; bấm dò lại để xem khung OCR thật.';
+  }
   $('#ocrBoxes').hidden=o.cover_mode!=='ocr_bbox';
   const names={none:'không che',blur:'làm mờ vùng thủ công',ocr_bbox:'OCR cao cấp tự dò chữ'};
-  const ratios={'original':16/9,'9:16':9/16,'16:9':16/9,'1:1':1,'4:5':4/5};
+  const ratios={'9:16':9/16,'16:9':16/9,'1:1':1,'4:5':4/5};
   const modes={fit:'Vừa khung',fill:'Lấp đầy/cắt',blur_pad:'Nền mờ'};
-  const tr=ratios[o.aspect_ratio]||16/9, sr=16/9;
+  const sr=(previewItem?.width && previewItem?.height) ? previewItem.width/previewItem.height : 16/9, tr=o.aspect_ratio==='original' ? sr : (ratios[o.aspect_ratio]||sr);
   box.style.aspectRatio=String(tr); box.style.width=`min(100%, calc(52vh * ${tr}))`; box.style.marginInline='auto';
   const scene=$('#aspectScene'), bg=$('#aspectBg');
   let sw,sh;
@@ -321,10 +331,57 @@ function updatePreview() {
   scene.style.left=((100-sw)*(0.5+o.aspect_offset_x/100))+'%';
   scene.style.top=((100-sh)*(0.5+o.aspect_offset_y/100))+'%';
   bg.hidden=o.aspect_mode!=='blur_pad'||o.aspect_ratio==='original';
-  $('#aspectPreviewLabel').textContent=o.aspect_ratio==='original'?'Khung mẫu gốc 16:9 — chỉnh ở các tab dưới, xem trước đổi ngay.':`Xem trước ${o.aspect_ratio} · ${modes[o.aspect_mode]} · lệch ${o.aspect_offset_x}/${o.aspect_offset_y}`;
+  $('#aspectPreviewLabel').textContent=o.aspect_ratio==='original'?`Khung nguồn ${previewItem?.width ? previewItem.width+'×'+previewItem.height : 'mẫu 16:9'} — chỉnh ở các tab dưới, xem trước đổi ngay.`:`Xem trước ${o.aspect_ratio} · ${modes[o.aspect_mode]} · lệch ${o.aspect_offset_x}/${o.aspect_offset_y}`;
   $('#previewState').textContent='Đang xem: tỉ lệ '+(o.aspect_ratio==='original'?'gốc':o.aspect_ratio+' '+modes[o.aspect_mode])+'; che text gốc = '+names[o.cover_mode];
   $('#configSummary').textContent=`Tỉ lệ: ${o.aspect_ratio==='original'?'gốc':o.aspect_ratio+' ('+modes[o.aspect_mode]+', lệch '+o.aspect_offset_x+'/'+o.aspect_offset_y+')'}. Phụ đề: ${o.sub_font} ${o.sub_size}px${o.sub_bold?' đậm':''}, chữ ${o.sub_color.toUpperCase()}, viền ${o.sub_outline_color.toUpperCase()} ${o.sub_outline}px, ${o.sub_box?'có hộp nền':'không hộp nền'}, ${o.sub_position==='top'?'trên':'dưới'}. Che text gốc: ${names[o.cover_mode]}${o.cover_mode==='ocr_bbox'?' (độ nhạy '+o.cover_sensitivity+'%)':''}.`;
 }
+const OCR_SAMPLE_BOXES = [
+  {x:.18,y:.06,w:.64,h:.055,score:.82},
+  {x:.14,y:.76,w:.72,h:.06,score:.97}
+];
+function renderOcrBoxes(boxes, actual=false) {
+  const wrap = $('#ocrBoxes'); if (!wrap) return;
+  wrap.replaceChildren(...(boxes || []).map(b => {
+    const el = document.createElement('span'); el.className = 'bbox';
+    el.style.left = (b.x * 100) + '%'; el.style.top = (b.y * 100) + '%';
+    el.style.width = (b.w * 100) + '%'; el.style.height = (b.h * 100) + '%';
+    el.textContent = (actual ? 'OCR ' : 'Mẫu OCR ') + Math.round((b.score || 0) * 100) + '%';
+    return el;
+  }));
+}
+renderOcrBoxes(OCR_SAMPLE_BOXES, false);
+async function previewOcrBoxes() {
+  const btn = $('#ocrPreviewBtn'), msg = $('#ocrPreviewMsg');
+  const item = selectedFiles.find(x => x.selected);
+  if (!item) { msg.textContent = 'Hãy chọn một file video local trước; link chưa dò OCR xem trước được.'; return; }
+  btn.disabled = true; msg.textContent = 'Đang lấy một khung hình và dò chữ...';
+  try {
+    const video = document.createElement('video');
+    video.muted = true; video.playsInline = true; video.preload = 'auto'; video.src = item.url;
+    await new Promise((resolve, reject) => { video.onloadedmetadata = resolve; video.onerror = reject; setTimeout(resolve, 4000); });
+    video.currentTime = Math.min(1, Math.max(.1, (video.duration || 2) / 10));
+    await new Promise(resolve => { video.onseeked = resolve; video.onerror = resolve; setTimeout(resolve, 3000); });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.min(960, video.videoWidth || 960);
+    canvas.height = Math.max(2, Math.round(canvas.width * (video.videoHeight || 540) / (video.videoWidth || 960)));
+    canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', .88));
+    if (!blob) throw new Error('Không lấy được khung hình từ file đã chọn.');
+    const form = new FormData();
+    form.append('file', blob, 'ocr-preview.jpg');
+    form.append('sensitivity', $('#coverSensitivity').value);
+    const response = await fetch('/api/ocr-preview', {method:'POST', body:form});
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || 'Không dò được OCR trên khung này.');
+    $('#coverMode').value = 'ocr_bbox'; syncCoverCards();
+    window._ocrPreviewSensitivity = Number($('#coverSensitivity').value); window._ocrPreviewFile = item.file.name + ':' + item.file.size;
+    renderOcrBoxes(data.boxes || [], true); updatePreview();
+    msg.textContent = data.count ? `Đã dò thật: ${data.count} dòng chữ sẽ được che trên khung mẫu này.` : 'Không thấy dòng chữ đủ tin cậy trên khung này; app sẽ không che cả dải.';
+  } catch (e) {
+    msg.textContent = e.message || 'Không dò được OCR trên khung này.';
+  } finally { btn.disabled = false; }
+}
+$('#ocrPreviewBtn')?.addEventListener('click', previewOcrBoxes);
 document.querySelectorAll('.stylebox input, .stylebox select').forEach(el => el.addEventListener('input', updatePreview));
 updatePreview();
 

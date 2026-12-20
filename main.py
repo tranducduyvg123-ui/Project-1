@@ -240,6 +240,38 @@ def voice_preview(body: VoicePreview):
     except Exception as e: raise HTTPException(502,f'Không tạo được giọng mẫu: {str(e)[:200]}')
     return FileResponse(out,media_type='audio/mpeg',filename='voice-preview.mp3')
 
+@app.post('/api/ocr-preview')
+def ocr_preview(file: UploadFile = File(...), sensitivity: int = Form(70)):
+    """Preview sanitized OCR boxes on one frame captured from a local video."""
+    ext = Path(file.filename or '').suffix.lower()
+    if ext not in ('.jpg', '.jpeg', '.png', '.webp'):
+        raise HTTPException(400, 'Khung xem trước OCR phải là ảnh jpg, png hoặc webp.')
+    if not 0 <= sensitivity <= 100:
+        raise HTTPException(400, 'Độ nhạy OCR phải từ 0 đến 100.')
+    tmp = paths.DATA_DIR / f'ocr-preview-{uuid.uuid4().hex}{ext}'
+    size = 0
+    try:
+        with open(tmp, 'wb') as out:
+            while True:
+                chunk = file.file.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > 8 * 1024 * 1024:
+                    raise HTTPException(400, 'Khung xem trước OCR quá lớn (tối đa 8 MB).')
+                out.write(chunk)
+        if size < 1024:
+            raise HTTPException(400, 'Khung xem trước OCR trống hoặc quá nhỏ.')
+        boxes = P.ocr_preview_image(tmp, sensitivity=sensitivity)
+        return {'boxes': boxes, 'count': len(boxes)}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(400, f'Không dò được chữ trên khung xem trước: {str(e)[:180]}')
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 # ---------- công việc ----------
 @app.get('/api/jobs')
 def list_jobs():
