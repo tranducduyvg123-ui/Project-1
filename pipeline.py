@@ -683,13 +683,17 @@ def _gemini_generate(system, payload, max_tokens=4096):
         with urllib.request.urlopen(req, timeout=120) as r:
             data = json.loads(r.read().decode('utf-8'))
     except urllib.error.HTTPError as e:
-        if e.code in (400, 401, 403):
-            raise RuntimeError('Khóa Gemini không đúng, không có quyền, hoặc mô hình không khả dụng. Kiểm tra lại trong Cài đặt.')
-        if e.code == 404:
-            raise RuntimeError('Không tìm thấy mô hình Gemini này. Kiểm tra lại tên mô hình, ví dụ gemini-2.5-flash.')
-        if e.code == 429:
-            raise RuntimeError('Gemini đang giới hạn tần suất/hết hạn mức. Chờ một lúc rồi thử lại.')
-        raise RuntimeError(f'Gemini trả lỗi HTTP {e.code}. Thử lại sau.')
+        # Gemini hay trả 400 cho khóa sai (API_KEY_INVALID) thay vì 401;
+        # đọc body chỉ để phân loại, không chép nguyên văn/khóa vào thông báo.
+        try:
+            detail = e.read().decode('utf-8', 'replace').lower()
+        except Exception:
+            detail = ''
+        if e.code == 400 and ('api key' in detail or 'api_key' in detail):
+            raise RuntimeError(_provider_http_error('Google Gemini', 401, model))
+        if e.code == 400 and 'model' in detail:
+            raise RuntimeError(_provider_http_error('Google Gemini', 404, model))
+        raise RuntimeError(_provider_http_error('Google Gemini', e.code, model))
     except Exception as e:
         raise RuntimeError(f'Không kết nối được Gemini: {type(e).__name__}')
     try:
@@ -706,6 +710,39 @@ _COMPAT = {
     'custom': ('', 'CUSTOM_API_KEY', 'CUSTOM_MODEL', '', 'Custom'),
 }
 
+# Tên model DeepSeek đã khai tử 24/07/2026: cấu hình cũ còn lưu hai tên này
+# phải tự chuyển sang model hiện hành, nếu không cả dịch lẫn kiểm tra khóa
+# đều bị API trả 400 dù khóa và số dư vẫn tốt.
+_RETIRED_MODELS = {'deepseek': {'deepseek-chat': 'deepseek-flash',
+                                'deepseek-reasoner': 'deepseek-flash'}}
+
+
+def _provider_http_error(label, code, model=''):
+    """Thông báo tiếng Việt theo mã HTTP của nhà cung cấp dịch.
+
+    Không chép nguyên văn body lỗi (có thể chứa chi tiết không cần thiết);
+    chỉ phân loại theo mã để người dùng biết sửa khóa, nạp số dư, đổi model
+    hay chờ giới hạn tần suất.
+    """
+    if code == 401:
+        return f'Khóa API {label} không đúng hoặc đã bị thu hồi. Tạo khóa mới tại trang quản trị {label} rồi nhập lại trong Cài đặt.'
+    if code == 402:
+        return f'Tài khoản {label} không đủ số dư để gọi API. Nạp thêm số dư rồi thử lại; khóa vẫn giữ nguyên.'
+    if code == 403:
+        return f'Khóa API {label} không có quyền dùng mô hình này. Kiểm tra quyền của khóa và mô hình đã chọn trong Cài đặt.'
+    if code == 404:
+        return f'Không tìm thấy mô hình {model or label} tại {label}. Kiểm tra lại tên mô hình trong Cài đặt.'
+    if code == 400:
+        return (f'{label} từ chối yêu cầu (HTTP 400), thường do tên mô hình không còn khả dụng'
+                + (f': {model}.' if model else '.')
+                + ' Kiểm tra lại tên mô hình trong Cài đặt.')
+    if code == 429:
+        return f'{label} đang giới hạn tần suất hoặc hết hạn mức. Chờ một lúc rồi thử lại.'
+    if code >= 500:
+        return f'Máy chủ {label} đang lỗi (HTTP {code}). Thử lại sau ít phút.'
+    return f'{label} trả lỗi HTTP {code}. Thử lại sau.'
+
+
 def _compat_generate(provider, system, payload, max_tokens=4096):
     import urllib.error, urllib.request
     base, key_env, model_env, default_model, label = _COMPAT[provider]
@@ -717,6 +754,7 @@ def _compat_generate(provider, system, payload, max_tokens=4096):
     if not key:
         raise RuntimeError(f'Chưa nhập khóa API {label}. Mở Cài đặt để nhập khóa.')
     model = os.environ.get(model_env, default_model).strip() or default_model
+    model = _RETIRED_MODELS.get(provider, {}).get(model, model)
     if not model or len(model) > 120 or any(ch.isspace() for ch in model):
         raise RuntimeError(f'Tên mô hình {label} chưa đúng.')
     body = json.dumps({'model': model, 'temperature': 0.2, 'max_tokens': max_tokens,
@@ -728,13 +766,7 @@ def _compat_generate(provider, system, payload, max_tokens=4096):
         with urllib.request.urlopen(req, timeout=120) as r:
             data = json.loads(r.read().decode('utf-8'))
     except urllib.error.HTTPError as e:
-        if e.code in (400, 401, 403):
-            raise RuntimeError(f'Khóa {label} không đúng, không có quyền, hoặc mô hình không khả dụng.')
-        if e.code == 404:
-            raise RuntimeError(f'Không tìm thấy mô hình/địa chỉ {label}. Kiểm tra lại model và Base URL.')
-        if e.code == 429:
-            raise RuntimeError(f'{label} đang giới hạn tần suất/hết hạn mức. Chờ một lúc rồi thử lại.')
-        raise RuntimeError(f'{label} trả lỗi HTTP {e.code}. Thử lại sau.')
+        raise RuntimeError(_provider_http_error(label, e.code, model))
     except Exception as e:
         raise RuntimeError(f'Không kết nối được {label}: {type(e).__name__}')
     try:
@@ -2488,6 +2520,89 @@ def _video_size(path):
     except Exception:
         return None
 
+def _compat_api_unit_check():
+    """DeepSeek test-key/translation share one request path; mock HTTP codes.
+
+    Regression: saved model deepseek-chat (retired) + lumped 400/401/403
+    message made a good key look broken. Assert retired-name migration,
+    exact URL/header/body, and distinct Vietnamese 401/402/404/429 errors.
+    """
+    import io, urllib.error, urllib.request
+    saved_env = {k: os.environ.get(k) for k in
+                 ('DEEPSEEK_API_KEY', 'DEEPSEEK_MODEL', 'TRANSLATE_PROVIDER',
+                  'GEMINI_API_KEY', 'GEMINI_MODEL')}
+    saved_open = urllib.request.urlopen
+    seen = []
+    class _Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self):
+            return json.dumps({'choices': [{'message': {'content': 'ok'}}]}).encode()
+    try:
+        os.environ['DEEPSEEK_API_KEY'] = 'sk-test-not-real'
+        os.environ['DEEPSEEK_MODEL'] = 'deepseek-chat'  # retired saved value
+        os.environ['TRANSLATE_PROVIDER'] = 'deepseek'
+        def fake_ok(req, timeout=None):
+            seen.append(req); return _Resp()
+        urllib.request.urlopen = fake_ok
+        assert provider_generate('Trả lời ngắn gọn.', 'ok', max_tokens=64) == 'ok'
+        req = seen[-1]
+        assert req.full_url == 'https://api.deepseek.com/v1/chat/completions', req.full_url
+        assert req.get_header('Authorization') == 'Bearer sk-test-not-real'
+        assert req.get_header('Content-type') == 'application/json'
+        body = json.loads(req.data.decode('utf-8'))
+        assert body['model'] == 'deepseek-flash', body  # retired name migrated
+        assert body['messages'][1] == {'role': 'user', 'content': 'ok'}
+        expect = {401: 'không đúng hoặc đã bị thu hồi', 402: 'không đủ số dư',
+                  404: 'Không tìm thấy mô hình', 429: 'giới hạn tần suất',
+                  400: 'tên mô hình không còn khả dụng'}
+        for code, needle in expect.items():
+            def fake_err(req, timeout=None, code=code):
+                raise urllib.error.HTTPError(req.full_url, code, 'err', {}, io.BytesIO(b'{}'))
+            urllib.request.urlopen = fake_err
+            try:
+                provider_generate('x', 'ok', max_tokens=64)
+                raise AssertionError(f'HTTP {code} must raise')
+            except RuntimeError as e:
+                assert needle in str(e), (code, e)
+                assert 'sk-test-not-real' not in str(e)
+        # Gemini shares the same test-key endpoint: assert its URL/header/body
+        # and that 400 API_KEY_INVALID is reported as a bad key, not [object].
+        os.environ['GEMINI_API_KEY'] = 'AIza-test-not-real'
+        os.environ['GEMINI_MODEL'] = 'gemini-2.5-flash'
+        os.environ['TRANSLATE_PROVIDER'] = 'gemini'
+        class _GResp(_Resp):
+            def read(self):
+                return json.dumps({'candidates': [{'content': {'parts': [{'text': 'ok'}]}}]}).encode()
+        urllib.request.urlopen = lambda req, timeout=None: (seen.append(req), _GResp())[1]
+        assert provider_generate('Trả lời ngắn gọn.', 'ok', max_tokens=64) == 'ok'
+        req = seen[-1]
+        assert req.full_url == ('https://generativelanguage.googleapis.com/v1beta/models/'
+                                'gemini-2.5-flash:generateContent'), req.full_url
+        assert req.get_header('X-goog-api-key') == 'AIza-test-not-real'
+        gbody = json.loads(req.data.decode('utf-8'))
+        assert gbody['contents'][0]['parts'][0]['text'] == 'ok'
+        assert gbody['generationConfig']['maxOutputTokens'] == 64
+        for code, payload, needle in (
+                (400, b'{"error":{"message":"API key not valid","status":"INVALID_ARGUMENT"}}', 'không đúng hoặc đã bị thu hồi'),
+                (404, b'{"error":{"message":"model not found"}}', 'Không tìm thấy mô hình'),
+                (429, b'{}', 'giới hạn tần suất')):
+            def fake_gerr(req, timeout=None, code=code, payload=payload):
+                raise urllib.error.HTTPError(req.full_url, code, 'err', {}, io.BytesIO(payload))
+            urllib.request.urlopen = fake_gerr
+            try:
+                provider_generate('x', 'ok', max_tokens=64)
+                raise AssertionError(f'Gemini HTTP {code} must raise')
+            except RuntimeError as e:
+                assert needle in str(e), (code, e)
+                assert 'AIza-test-not-real' not in str(e)
+    finally:
+        urllib.request.urlopen = saved_open
+        for k, v in saved_env.items():
+            if v is None: os.environ.pop(k, None)
+            else: os.environ[k] = v
+
+
 def run_unit_checks():
     """Kiểm tra hồi quy không cần mạng: catalog giọng, tuning, nhạc, phụ đề/che chữ."""
     validate_voice_catalog()
@@ -2559,6 +2674,7 @@ def run_unit_checks():
         assert asz==(1080,1920) and needle in af and 'setsar=1' in af
     assert video_codec_args('libx264','balanced')[1:6]==['libx264','-preset','veryfast','-crf','20']
     _douyin_url_unit_check()
+    _compat_api_unit_check()
     _cookie_unit_check()
     _tts_fallback_unit_check()
     _watchdog_unit_check()

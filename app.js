@@ -12,10 +12,11 @@ async function api(url, opts) {
   const j = await r.json().catch(() => ({}));
   if (!r.ok) {
     const d = j.detail ?? j.message ?? j.error;
-    const msg = typeof d === 'string' ? d
-      : Array.isArray(d) ? d.map(x => x?.msg || x?.message || JSON.stringify(x)).join('; ')
-      : d && typeof d === 'object' ? (d.msg || d.message || d.detail || JSON.stringify(d))
-      : 'Có lỗi xảy ra.';
+    const text = x => typeof x === 'string' ? x
+      : Array.isArray(x) ? x.map(text).filter(Boolean).join('; ')
+      : x && typeof x === 'object' ? text(x.msg || x.message || x.detail || x.error || '')
+      : '';
+    const msg = text(d) || 'Có lỗi xảy ra. Thử lại sau.';
     throw new Error(msg);
   }
   return j;
@@ -275,7 +276,9 @@ async function openSettings() {
   $('#customBaseUrl').value = s.custom_base_url || '';
   $('#wm').value = s.whisper_model || 'large-v3-turbo'; syncAsrRecommend(); $('#cookieSource').value = s.cookie_source || 'none';
   $('#cookieProfile').innerHTML = (s.coccoc_profiles || [{id:'Default',name:'Default'}]).map(p => `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.id)})${p.has_cookie_db ? '' : ' — chưa thấy cookie DB'}</option>`).join('');
-  $('#cookieProfile').value = s.cookie_profile || 'Default'; syncCookieProfile();
+  $('#cookieProfile').value = s.cookie_profile || 'Default';
+  if (!$('#cookieProfile').value) $('#cookieProfile').innerHTML += '<option value="Default">Default</option>', $('#cookieProfile').value = 'Default';
+  syncCookieProfile();
   $('#cookieMsg').textContent = s.has_cookie_file ? 'Đã có cookies.txt trên máy.' : ''; $('#cm').value = s.claude_model; $('#outDir').value = s.output_dir;
   $('#ver').textContent = `Phiên bản ${s.version}. Dữ liệu và nhật ký: ${s.data_dir}`;
   $('#testMsg').textContent = ''; $('#setMsg').textContent = '';
@@ -297,9 +300,9 @@ $('#pick').addEventListener('click', async () => { const d = await desktopApi().
 $('#openOut').addEventListener('click', () => api('/api/open', post({ target: 'output' })).catch(e => alert(e.message)));
 $('#openData').addEventListener('click', () => api('/api/open', post({ target: 'data' })).catch(e => alert(e.message)));
 async function saveSettings() {
-  const body = { provider: $('#provider').value, whisper_model: $('#wm').value,
+  const body = { provider: $('#provider').value || 'anthropic', whisper_model: $('#wm').value || 'large-v3-turbo',
     claude_model: $('#cm').value, custom_base_url: $('#customBaseUrl').value.trim(),
-    output_dir: $('#outDir').value, cookie_source: $('#cookieSource').value, cookie_profile: $('#cookieProfile').value };
+    output_dir: $('#outDir').value, cookie_source: $('#cookieSource').value || 'none', cookie_profile: $('#cookieProfile').value || 'Default' };
   PROVIDERS.forEach(k => { body[k + '_model'] = $('#' + k + 'Model').value.trim(); });
   if ($('#apiKey').value.trim()) body.api_key = $('#apiKey').value.trim();
   PROVIDERS.forEach(k => {

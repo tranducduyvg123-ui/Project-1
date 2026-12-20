@@ -70,6 +70,13 @@ for needle in ('.cover-section[hidden]','#coverPreview.editable','data-cover-han
 assert "'cover_x': 0" in _pipe and "'cover_width': 100" in _pipe and '[(0, 0, x, y, w, h)]' in _pipe
 for needle in ('deepseek-flash','cookieProfileWrap','cookieFileWrap','asrRecommend','useTurbo'):
     assert needle in html or needle in js, f'settings fix lost: {needle}'
-assert 'deepseek-chat' not in html and 'deepseek-chat' not in _pipe
-assert "d.map(x => x?.msg" in js and 'JSON.stringify(d)' in js, 'API error detail parsing lost'
+assert 'deepseek-chat' not in html, 'retired DeepSeek model back in UI'
+# deepseek-chat may only appear in the retired-name migration map, never as default
+assert "'deepseek-chat': 'deepseek-flash'" in _pipe and "'deepseek-flash', 'DeepSeek'" in _pipe
+for needle in ('_compat_api_unit_check','không đủ số dư','_provider_http_error'):
+    assert needle in _pipe, f'provider error handling lost: {needle}'
+_main=(ROOT/'main.py').read_text(encoding='utf-8')
+assert '_cookie_profile_default' in _main and 'max_tokens=64' in _main, 'test-key regression guard lost'
+assert "cookie_profile: $('#cookieProfile').value || 'Default'" in js, 'empty cookie profile guard lost'
+assert 'const text = x =>' in js and '[object Object]' not in js, 'API error detail parsing lost'
 print('ci_check OK')

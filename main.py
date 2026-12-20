@@ -158,7 +158,56 @@ class SettingsIn(BaseModel):
     custom_base_url: str = Field('', max_length=300)
     output_dir: str = ''
     cookie_source: Literal['none', 'coccoc', 'chrome', 'edge', 'firefox', 'file'] = 'none'
-    cookie_profile: str = Field('Default', pattern=r'^(Default|Profile \d+|Guest Profile)$')
+    cookie_profile: str = 'Default'
+
+    # Regression: dropdown profile trống (profile đã lưu không còn trong danh
+    # sách) từng gửi cookie_profile='' làm POST /api/settings trả 422, nên
+    # nút Kiểm tra khóa chết trước khi kịp gọi API và UI hiện [object Object].
+    # Giá trị trống/không hợp lệ phải về Default thay vì chặn lưu cài đặt.
+    @field_validator('cookie_profile', mode='before')
+    @classmethod
+    def _cookie_profile_default(cls, v):
+        v = str(v or '').strip()
+        return v if re.fullmatch(r'Default|Profile \d+|Guest Profile', v) else 'Default'
+
+    @field_validator('deepseek_model', mode='before')
+    @classmethod
+    def _deepseek_model_current(cls, v):
+        v = str(v or '').strip()
+        if v in ('deepseek-chat', 'deepseek-reasoner', ''):
+            return 'deepseek-flash'  # tên cũ đã khai tử 24/07/2026
+        return v
+
+    # Trường không liên quan tới khóa (cookie/whisper/provider cũ) không được
+    # chặn lưu cài đặt: test-key lưu trước rồi mới gọi API, một giá trị rỗng
+    # ở dropdown từng làm mọi nhà cung cấp (DeepSeek, Gemini...) đều lỗi 422.
+    @field_validator('provider', mode='before')
+    @classmethod
+    def _provider_default(cls, v):
+        v = str(v or '').strip()
+        return v if v in settings.PROVIDERS else 'anthropic'
+
+    @field_validator('whisper_model', mode='before')
+    @classmethod
+    def _whisper_default(cls, v):
+        v = str(v or '').strip()
+        return v if v in settings.WHISPER_MODELS else 'large-v3-turbo'
+
+    @field_validator('cookie_source', mode='before')
+    @classmethod
+    def _cookie_source_default(cls, v):
+        v = str(v or '').strip()
+        return v if v in ('none', 'coccoc', 'chrome', 'edge', 'firefox', 'file') else 'none'
+
+    @field_validator('claude_model', 'gemini_model', 'openai_model',
+                     'openrouter_model', mode='before')
+    @classmethod
+    def _model_not_empty(cls, v, info):
+        defaults = {'claude_model': 'claude-sonnet-5-5',
+                    'gemini_model': 'gemini-2.5-flash',
+                    'openai_model': 'gpt-4o-mini',
+                    'openrouter_model': 'openai/gpt-4o-mini'}
+        return str(v or '').strip() or defaults[info.field_name]
 
 
 class VoiceGenderIn(BaseModel):
@@ -196,7 +245,13 @@ def upload_cookies(file: UploadFile = File(...)):
 
 class CookieTestIn(BaseModel):
     source: Literal['none', 'coccoc', 'chrome', 'edge', 'firefox', 'file'] = 'none'
-    profile: str = Field('Default', pattern=r'^(Default|Profile \d+|Guest Profile)$')
+    profile: str = 'Default'
+
+    @field_validator('profile', mode='before')
+    @classmethod
+    def _profile_default(cls, v):
+        v = str(v or '').strip()
+        return v if re.fullmatch(r'Default|Profile \d+|Guest Profile', v) else 'Default'
 
 
 @app.post('/api/cookies/test')
@@ -237,7 +292,7 @@ def save_settings(s: SettingsIn):
 def test_key():
     provider = settings.get()['provider']
     try:
-        P.provider_generate('Trả lời ngắn gọn.', 'ok', max_tokens=8)
+        P.provider_generate('Trả lời ngắn gọn.', 'ok', max_tokens=64)
         return {'ok': True, 'message': f'Khóa {provider} hoạt động tốt.'}
     except Exception as e:
         name = type(e).__name__
