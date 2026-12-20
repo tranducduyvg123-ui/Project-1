@@ -274,6 +274,17 @@
         <datalist id="cmList"><option value="claude-sonnet-4-5"></option><option value="claude-haiku-4-5"></option><option value="claude-opus-4-5"></option></datalist>
       </div>
 
+      <label for="cookieSource">Cookie tải video (Douyin/TikTok khi bị đòi đăng nhập)</label>
+      <select id="cookieSource">
+        <option value="none">Không dùng cookie</option>
+        <option value="chrome">Lấy từ Chrome (đã đăng nhập Douyin)</option>
+        <option value="edge">Lấy từ Edge (đã đăng nhập Douyin)</option>
+        <option value="firefox">Lấy từ Firefox (đã đăng nhập Douyin)</option>
+        <option value="file">Dùng file cookies.txt đã nhập</option>
+      </select>
+      <div class="inline"><input id="cookieFile" type="file" accept=".txt"><button type="button" class="ghost" id="uploadCookies">Nhập cookies.txt</button><span id="cookieMsg" class="small" role="status"></span></div>
+      <p class="small muted">Chỉ chọn trình duyệt bạn đã đăng nhập Douyin. Cookie chỉ lưu trên máy này, không gửi đi nơi khác. Nếu Chrome chặn đọc cookie, hãy thử Edge/Firefox hoặc nhập cookies.txt.</p>
+
       <label for="outDir">Thư mục lưu video đã xuất</label>
       <div class="inline"><input id="outDir" type="text" spellcheck="false"><button type="button" class="ghost" id="pick" hidden>Chọn...</button></div>
       <div class="inline links"><button type="button" class="link" id="openOut">Mở thư mục video</button>

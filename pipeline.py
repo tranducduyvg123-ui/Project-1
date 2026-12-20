@@ -143,31 +143,74 @@ def _douyin_url_unit_check():
         assert got == want, (src, got, want)
 
 
+COOKIE_SOURCES = ('none', 'chrome', 'edge', 'firefox', 'file')
+
+
+def _cookie_opts(source=None, cookie_file=None):
+    """Tùy chọn cookie cho yt-dlp. Không bao giờ ghi giá trị cookie ra log."""
+    source = (source or os.environ.get('VDT_COOKIE_SOURCE') or 'none').strip().lower()
+    if source in ('chrome', 'edge', 'firefox'):
+        return {'cookiesfrombrowser': (source,)}
+    if source == 'file':
+        path = cookie_file or os.environ.get('VDT_COOKIE_FILE') or ''
+        if path and Path(path).is_file():
+            return {'cookiefile': str(path)}
+    return {}
+
+
+def _needs_cookies(msg):
+    return bool(re.search(r'fresh cookies|cookies? (?:are )?(?:needed|required)|login|sign in|403|verify|captcha',
+                          str(msg), re.I))
+
+
+def _cookie_unit_check():
+    assert _cookie_opts('chrome') == {'cookiesfrombrowser': ('chrome',)}
+    assert _cookie_opts('edge') == {'cookiesfrombrowser': ('edge',)}
+    assert _cookie_opts('firefox') == {'cookiesfrombrowser': ('firefox',)}
+    assert _cookie_opts('none') == {}
+    assert _cookie_opts('file', '/khong/ton/tai/cookies.txt') == {}
+    assert _needs_cookies('ERROR: Fresh cookies needed')
+    assert not _needs_cookies('HTTP Error 404')
+
+
 def download(url, job_dir, progress=None):
     import yt_dlp
     url = normalize_video_url(url)
-    opts = {
+    base = {
         'outtmpl': str(Path(job_dir) / 'source.%(ext)s'),
         'format': 'bv*[height<=1080]+ba/b[height<=1080]/b',
         'merge_output_format': 'mp4',
         'noplaylist': True, 'quiet': True, 'no_warnings': True,
         'progress_hooks': [lambda d: progress and progress(min(1,(d.get('downloaded_bytes') or 0)/max(1,d.get('total_bytes') or d.get('total_bytes_estimate') or 1)), d.get('downloaded_bytes'), d.get('total_bytes') or d.get('total_bytes_estimate'), 'byte đã tải')] if progress else [],
     }
-    try:
-        with yt_dlp.YoutubeDL(opts) as y:
-            info = y.extract_info(url, download=True)
-    except Exception as e:
-        msg = str(e)
-        if 'douyin.com' in url and re.search(
-                r'403|login|sign in|region|not available|unsupported|fresh cookies|verify',
-                msg, re.I):
-            raise RuntimeError(
-                'Douyin đang chặn tải video này (có thể do cần đăng nhập, '
-                'giới hạn khu vực hoặc chống tải tự động). Hãy mở link trên '
-                'trình duyệt để kiểm tra, thử link chia sẻ trực tiếp dạng '
-                'douyin.com/video/... , hoặc tải file video về máy rồi thêm '
-                'bằng mục file local.') from e
-        raise
+    cookie = _cookie_opts()
+    # Thử không cookie trước; nếu trang đòi cookie/đăng nhập thì tự thử lại
+    # bằng nguồn cookie đã chọn trong Cài đặt (nếu có).
+    attempts = [{}] + ([cookie] if cookie else [])
+    info = None
+    for i, extra in enumerate(attempts):
+        try:
+            with yt_dlp.YoutubeDL({**base, **extra}) as y:
+                info = y.extract_info(url, download=True)
+            break
+        except Exception as e:
+            msg = str(e)
+            last = i == len(attempts) - 1
+            if not last and _needs_cookies(msg):
+                continue
+            if 'douyin.com' in url and (_needs_cookies(msg) or re.search(
+                    r'region|not available|unsupported', msg, re.I)):
+                if cookie:
+                    hint = ('Cookie đã chọn vẫn bị Douyin từ chối (có thể đã hết hạn). '
+                            'Hãy mở Douyin trên đúng trình duyệt đã chọn, đăng nhập lại, '
+                            'rồi thử lại; hoặc nhập file cookies.txt mới trong Cài đặt.')
+                else:
+                    hint = ('Douyin yêu cầu cookie đăng nhập. Vào Cài đặt > Cookie tải video, '
+                            'chọn Chrome/Edge/Firefox (trình duyệt bạn đã đăng nhập Douyin) '
+                            'hoặc nhập file cookies.txt, rồi bấm Thử lại.')
+                raise RuntimeError('Không tải được từ Douyin. ' + hint +
+                                   ' Cách khác: tải file video về máy rồi thêm bằng mục file local.') from e
+            raise
     files = [f for f in Path(job_dir).glob('source.*') if f.suffix.lower() in ('.mp4', '.mkv', '.webm', '.mov')]
     if not files:
         raise RuntimeError('Tải xong nhưng không tìm thấy file video.')
@@ -1974,6 +2017,7 @@ def run_unit_checks():
         assert asz==(1080,1920) and needle in af and 'setsar=1' in af
     assert video_codec_args('libx264','balanced')[1:6]==['libx264','-preset','veryfast','-crf','20']
     _douyin_url_unit_check()
+    _cookie_unit_check()
     _tts_fallback_unit_check()
     _watchdog_unit_check()
     _asr_unit_check()

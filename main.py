@@ -110,7 +110,9 @@ def get_settings():
         return bool(k), (('…' + k[-4:]) if len(k) > 8 else '')
     out = {'provider': c['provider'], 'voice_gender': c.get('voice_gender','female'), 'whisper_model': c['whisper_model'],
            'whisper_models': settings.WHISPER_MODELS, 'output_dir': str(settings.output_dir()),
-           'data_dir': str(paths.DATA_DIR), 'version': __version__}
+           'data_dir': str(paths.DATA_DIR), 'version': __version__,
+           'cookie_source': c.get('cookie_source', 'none'),
+           'has_cookie_file': (paths.DATA_DIR / 'cookies.txt').is_file()}
     for name, env in [('anthropic', 'ANTHROPIC_API_KEY'), ('gemini', 'GEMINI_API_KEY'),
                       ('openai', 'OPENAI_API_KEY'), ('deepseek', 'DEEPSEEK_API_KEY'),
                       ('openrouter', 'OPENROUTER_API_KEY'), ('custom', 'CUSTOM_API_KEY')]:
@@ -139,6 +141,7 @@ class SettingsIn(BaseModel):
     custom_model: str = Field('', max_length=160, pattern=r'^[^\s]*$')
     custom_base_url: str = Field('', max_length=300)
     output_dir: str = ''
+    cookie_source: Literal['none', 'chrome', 'edge', 'firefox', 'file'] = 'none'
 
 
 class VoiceGenderIn(BaseModel):
@@ -148,6 +151,31 @@ class VoiceGenderIn(BaseModel):
 def save_voice_gender(body: VoiceGenderIn):
     settings.save(voice_gender=body.gender)
     return {'ok': True, 'voice_gender': body.gender}
+
+@app.post('/api/cookies')
+def upload_cookies(file: UploadFile = File(...)):
+    """Nhập cookies.txt (Netscape) lưu cục bộ; không trả/ghi giá trị cookie."""
+    data = file.file.read(2 * 1024 * 1024 + 1)
+    if len(data) > 2 * 1024 * 1024:
+        raise HTTPException(400, 'File cookies.txt quá lớn (tối đa 2 MB).')
+    try:
+        text = data.decode('utf-8')
+    except Exception:
+        raise HTTPException(400, 'File cookies.txt không phải văn bản UTF-8.')
+    lines = [ln for ln in text.splitlines() if ln.strip() and not ln.startswith('#')]
+    if not lines or not any(len(ln.split('\t')) >= 7 for ln in lines):
+        raise HTTPException(400, 'File không đúng định dạng cookies.txt (Netscape). '
+                                 'Hãy xuất bằng tiện ích xuất cookie rồi nhập lại.')
+    dest = paths.DATA_DIR / 'cookies.txt'
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(text, encoding='utf-8')
+    try:
+        dest.chmod(0o600)
+    except Exception:
+        pass
+    settings.save(cookie_source='file')
+    return {'ok': True, 'cookie_source': 'file', 'has_cookie_file': True}
+
 
 @app.post('/api/settings')
 def save_settings(s: SettingsIn):
@@ -165,7 +193,7 @@ def save_settings(s: SettingsIn):
                'claude_model': s.claude_model.strip(), 'gemini_model': s.gemini_model.strip(),
                'openai_model': s.openai_model.strip(), 'deepseek_model': s.deepseek_model.strip(),
                'openrouter_model': s.openrouter_model.strip(), 'custom_model': s.custom_model.strip(),
-               'custom_base_url': s.custom_base_url.strip().rstrip('/')}
+               'custom_base_url': s.custom_base_url.strip().rstrip('/'), 'cookie_source': s.cookie_source}
     for f in ('api_key', 'gemini_api_key', 'openai_api_key', 'deepseek_api_key',
               'openrouter_api_key', 'custom_api_key'):
         v = getattr(s, f)

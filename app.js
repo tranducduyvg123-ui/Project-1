@@ -232,7 +232,8 @@ async function openSettings() {
     $('#' + k + 'Model').value = s[k + '_model'] || '';
   });
   $('#customBaseUrl').value = s.custom_base_url || '';
-  $('#wm').value = s.whisper_model; $('#cm').value = s.claude_model; $('#outDir').value = s.output_dir;
+  $('#wm').value = s.whisper_model; $('#cookieSource').value = s.cookie_source || 'none';
+  $('#cookieMsg').textContent = s.has_cookie_file ? 'Đã có cookies.txt trên máy.' : ''; $('#cm').value = s.claude_model; $('#outDir').value = s.output_dir;
   $('#ver').textContent = `Phiên bản ${s.version}. Dữ liệu và nhật ký: ${s.data_dir}`;
   $('#testMsg').textContent = ''; $('#setMsg').textContent = '';
   $('#pick').hidden = !desktopApi(); syncProvider();
@@ -252,7 +253,7 @@ $('#openData').addEventListener('click', () => api('/api/open', post({ target: '
 async function saveSettings() {
   const body = { provider: $('#provider').value, whisper_model: $('#wm').value,
     claude_model: $('#cm').value, custom_base_url: $('#customBaseUrl').value.trim(),
-    output_dir: $('#outDir').value };
+    output_dir: $('#outDir').value, cookie_source: $('#cookieSource').value };
   PROVIDERS.forEach(k => { body[k + '_model'] = $('#' + k + 'Model').value.trim(); });
   if ($('#apiKey').value.trim()) body.api_key = $('#apiKey').value.trim();
   PROVIDERS.forEach(k => {
@@ -269,6 +270,14 @@ async function saveSettings() {
       ? `Đã lưu khóa (${s[k + '_key_hint']}). Để trống nếu không muốn đổi.` : 'Chưa có khóa cho nhà cung cấp này.';
   });
 }
+$('#uploadCookies').addEventListener('click', async () => {
+  const f = $('#cookieFile').files[0], m = $('#cookieMsg');
+  if (!f) { m.className = 'small bad'; m.textContent = 'Hãy chọn file cookies.txt trước.'; return; }
+  const fd = new FormData(); fd.append('file', f);
+  try { await api('/api/cookies', { method: 'POST', body: fd }); $('#cookieSource').value = 'file';
+    m.className = 'small ok'; m.textContent = 'Đã nhập cookies.txt. Bấm Thử lại ở job bị lỗi.'; }
+  catch (e) { m.className = 'small bad'; m.textContent = e.message; }
+});
 $('#saveSet').addEventListener('click', async () => {
   const m = $('#setMsg'); m.className = 'small';
   try { await saveSettings(); m.className = 'small ok'; m.textContent = 'Đã lưu.'; }

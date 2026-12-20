@@ -12,7 +12,8 @@ DEFAULTS = {'provider': 'anthropic', 'api_key': '', 'gemini_api_key': '', 'opena
             'whisper_model': 'large-v3-turbo', 'claude_model': 'claude-sonnet-5-5',
             'gemini_model': 'gemini-2.5-flash', 'openai_model': 'gpt-4o-mini',
             'deepseek_model': 'deepseek-chat', 'openrouter_model': 'openai/gpt-4o-mini',
-            'custom_model': '', 'custom_base_url': '', 'output_dir': '', 'voice_gender': 'female'}
+            'custom_model': '', 'custom_base_url': '', 'output_dir': '', 'voice_gender': 'female',
+            'cookie_source': 'none'}
 _cfg = {}
 _key_from_config = False
 _keys_from_config = set()
@@ -34,6 +35,8 @@ def load():
         _cfg['provider'] = 'anthropic'
     if _cfg.get('voice_gender') not in ('female', 'male'):
         _cfg['voice_gender'] = 'female'
+    if _cfg.get('cookie_source') not in ('none', 'chrome', 'edge', 'firefox', 'file'):
+        _cfg['cookie_source'] = 'none'
     apply_env()
 
 
@@ -73,3 +76,5 @@ def apply_env():
     os.environ['CUSTOM_MODEL'] = c['custom_model']
     os.environ['CUSTOM_BASE_URL'] = c['custom_base_url']
     os.environ['WHISPER_MODEL'] = c['whisper_model']
+    os.environ['VDT_COOKIE_SOURCE'] = c.get('cookie_source', 'none')
+    os.environ['VDT_COOKIE_FILE'] = str(paths.DATA_DIR / 'cookies.txt')
