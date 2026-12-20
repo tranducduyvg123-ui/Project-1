@@ -21,6 +21,7 @@ async function init() {
   c.langs.forEach(l => { langNames[l.code] = l.name; });
   $('#langs').innerHTML = c.langs.map(l =>
     `<label><input type="checkbox" value="${l.code}"${l.code === 'vi' ? ' checked' : ''}><span>${esc(l.name)}<b>${esc(l.code.toUpperCase())}</b></span></label>`).join('');
+  document.querySelectorAll('input[name=gender]').forEach(r=>r.checked=r.value===(c.voice_gender||'female'));
   banner(c); updateCounts();
   poll();
   setInterval(poll, 2000);
@@ -63,6 +64,7 @@ function options() {
   };
 }
 
+document.querySelectorAll('input[name=gender]').forEach(r=>r.addEventListener('change',()=>api('/api/voice-gender',post({gender:r.value})).catch(e=>toast(e.message,true))));
 $('#bg').addEventListener('input', () => { $('#bgOut').textContent = $('#bg').value + '%'; });
 $('#musicEnabled').addEventListener('change', () => { $('#musicFields').hidden = !$('#musicEnabled').checked; });
 $('#musicVolume').addEventListener('input', () => { $('#musicVolumeOut').textContent = $('#musicVolume').value + '%'; });
@@ -428,7 +430,7 @@ $('#voicePreviewBtn').addEventListener('click',async()=>{const m=$('#voicePrevie
  try{const lang=document.querySelector('#langs input:checked')?.value||'vi';
  const r=await fetch('/api/voice-preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lang,gender:document.querySelector('input[name=gender]:checked').value,voice_profile:$('#voiceProfile').value,voice_rate:Number($('#voiceRate').value),voice_pitch:Number($('#voicePitch').value),voice_volume:Number($('#voiceVolume').value)})});
  if(!r.ok)throw new Error((await r.json().catch(()=>({}))).detail||'Không tạo được giọng mẫu.');
- const a=$('#voicePreviewAudio');a.src=URL.createObjectURL(await r.blob());a.hidden=false;await a.play();m.textContent='Đang phát giọng mẫu.';}
+ const a=$('#voicePreviewAudio');a.src=URL.createObjectURL(await r.blob());a.hidden=false;await a.play();m.textContent=`Đang phát giọng mẫu ${document.querySelector('input[name=gender]:checked').value==='male'?'nam':'nữ'}: ${r.headers.get('X-Actual-Voice')||''}`;}
  catch(e){m.textContent=e.message;}});
 
 // Final demo layout: vertical nav, per-section panels, smooth no-overlap transitions

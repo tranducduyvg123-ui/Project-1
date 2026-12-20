@@ -20,15 +20,13 @@ VOICES = {
     'th': ('th-TH-PremwadeeNeural', 'th-TH-NiwatNeural'),
     'ro': ('ro-RO-AlinaNeural', 'ro-RO-EmilNeural'),
 }
-# Giọng dự phòng khi giọng chính bị dịch vụ Edge TTS đóng kết nối (quá tải
-# từng giọng / giới hạn tần suất). Tiếng Việt chỉ có hai giọng HoaiMy (nữ) và
-# NamMinh (nam) nên dự phòng là giọng còn lại; các ngôn ngữ khác mặc định
-# cũng luân phiên nữ/nam trong VOICES, riêng tiếng Anh có thêm giọng cùng giới.
+# Giọng dự phòng khi giọng chính bị dịch vụ Edge TTS đóng kết nối. Tuyệt đối
+# chỉ dự phòng CÙNG giới đã chọn: ngôn ngữ chỉ có một giọng/giới sẽ thử lại
+# chính giọng đó, không bao giờ lặng lẽ đổi nam<->nữ. Tiếng Anh có thêm giọng
+# cùng giới để luân phiên khi một giọng quá tải.
 VOICE_FALLBACKS = {
-    'vi': {'female': ('vi-VN-HoaiMyNeural', 'vi-VN-NamMinhNeural'),
-           'male': ('vi-VN-NamMinhNeural', 'vi-VN-HoaiMyNeural')},
-    'en': {'female': ('en-US-JennyNeural', 'en-US-AriaNeural', 'en-US-MichelleNeural', 'en-US-GuyNeural'),
-           'male': ('en-US-GuyNeural', 'en-US-ChristopherNeural', 'en-US-EricNeural', 'en-US-JennyNeural')},
+    'en': {'female': ('en-US-JennyNeural', 'en-US-AriaNeural', 'en-US-MichelleNeural'),
+           'male': ('en-US-GuyNeural', 'en-US-ChristopherNeural', 'en-US-EricNeural')},
 }
 # Edge TTS dễ đóng kết nối với đoạn quá dài và khi gọi dồn dập: chia nhỏ câu,
 # gọi tuần tự từng câu, nghỉ ngắn giữa các lần gọi và chờ giãn dần khi lỗi.
@@ -66,6 +64,7 @@ def validate_voice_catalog():
             if not voices: errors.append(f'{lang}/{gender} trống')
             for v in voices:
                 if not v.startswith(info['locale']+'-'): errors.append(f'{v} không thuộc {info["locale"]}')
+        if set(info['female']) & set(info['male']): errors.append(f'{lang} có giọng nằm ở cả hai giới')
         for gender,profiles in VOICE_PROFILE_VOICES.get(lang,{}).items():
             for profile,v in profiles.items():
                 if not v.startswith(info['locale']+'-'): errors.append(f'profile {lang}/{gender}/{profile} sai ngôn ngữ: {v}')
@@ -427,12 +426,8 @@ def write_srt(segs, path):
 def _voice_candidates(lang, gender, preferred=None, profile='natural'):
     """Danh sách giọng thử lần lượt: giọng đã chọn trước, rồi giọng dự phòng."""
     gender = 'male' if gender == 'male' else 'female'
-    if lang in VOICE_FALLBACKS:
-        cand = list(VOICE_FALLBACKS[lang][gender])
-    else:
-        female, male = VOICES[lang]
-        cand = [male, female] if gender == 'male' else [female, male]
     if lang not in VOICES: raise ValueError(f'Ngôn ngữ giọng đọc không hỗ trợ: {lang}')
+    cand = list(voice_catalog()[lang][gender])
     locale=VOICE_LOCALES[lang]
     cand=[v for v in cand if v.startswith(locale+'-')]  # dự phòng cùng ngôn ngữ/quốc gia, không bao giờ giọng nước khác
     pv=(VOICE_PROFILE_VOICES.get(lang,{}).get(gender,{}).get(profile))
@@ -446,7 +441,7 @@ def _voice_candidates(lang, gender, preferred=None, profile='natural'):
 def _candidates_for_voice(voice):
     for lang, info in voice_catalog().items():
         if voice in info['female']+info['male']:
-            return _voice_candidates(lang, 'male' if voice in info['male'] and voice not in info['female'] else 'female', preferred=voice)
+            return _voice_candidates(lang, 'male' if voice in info['male'] else 'female', preferred=voice)
     for lang, pair in VOICES.items():
         if voice in pair:
             return _voice_candidates(lang, 'male' if voice == pair[1] else 'female', preferred=voice)
@@ -558,6 +553,41 @@ def _lang_for_voices(voices):
     return None
 
 
+def _voice_gender(lang, voice):
+    info = voice_catalog().get(lang or '', {})
+    for gender in ('female', 'male'):
+        if voice in info.get(gender, []):
+            return gender
+    return None
+
+
+def _gtts_marker(lang, gender):
+    return f'gtts-{lang}-{"male-pitch" if gender == "male" else "female"}'
+
+
+def _audio_sample_rate(path):
+    out = run(['ffprobe', '-v', 'error', '-select_streams', 'a:0',
+               '-show_entries', 'stream=sample_rate', '-of', 'csv=p=0', str(path)])
+    return int(float(out.decode().strip() or 44100))
+
+
+def _pitch_shift_audio(path, factor=0.82):
+    """Hạ pitch/formant gTTS để giữ hướng giọng nam, giữ nguyên thời lượng."""
+    path = Path(path)
+    sr = _audio_sample_rate(path)
+    tmp = path.with_name(path.name + '.pitch.part.mp3')
+    tmp.unlink(missing_ok=True)
+    try:
+        run(['ffmpeg', '-y', '-v', 'error', '-i', str(path), '-vn',
+             '-filter:a', f'asetrate={sr * factor:.0f},aresample=44100,atempo={1 / factor:.4f}',
+             '-codec:a', 'libmp3lame', '-q:a', '3', str(tmp)])
+        if not _valid_audio(tmp):
+            raise RuntimeError('không hạ pitch được giọng gTTS dự phòng')
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def _gtts_once(text, lang, out):
     """Một lần gọi gTTS, ghi file tạm rồi thay đích khi hợp lệ."""
     from gtts import gTTS
@@ -582,11 +612,14 @@ def _tts_job_state(prefer_gtts=False):
     if isinstance(prefer_gtts, dict):
         prefer_gtts.setdefault('prefer_gtts', False)
         prefer_gtts.setdefault('fallback_logged', False)
+        prefer_gtts.setdefault('actual_voice', None)
+        prefer_gtts.setdefault('actual_logged', False)
         return prefer_gtts
-    return {'prefer_gtts': bool(prefer_gtts), 'fallback_logged': False}
+    return {'prefer_gtts': bool(prefer_gtts), 'fallback_logged': False,
+            'actual_voice': None, 'actual_logged': False}
 
 
-def _gtts_chunk(text, lang, out, log, label, state=None):
+def _gtts_chunk(text, lang, out, log, label, state=None, gender='female'):
     """gTTS dự phòng: thử lại giãn dần, đoạn dài chia <=180 ký tự rồi nối."""
     if lang not in GTTS_LANGS or os.environ.get('GTTS_FALLBACK', '1') == '0':
         return None
@@ -606,14 +639,20 @@ def _gtts_chunk(text, lang, out, log, label, state=None):
                         _gtts_once(chunk, lang, part)
                     parts.append(part)
                 _concat_mp3(parts, out)
+            if gender == 'male':
+                _pitch_shift_audio(out)  # gTTS ro là giọng nữ: không dùng nguyên trạng cho giọng nam
+            marker = _gtts_marker(lang, gender)
             if state is not None:
                 state['prefer_gtts'] = True
                 if log and not state.get('fallback_logged'):
                     state['fallback_logged'] = True
-                    log(f'Đã chuyển sang gTTS dự phòng ({lang}) cho các câu còn lại trong job này.')
+                    if gender == 'male':
+                        log(f'CẢNH BÁO GIỌNG: Edge TTS giọng nam không dùng được; đã chuyển sang gTTS dự phòng ({lang}) và hạ pitch để giữ hướng giọng nam cho các câu còn lại. Giọng thực tế: {marker}.')
+                    else:
+                        log(f'CẢNH BÁO GIỌNG: Edge TTS giọng nữ không dùng được; đã chuyển sang gTTS dự phòng ({lang}) cho các câu còn lại. gTTS không cho chọn giới nên giọng thực tế ({marker}) có thể khác giọng nữ đã chọn.')
             elif log:
-                log(f'Đã chuyển sang gTTS dự phòng ({lang}).')
-            return f'gtts-{lang}'
+                log(f'CẢNH BÁO GIỌNG: đã chuyển sang gTTS dự phòng ({lang}); giọng thực tế: {marker}.')
+            return marker
         except Exception as e:
             last = e
             if attempt < attempts:
@@ -627,14 +666,17 @@ def _gtts_chunk(text, lang, out, log, label, state=None):
     return None
 
 
-def _synth_chunk(text, voices, out, tries, log, label, lang=None, prefer_gtts=False, tuning=None):
+def _synth_chunk(text, voices, out, tries, log, label, lang=None, prefer_gtts=False, tuning=None, gender=None):
     """Thử lần lượt các giọng với thời gian chờ nhân đôi + nhiễu ngẫu nhiên."""
     attempts = int(_env_float('EDGE_TTS_MAX_ATTEMPTS', min(tries, 2), 1, 8))  # 2 failures -> gTTS, no long per-sentence stall
     base = _env_float('EDGE_TTS_BASE_DELAY', TTS_BASE_DELAY, 0.5, 15.0)
     lang = lang or _lang_for_voices(voices)
+    gender = gender or _voice_gender(lang, voices[0] if voices else None) or 'female'
+    # Chặn cứng mọi caller cũ truyền lẫn giọng khác giới.
+    voices = [v for v in voices if _voice_gender(lang, v) == gender] or _voice_candidates(lang, gender)
     state = _tts_job_state(prefer_gtts)
     if state['prefer_gtts'] and lang:  # Edge đã hỏng ở câu trước: bám gTTS cả job
-        used = _gtts_chunk(text, lang, out, log, label, state=state)
+        used = _gtts_chunk(text, lang, out, log, label, state=state, gender=gender)
         if used:
             return used
         if lang in GTTS_LANGS and os.environ.get('GTTS_FALLBACK', '1') != '0':
@@ -660,7 +702,7 @@ def _synth_chunk(text, voices, out, tries, log, label, lang=None, prefer_gtts=Fa
                     f'(lần {attempt}/{attempts}), chờ {delay:.0f} giây rồi thử giọng {nxt}.')
             time.sleep(delay)
     if lang:  # Edge failed: switch once; shared state keeps gTTS sticky for job
-        used = _gtts_chunk(text, lang, out, log, label, state=state)
+        used = _gtts_chunk(text, lang, out, log, label, state=state, gender=gender)
         if used:
             return used
     detail = re.sub(r'\s+', ' ', str(last)).strip()[:260]
@@ -693,7 +735,7 @@ def _concat_mp3(parts, out):
         tmp.unlink(missing_ok=True)
 
 
-def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọc', lang=None, prefer_gtts=False, tuning=None, cached_voice=None):
+def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọc', lang=None, prefer_gtts=False, tuning=None, cached_voice=None, gender=None):
     """Tạo giọng đọc cho một câu; dùng lại cache, chia đoạn dài, đổi giọng khi lỗi.
 
     Trả về giọng đã tạo thành công để câu sau ưu tiên giọng đó (tránh quay lại
@@ -703,11 +745,17 @@ def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọ
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     cand = list(dict.fromkeys(voices)) if voices else _candidates_for_voice(voice)
+    lang = lang or _lang_for_voices(cand or [voice])
+    gender = gender or _voice_gender(lang, voice) or _voice_gender(lang, cand[0] if cand else None) or 'female'
     if lang:
         if lang not in VOICES: raise ValueError(f'Ngôn ngữ giọng đọc không hỗ trợ: {lang}')
-        cand=[v for v in cand if v.startswith(VOICE_LOCALES[lang]+'-')]
-        if not cand: raise ValueError(f'Không có giọng {VOICE_LOCALES[lang]} hợp lệ.')
+        cand=[v for v in cand if v.startswith(VOICE_LOCALES[lang]+'-') and _voice_gender(lang, v) == gender]
+        if not cand: cand = _voice_candidates(lang, gender)
     state = _tts_job_state(prefer_gtts)
+    if _valid_audio(out) and cached_voice and cached_voice not in cand and cached_voice != _gtts_marker(lang, gender):
+        # Cache cũ có thể chứa giọng khác giới do lỗi dự phòng trước đây.
+        out.unlink(missing_ok=True)
+        cached_voice = None
     if _valid_audio(out):
         # Cache không tự cho biết giọng đã tạo; caller có file .voice thì
         # truyền vào để không ghi đè dấu gTTS bằng giọng Edge đầu danh sách.
@@ -715,22 +763,24 @@ def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọ
             if str(cached_voice).startswith('gtts-'):
                 state['prefer_gtts'] = True
             return cached_voice
-        return f'gtts-{lang}' if state['prefer_gtts'] and lang else cand[0]
+        return _gtts_marker(lang, gender) if state['prefer_gtts'] and lang else cand[0]
     chunks = _tts_chunks(text)
     if not chunks or not re.search(r'[^\W_]', text, re.UNICODE):
         raise RuntimeError(f'{label} không có nội dung đọc được (chỉ có dấu câu/ký tự đặc biệt).')
     if len(chunks) == 1:
-        used = _synth_chunk(chunks[0], cand, out, tries, log, label, lang=lang, prefer_gtts=state, tuning=tuning)
+        used = _synth_chunk(chunks[0], cand, out, tries, log, label, lang=lang, prefer_gtts=state, tuning=tuning, gender=gender)
         _tts_pause()
         return used
     parts = []
-    used = f'gtts-{lang}' if state['prefer_gtts'] and lang else cand[0]
+    used = _gtts_marker(lang, gender) if state['prefer_gtts'] and lang else cand[0]
     for idx, chunk in enumerate(chunks):
         digest = hashlib.sha256(chunk.encode('utf-8')).hexdigest()[:12]
         part = out.with_name(f'{out.stem}.part{idx + 1}-{digest}.mp3')
         part_voice = part.with_name(part.name + '.voice')
         if _valid_audio(part) and part_voice.is_file():
             saved_part_voice = part_voice.read_text('utf-8').strip()
+            if saved_part_voice and saved_part_voice not in cand and saved_part_voice != _gtts_marker(lang, gender):
+                part.unlink(missing_ok=True); part_voice.unlink(missing_ok=True); saved_part_voice = ''
             if saved_part_voice:
                 used = saved_part_voice
                 if used.startswith('gtts-'):
@@ -739,7 +789,7 @@ def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọ
             rotated = cand[cand.index(used):] + cand[:cand.index(used)] if used in cand else cand
             used = _synth_chunk(chunk, rotated, part, tries, log,
                                  f'{label} (đoạn {idx + 1}/{len(chunks)})',
-                                 lang=lang, prefer_gtts=state, tuning=tuning)
+                                 lang=lang, prefer_gtts=state, tuning=tuning, gender=gender)
             try:
                 part_voice.write_text(used, encoding='utf-8')
             except OSError:
@@ -779,7 +829,9 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
     # Mỗi câu cache theo hash nội dung trong thư mục job và không bị xóa sau khi
     # trộn, nên Thử lại chỉ tạo tiếp các câu chưa xong.
     tuning=voice_tuning(voice_profile,voice_rate,voice_pitch,voice_volume)
+    gender = 'male' if gender == 'male' else 'female'
     candidates = _voice_candidates(lang, gender, profile=voice_profile)
+    log(f"Giọng đã chọn: {'nam' if gender == 'male' else 'nữ'} ({lang}); giọng Edge chính: {candidates[0]}. Dự phòng chỉ dùng giọng cùng giới.")
     tts_state = _tts_job_state()  # một state cho cả job: bám gTTS + log chuyển giọng 1 lần
     cache_dir = work / 'tts_cache'
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -788,7 +840,7 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         text = re.sub(r'\s+', ' ', str(s['text'] or '')).strip()
         if not re.search(r'[^\W_]', text, re.UNICODE):
             log(f'Lồng tiếng {i + 1}/{len(segs)} câu: bỏ qua câu chỉ có dấu câu.'); tick(i+1,len(segs)); continue
-        digest = hashlib.sha256(f"tts-v3|{lang}|{gender}|{voice_profile}|{tuning}|{text}".encode('utf-8')).hexdigest()[:16]
+        digest = hashlib.sha256(f"tts-v4-same-gender|{lang}|{gender}|{voice_profile}|{tuning}|{text}".encode('utf-8')).hexdigest()[:16]
         clip = cache_dir / f'tts_{lang}_{i:04d}_{digest}.mp3'
         was_cached = _valid_audio(clip)
         voice_file = clip.with_name(clip.name + '.voice')
@@ -797,6 +849,9 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
             # Câu cache tạo bằng giọng dự phòng thì các câu sau bám giọng đó,
             # tránh đổi giọng giữa video khi chạy tiếp sau lỗi.
             saved_voice = voice_file.read_text('utf-8').strip()
+            if saved_voice and saved_voice not in candidates and saved_voice != _gtts_marker(lang, gender):
+                clip.unlink(missing_ok=True); voice_file.unlink(missing_ok=True)
+                was_cached = False; saved_voice = ''
             if saved_voice.startswith('gtts-'):
                 tts_state['prefer_gtts'] = True
             if saved_voice in candidates:
@@ -804,9 +859,12 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         used = synth(text, candidates[0], clip, voices=candidates, log=log,
                      label=f'Lồng tiếng câu {i + 1}/{len(segs)}', lang=lang,
                      prefer_gtts=tts_state, tuning=tuning,
-                     cached_voice=saved_voice or None)
+                     cached_voice=saved_voice or None, gender=gender)
         if str(used).startswith('gtts-'):
             tts_state['prefer_gtts'] = True
+        if tts_state.get('actual_voice') != used:
+            tts_state['actual_voice'] = used
+            log(f"Giọng thực tế đang dùng: {used} ({'nam' if gender == 'male' else 'nữ'} đã chọn).")
         if not (was_cached and saved_voice):
             try:
                 voice_file.write_text(used, encoding='utf-8')
@@ -1697,6 +1755,7 @@ def run_unit_checks():
             for profile in VOICE_PROFILES:
                 cand=_voice_candidates(lang,gender,profile=profile)
                 assert cand and all(v.startswith(VOICE_LOCALES[lang]+'-') for v in cand), (lang,gender,profile,cand)
+                assert all(_voice_gender(lang, v) == gender for v in cand), (lang,gender,profile,cand)
     assert voice_tuning('energetic',999,-999,None)=={'rate':50,'pitch':-50,'volume':10}
     o=normalize_render_options({'music_enabled':True,'music_volume':9,'music_fade_in':99,'music_fade_out':-1,'music_file':'evil.mp3;rm','sub_font':'Bad','sub_color':'red','cover_mode':'bad','cover_y':999})
     assert o['music_volume']==1 and o['music_fade_in']==15 and o['music_fade_out']==0 and o['music_file']==''
@@ -1853,10 +1912,10 @@ def _asr_unit_check():
 
 
 def _tts_fallback_unit_check():
-    """Edge hỏng câu đầu -> gTTS bám cả job, chỉ log chuyển giọng một lần."""
+    """Giọng nam Romania: Edge chỉ thử Emil, gTTS phải hạ pitch và cảnh báo rõ."""
     import tempfile
-    saved = {k: globals()[k] for k in ('_synth_once', '_gtts_once', '_valid_audio', '_tts_pause')}
-    edge_calls, gtts_calls, logs = [], [], []
+    saved = {k: globals()[k] for k in ('_synth_once', '_gtts_once', '_valid_audio', '_tts_pause', '_pitch_shift_audio')}
+    edge_calls, gtts_calls, pitch_calls, logs = [], [], [], []
     _real_sleep = time.sleep; time.sleep = lambda _s: None
     def fake_edge(text, voice, out, tuning=None):
         edge_calls.append(voice)
@@ -1867,25 +1926,43 @@ def _tts_fallback_unit_check():
     try:
         globals()['_synth_once'] = fake_edge
         globals()['_gtts_once'] = fake_gtts
+        globals()['_pitch_shift_audio'] = lambda out, factor=0.82: pitch_calls.append((str(out), factor))
         globals()['_valid_audio'] = lambda p: Path(p).is_file() and Path(p).stat().st_size >= 1024
         globals()['_tts_pause'] = lambda: None
         state = _tts_job_state()
+        male = _voice_candidates('ro', 'male')
+        assert male == ['ro-RO-EmilNeural'], male
         with tempfile.TemporaryDirectory() as td:
             for i in range(5):
-                used = synth(f'Propoziția {i + 1}.', VOICES['ro'][0], Path(td) / f'{i}.mp3',
+                # Cố tình truyền cả Alina như caller cũ để chứng minh bộ lọc giới.
+                used = synth(f'Propoziția {i + 1}.', male[0], Path(td) / f'{i}.mp3',
                              tries=2, voices=list(VOICES['ro']), log=logs.append,
-                             label=f'Lồng tiếng câu {i + 1}/5', lang='ro', prefer_gtts=state)
-                assert used == 'gtts-ro', used
+                             label=f'Lồng tiếng câu {i + 1}/5', lang='ro',
+                             prefer_gtts=state, gender='male')
+                assert used == 'gtts-ro-male-pitch', used
                 logs.append(f'Lồng tiếng {i + 1}/5 câu')
             cached = Path(td) / 'cached.mp3'; cached.write_bytes(b'x' * 2048)
-            assert synth('Cache.', VOICES['ro'][0], cached, voices=list(VOICES['ro']),
-                         lang='ro', prefer_gtts=state, cached_voice='gtts-ro') == 'gtts-ro'
-        assert len(edge_calls) == 2, edge_calls  # chỉ câu đầu thử Edge
-        assert gtts_calls == ['ro'] * 5, gtts_calls
-        assert state == {'prefer_gtts': True, 'fallback_logged': True}, state
-        fallback_logs = [x for x in logs if 'gTTS dự phòng' in x]
-        assert fallback_logs == ['Đã chuyển sang gTTS dự phòng (ro) cho các câu còn lại trong job này.'], logs
+            assert synth('Cache.', male[0], cached, voices=male, lang='ro',
+                         prefer_gtts=state, cached_voice='gtts-ro-male-pitch',
+                         gender='male') == 'gtts-ro-male-pitch'
+            # Cache nữ cũ dưới lựa chọn nam phải bị loại và tạo lại.
+            stale = Path(td) / 'stale.mp3'; stale.write_bytes(b'x' * 2048)
+            assert synth('Stale.', male[0], stale, voices=male, lang='ro',
+                         prefer_gtts=state, cached_voice='ro-RO-AlinaNeural',
+                         gender='male') == 'gtts-ro-male-pitch'
+        assert edge_calls == ['ro-RO-EmilNeural'] * 2, edge_calls
+        assert gtts_calls == ['ro'] * 6, gtts_calls
+        assert len(pitch_calls) == 6 and all(f == 0.82 for _, f in pitch_calls), pitch_calls
+        assert state['prefer_gtts'] is True and state['fallback_logged'] is True, state
+        fallback_logs = [x for x in logs if 'CẢNH BÁO GIỌNG' in x]
+        assert len(fallback_logs) == 1 and 'hạ pitch' in fallback_logs[0], logs
         assert sum(bool(re.fullmatch(r'Lồng tiếng \d+/5 câu', x)) for x in logs) == 5, logs
+        # Mọi ngôn ngữ/giới/profile: candidate không bao giờ lẫn giới.
+        for lang in VOICES:
+            for gender in ('female', 'male'):
+                for profile in VOICE_PROFILES:
+                    cand = _voice_candidates(lang, gender, profile=profile)
+                    assert cand and all(_voice_gender(lang, v) == gender for v in cand), (lang, gender, profile, cand)
     finally:
         time.sleep = _real_sleep
         globals().update(saved)

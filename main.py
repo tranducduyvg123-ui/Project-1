@@ -99,7 +99,7 @@ def config():
             'deepseek': 'DEEPSEEK_API_KEY', 'openrouter': 'OPENROUTER_API_KEY', 'custom': 'CUSTOM_API_KEY'}
     return {'ffmpeg': bool(shutil.which('ffmpeg')), 'provider': c['provider'],
             'ai_key': bool(os.environ.get(_env.get(c['provider'], 'ANTHROPIC_API_KEY'))),
-            'version': __version__, 'langs': [{'code': c, 'name': P.LANG_NAMES[c]} for c in P.VOICES]}
+            'voice_gender': c.get('voice_gender','female'), 'version': __version__, 'langs': [{'code': c, 'name': P.LANG_NAMES[c]} for c in P.VOICES]}
 
 
 @app.get('/api/settings')
@@ -108,7 +108,7 @@ def get_settings():
     def hint(env):
         k = os.environ.get(env, '')
         return bool(k), (('…' + k[-4:]) if len(k) > 8 else '')
-    out = {'provider': c['provider'], 'whisper_model': c['whisper_model'],
+    out = {'provider': c['provider'], 'voice_gender': c.get('voice_gender','female'), 'whisper_model': c['whisper_model'],
            'whisper_models': settings.WHISPER_MODELS, 'output_dir': str(settings.output_dir()),
            'data_dir': str(paths.DATA_DIR), 'version': __version__}
     for name, env in [('anthropic', 'ANTHROPIC_API_KEY'), ('gemini', 'GEMINI_API_KEY'),
@@ -140,6 +140,14 @@ class SettingsIn(BaseModel):
     custom_base_url: str = Field('', max_length=300)
     output_dir: str = ''
 
+
+class VoiceGenderIn(BaseModel):
+    gender: Literal['female', 'male']
+
+@app.post('/api/voice-gender')
+def save_voice_gender(body: VoiceGenderIn):
+    settings.save(voice_gender=body.gender)
+    return {'ok': True, 'voice_gender': body.gender}
 
 @app.post('/api/settings')
 def save_settings(s: SettingsIn):
@@ -236,10 +244,10 @@ def voice_preview(body: VoicePreview):
     out=paths.DATA_DIR/'voice-preview.mp3'; out.unlink(missing_ok=True)
     cand=P._voice_candidates(body.lang,body.gender,profile=body.voice_profile)
     try:
-        P.synth(samples.get(body.lang,samples['en']),cand[0],out,voices=cand,lang=body.lang,
+        used=P.synth(samples.get(body.lang,samples['en']),cand[0],out,voices=cand,lang=body.lang,gender=body.gender,
                 tuning=P.voice_tuning(body.voice_profile,body.voice_rate,body.voice_pitch,body.voice_volume))
     except Exception as e: raise HTTPException(502,f'Không tạo được giọng mẫu: {str(e)[:200]}')
-    return FileResponse(out,media_type='audio/mpeg',filename='voice-preview.mp3')
+    return FileResponse(out,media_type='audio/mpeg',filename='voice-preview.mp3',headers={'X-Actual-Voice':used,'X-Selected-Gender':body.gender})
 
 @app.post('/api/ocr-preview')
 def ocr_preview(file: UploadFile = File(...), sensitivity: int = Form(70), padding: int = Form(100)):

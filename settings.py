@@ -12,7 +12,7 @@ DEFAULTS = {'provider': 'anthropic', 'api_key': '', 'gemini_api_key': '', 'opena
             'whisper_model': 'large-v3-turbo', 'claude_model': 'claude-sonnet-5-5',
             'gemini_model': 'gemini-2.5-flash', 'openai_model': 'gpt-4o-mini',
             'deepseek_model': 'deepseek-chat', 'openrouter_model': 'openai/gpt-4o-mini',
-            'custom_model': '', 'custom_base_url': '', 'output_dir': ''}
+            'custom_model': '', 'custom_base_url': '', 'output_dir': '', 'voice_gender': 'female'}
 _cfg = {}
 _key_from_config = False
 _keys_from_config = set()
@@ -32,6 +32,8 @@ def load():
         _cfg['claude_model'] = DEFAULTS['claude_model']
     if _cfg.get('provider') not in PROVIDERS:
         _cfg['provider'] = 'anthropic'
+    if _cfg.get('voice_gender') not in ('female', 'male'):
+        _cfg['voice_gender'] = 'female'
     apply_env()
 
 

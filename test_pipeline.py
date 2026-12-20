@@ -8,6 +8,7 @@ def test_voice_catalog_same_language():
             for profile in P.VOICE_PROFILES:
                 cand = P._voice_candidates(lang, gender, profile=profile)
                 assert cand and all(v.startswith(P.VOICE_LOCALES[lang] + "-") for v in cand)
+                assert all(P._voice_gender(lang, v) == gender for v in cand)
 
 def test_unit_checks():
     assert "đạt" in P.run_unit_checks()
