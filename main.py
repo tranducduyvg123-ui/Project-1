@@ -31,24 +31,25 @@ class Options(BaseModel):
     voice_rate: int = Field(0, ge=-50, le=50)
     voice_pitch: int = Field(0, ge=-50, le=50)
     voice_volume: int = Field(0, ge=-50, le=50)
-    # Style phụ đề (mặc định = hành vi cũ Arial 16 trắng viền đen)
-    sub_font: str = Field('Arial', max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9 .&'_-]{0,63}$")
-    sub_size: int = Field(16, ge=10, le=48)
+    # Style phụ đề mặc định: Arial Narrow trắng đậm nghiêng, viền đen dày ôm chữ
+    sub_font: str = Field('Arial Narrow', max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9 .&'_-]{0,63}$")
+    sub_size: int = Field(20, ge=10, le=48)
     sub_color: str = Field('#FFFFFF', pattern=r'^#[0-9A-Fa-f]{6}$')
     sub_outline_color: str = Field('#000000', pattern=r'^#[0-9A-Fa-f]{6}$')
-    sub_outline: int = Field(2, ge=0, le=6)
-    sub_bold: bool = False
-    sub_italic: bool = False
+    sub_outline: int = Field(4, ge=0, le=6)
+    sub_bold: bool = True
+    sub_italic: bool = True
     sub_underline: bool = False
-    sub_weight: int = Field(400, ge=100, le=900)
+    sub_weight: int = Field(800, ge=100, le=900)
     sub_shadow: int = Field(0, ge=0, le=8)
     sub_shadow_color: str = Field('#000000', pattern=r'^#[0-9A-Fa-f]{6}$')
     sub_letter_spacing: float = Field(0, ge=-2, le=10)
-    sub_line_spacing: float = Field(1.15, ge=0.9, le=2.0)
+    sub_line_spacing: float = Field(1.05, ge=0.9, le=2.0)
+    sub_scale_x: int = Field(82, ge=50, le=120)
     sub_box: bool = False
-    sub_box_opacity: float = Field(0.6, ge=0, le=1)
+    sub_box_opacity: float = Field(1.0, ge=0, le=1)
     sub_position: Literal['bottom', 'top'] = 'bottom'
-    sub_margin_v: int = Field(30, ge=0, le=200)
+    sub_margin_v: int = Field(18, ge=0, le=200)
     # Che chữ/nội dung gốc
     cover_mode: Literal['none', 'blur', 'ocr_bbox'] = 'none'
     @field_validator('cover_mode', mode='before')

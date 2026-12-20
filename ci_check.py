@@ -89,4 +89,11 @@ assert '/api/ocr-scan' in _main and 'retry_ocr_scan' in _main, 'OCR scan endpoin
 for needle in ('ocrAiFallback','ocr_ai_fallback','AI vision','Qwen-VL'):
     assert needle not in html and needle not in js and needle not in _main and needle not in _pipe, f'AI vision removal regressed: {needle}'
 assert 'OCR chạy hoàn toàn trên máy' in html, 'local OCR notice lost'
+# Default subtitle preset matching reference frame
+for needle in ('data-preset="reference"','Arial Narrow','TE SIMȚI ÎMPINS','id="subScaleX"'):
+    assert needle in html, f'default subtitle preset HTML lost: {needle}'
+for needle in ('reference:{','subScaleX:82','sub_scale_x','outlineShadows'):
+    assert needle in js, f'default subtitle preset JS lost: {needle}'
+for needle in ("'sub_font': 'Arial Narrow'","'sub_scale_x': 82",'ScaleX=','BorderStyle=1'):
+    assert needle in _pipe, f'default subtitle preset pipeline lost: {needle}'
 print('ci_check OK')

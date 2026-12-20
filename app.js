@@ -61,7 +61,7 @@ function options() {
     sub_weight: Number($('#subWeight').value), sub_shadow: Number($('#subShadow').value),
     sub_shadow_color: $('#subShadowColor').value,
     sub_letter_spacing: Number($('#subLetterSpacing').value),
-    sub_line_spacing: Number($('#subLineSpacing').value),
+    sub_line_spacing: Number($('#subLineSpacing').value), sub_scale_x: Number($('#subScaleX').value),
     sub_box: $('#subBox').checked, sub_box_opacity: Number($('#subBoxOpacity').value) / 100,
     sub_position: $('#subPosition').value, sub_margin_v: Number($('#subMarginV').value),
     cover_mode: $('#coverMode').value, cover_region: $('#coverRegion').value,
@@ -554,7 +554,7 @@ function initCoverDrag() {
 function updatePreview() {
   const pairs = [['subSize','subSizeOut',''],['subOutline','subOutlineOut',''],['subMarginV','subMarginVOut',''],
     ['subWeight','subWeightOut',''],['subShadow','subShadowOut',''],
-    ['subLetterSpacing','subLetterSpacingOut',''],['subLineSpacing','subLineSpacingOut',''],
+    ['subLetterSpacing','subLetterSpacingOut',''],['subLineSpacing','subLineSpacingOut',''],['subScaleX','subScaleXOut','%'],
     ['subBoxOpacity','subBoxOpacityOut','%'],['coverX','coverXOut','%'],['coverY','coverYOut','%'],['coverWidth','coverWidthOut','%'],['coverHeight','coverHeightOut','%'],
     ['coverOpacity','coverOpacityOut','%'],['coverBlur','coverBlurOut',''],
     ['coverStrength','coverStrengthOut','%'],['coverSensitivity','coverSensitivityOut','%'],['coverPadding','coverPaddingOut','%'],
@@ -567,10 +567,19 @@ function updatePreview() {
   txt.style.textDecoration = o.sub_underline ? 'underline' : 'none';
   txt.style.letterSpacing = (o.sub_letter_spacing * 0.6) + 'px';
   txt.style.lineHeight = String(o.sub_line_spacing);
-  txt.style.textShadow = o.sub_shadow ? `${o.sub_shadow}px ${o.sub_shadow}px ${o.sub_shadow + 1}px ${o.sub_shadow_color}` : 'none';
-  txt.style.webkitTextStroke = o.sub_outline ? `${Math.max(1, o.sub_outline / 2)}px ${o.sub_outline_color}` : '0';
+  // Viền dày nhiều hướng mô phỏng BorderStyle=1 của ASS: nền đen bo tròn ôm sát glyph.
+  const outlinePx = o.sub_outline ? Math.max(2, o.sub_outline * 1.15) : 0;
+  const outlineShadows = outlinePx ? [[-1,0],[1,0],[0,-1],[0,1],[-1,-1],[1,-1],[-1,1],[1,1]]
+    .map(([x,y]) => `${x*outlinePx}px ${y*outlinePx}px 0 ${o.sub_outline_color}`).join(',') : '';
+  const dropShadow = o.sub_shadow ? `${o.sub_shadow}px ${o.sub_shadow}px ${o.sub_shadow + 1}px ${o.sub_shadow_color}` : '';
+  txt.style.textShadow = [outlineShadows, dropShadow].filter(Boolean).join(',') || 'none';
+  txt.style.webkitTextStroke = outlinePx ? `${outlinePx}px ${o.sub_outline_color}` : '0';
+  txt.style.paintOrder = 'stroke fill';
   txt.style.background = o.sub_box ? `rgba(0,0,0,${o.sub_box_opacity})` : 'transparent';
-  txt.style.padding = o.sub_box ? '2px 10px' : '0';
+  txt.style.padding = o.sub_box ? '.08em .3em' : '.04em .18em';
+  txt.style.borderRadius = '.38em';
+  txt.style.transform = `translateX(-50%) scaleX(${o.sub_scale_x / 100})`;
+  txt.style.transformOrigin = o.sub_position === 'top' ? 'center top' : 'center bottom';
   const box = $('#subPreview');
   if (txt.parentElement !== box) box.append(txt); // burned subtitle uses final canvas, not cropped source scene
   box.style.alignItems = o.sub_position === 'top' ? 'flex-start' : 'flex-end';
@@ -788,19 +797,20 @@ function syncCoverCards(){syncCoverSections();}
 document.addEventListener('click',e=>{const b=e.target.closest('[data-cover]');if(b){$('#coverMode').value=b.dataset.cover;syncCoverCards();updatePreview();}});
 $('#coverMode').addEventListener('change',syncCoverCards); syncCoverCards();
 $('#sampleText').addEventListener('input',()=>{$('#subPreviewText').textContent=$('#sampleText').value||' ';});
-const PRESETS={old:{subSize:16,subColor:'#ffffff',subOutline:1.5,subBold:false,subBox:false,coverMode:'none'},
-yellow:{subSize:26,subColor:'#ffe600',subOutline:2.5,subBold:true,subBox:false,coverMode:'none'},
-box:{subSize:24,subColor:'#ffffff',subOutline:0,subBold:true,subBox:true,subBoxOpacity:65,coverMode:'none'},
+const PRESETS={reference:{sampleText:'TE SIMȚI ÎMPINS DE LA SPATE DE GRIJI?',subFont:'Arial Narrow',subSize:20,subColor:'#ffffff',subPosition:'bottom',subOutlineColor:'#000000',subOutline:4,subMarginV:18,subBold:true,subItalic:true,subUnderline:false,subWeight:800,subShadow:0,subShadowColor:'#000000',subLetterSpacing:0,subLineSpacing:1.05,subScaleX:82,subBox:false,subBoxOpacity:100},
+old:{subFont:'Arial',subSize:16,subColor:'#ffffff',subOutline:2,subBold:false,subItalic:false,subWeight:400,subScaleX:100,subBox:false,coverMode:'none'},
+yellow:{subSize:26,subColor:'#ffe600',subOutline:3,subBold:true,subItalic:false,subScaleX:100,subBox:false,coverMode:'none'},
+box:{subSize:24,subColor:'#ffffff',subOutline:0,subBold:true,subItalic:false,subScaleX:100,subBox:true,subBoxOpacity:100,coverMode:'none'},
 blur:{subSize:24,subBold:true,coverMode:'blur',coverRegion:'bottom',coverX:0,coverY:82,coverWidth:100,coverHeight:18},
 ocr:{subSize:24,subBold:true,coverMode:'ocr_bbox',coverSensitivity:70},
-reset:{sampleText:'Đây là phụ đề mới sau khi dịch',subFont:'Arial',subSize:24,subColor:'#ffffff',subPosition:'bottom',subOutlineColor:'#000000',subOutline:2,subMarginV:30,subBold:true,subItalic:false,subUnderline:false,subWeight:700,subShadow:2,subShadowColor:'#000000',subLetterSpacing:0,subLineSpacing:1.15,subBox:false,subBoxOpacity:60,coverMode:'blur',coverRegion:'bottom',coverStrength:60,coverSensitivity:70,coverPadding:100,coverX:0,coverY:82,coverWidth:100,coverHeight:18,coverBlur:20,coverOpacity:100,aspectRatio:'original',aspectMode:'blur_pad',aspectOffsetX:0,aspectOffsetY:0,safeZoneToggle:false}};
+reset:{sampleText:'TE SIMȚI ÎMPINS DE LA SPATE DE GRIJI?',subFont:'Arial Narrow',subSize:20,subColor:'#ffffff',subPosition:'bottom',subOutlineColor:'#000000',subOutline:4,subMarginV:18,subBold:true,subItalic:true,subUnderline:false,subWeight:800,subShadow:0,subShadowColor:'#000000',subLetterSpacing:0,subLineSpacing:1.05,subScaleX:82,subBox:false,subBoxOpacity:100,coverMode:'blur',coverRegion:'bottom',coverStrength:60,coverSensitivity:70,coverPadding:100,coverX:0,coverY:82,coverWidth:100,coverHeight:18,coverBlur:20,coverOpacity:100,aspectRatio:'original',aspectMode:'blur_pad',aspectOffsetX:0,aspectOffsetY:0,safeZoneToggle:false}};
 document.addEventListener('click',e=>{const sw=e.target.closest('[data-color-target]');if(sw){const el=$('#'+sw.dataset.colorTarget);if(el){el.value=sw.dataset.colorValue;updatePreview();}return;}
  const b=e.target.closest('[data-preset]');if(!b)return;const pr=PRESETS[b.dataset.preset];
  Object.entries(pr).forEach(([k,v])=>{const el=$('#'+k);if(!el)return;if(el.type==='checkbox')el.checked=v;else el.value=v;});
- if(b.dataset.preset==='reset'){$('#subPreviewText').textContent=$('#sampleText').value;$('#safeZone').hidden=true;}
+ if(b.dataset.preset==='reset'||b.dataset.preset==='reference'){$('#subPreviewText').textContent=$('#sampleText').value;if(b.dataset.preset==='reset')$('#safeZone').hidden=true;}
  document.querySelectorAll('[data-preset]').forEach(x=>{const on=x===b;x.classList.toggle('sel',on);x.setAttribute('aria-pressed',on);});
  syncCoverCards();updatePreview();
- const tab=b.dataset.preset==='reset'?'sub':(pr.coverMode==='none'?'sub':'cover');
+ const tab=(b.dataset.preset==='reset'||b.dataset.preset==='reference'||pr.coverMode==='none')?'sub':'cover';
  document.querySelector(`.tab[data-tab="${tab}"]`).click();});
 document.querySelectorAll('.stylebox input,.stylebox select').forEach(el=>el.addEventListener('input',()=>document.querySelectorAll('[data-preset].sel').forEach(x=>{x.classList.remove('sel');x.setAttribute('aria-pressed','false');})));
 /* Font hệ thống: nạp từ backend, giữ font đang chọn; mỗi mục hiện bằng chính font đó */

@@ -442,3 +442,6 @@ dialog.video-preview-dialog::backdrop{background:rgba(2,6,12,.72)}
 dialog.video-preview-dialog video{display:block;box-sizing:border-box;width:100%;max-width:100%;height:auto;max-height:calc(100vh - 150px);object-fit:contain;background:#000;border-radius:10px}
 dialog.video-preview-dialog #vpStatus{margin:8px 2px 0;min-height:1.2em}
 @media(max-width:640px){dialog.video-preview-dialog{width:96vw;max-width:96vw;padding:10px}dialog.video-preview-dialog video{max-height:calc(100vh - 140px)}}
+
+/* Default subtitle preset: condensed italic, thick rounded black outline */
+#subPreviewText{font-family:'Arial Narrow','Bahnschrift SemiCondensed','Roboto Condensed',Arial,sans-serif;border-radius:.38em;text-transform:none}

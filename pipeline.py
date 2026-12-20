@@ -1408,7 +1408,7 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
 # Danh sách này là gợi ý an toàn khi không dò được font hệ thống; font thật
 # trên máy người dùng được bổ sung bởi available_subtitle_fonts().
 SUB_FONTS = (
-    'Arial', 'Segoe UI', 'Tahoma', 'Verdana', 'Calibri', 'Cambria',
+    'Arial Narrow', 'Bahnschrift SemiCondensed', 'Roboto Condensed', 'Arial', 'Segoe UI', 'Tahoma', 'Verdana', 'Calibri', 'Cambria',
     'Candara', 'Constantia', 'Corbel', 'Georgia', 'Trebuchet MS',
     'Times New Roman', 'Courier New', 'Consolas', 'Comic Sans MS',
     'Franklin Gothic Medium', 'Lucida Sans Unicode', 'Microsoft Sans Serif',
@@ -1502,14 +1502,16 @@ def available_subtitle_fonts():
 def _sanitize_font(value):
     name = re.sub(r'\s+', ' ', str(value or '').strip())
     return name if _FONT_NAME_RE.fullmatch(name) else 'Arial'
+# Mặc định theo frame mẫu: trắng, đậm, hẹp, nghiêng; viền đen dày ôm sát
+# từng glyph (BorderStyle=1) tạo nền đen bo tròn tự nhiên, không phải hộp chữ nhật.
 RENDER_DEFAULTS = {
-    'sub_font': 'Arial', 'sub_size': 16, 'sub_color': '#FFFFFF',
-    'sub_outline_color': '#000000', 'sub_outline': 2, 'sub_bold': False,
-    'sub_italic': False, 'sub_underline': False, 'sub_weight': 400,
+    'sub_font': 'Arial Narrow', 'sub_size': 20, 'sub_color': '#FFFFFF',
+    'sub_outline_color': '#000000', 'sub_outline': 4, 'sub_bold': True,
+    'sub_italic': True, 'sub_underline': False, 'sub_weight': 800,
     'sub_shadow': 0, 'sub_shadow_color': '#000000',
-    'sub_letter_spacing': 0, 'sub_line_spacing': 1.15,
-    'sub_box': False, 'sub_box_opacity': 0.6,
-    'sub_position': 'bottom', 'sub_margin_v': 30,
+    'sub_letter_spacing': 0, 'sub_line_spacing': 1.05, 'sub_scale_x': 82,
+    'sub_box': False, 'sub_box_opacity': 1.0,
+    'sub_position': 'bottom', 'sub_margin_v': 18,
     'cover_mode': 'none', 'cover_region': 'bottom',
     'cover_x': 0, 'cover_y': 82, 'cover_width': 100, 'cover_height': 15,
     'cover_opacity': 0.85, 'cover_blur': 20,
@@ -1606,14 +1608,17 @@ def aspect_fit_warning(source_size, options=None):
 def normalize_render_options(opts=None):
     o = {**RENDER_DEFAULTS, **(opts or {})}
     o['sub_font'] = _sanitize_font(o.get('sub_font'))
-    o['sub_size'] = _clamp(o['sub_size'], 10, 48, 16)
+    o['sub_size'] = _clamp(o['sub_size'], 10, 48, 20)
     o['sub_color'] = _hex_color(o['sub_color'], '#FFFFFF')
     o['sub_outline_color'] = _hex_color(o['sub_outline_color'], '#000000')
-    o['sub_outline'] = _clamp(o['sub_outline'], 0, 6, 2)
+    o['sub_outline'] = _clamp(o['sub_outline'], 0, 6, 4)
     o['sub_bold'] = bool(o['sub_bold']); o['sub_box'] = bool(o['sub_box'])
     o['sub_italic'] = bool(o.get('sub_italic'))
     o['sub_underline'] = bool(o.get('sub_underline'))
-    o['sub_weight'] = int(round(_clamp(o.get('sub_weight', 400), 100, 900, 400) / 100.0)) * 100
+    o['sub_weight'] = int(round(_clamp(o.get('sub_weight', 800), 100, 900, 800) / 100.0)) * 100
+    # Nếu caller chỉ gửi weight, weight thắng mặc định Bold=True của preset mới.
+    if opts and 'sub_weight' in opts and 'sub_bold' not in opts:
+        o['sub_bold'] = o['sub_weight'] >= 600
     # Nút Đậm và thanh độ đậm là hai mặt của một giá trị: giữ chúng khớp nhau.
     if o['sub_bold'] and o['sub_weight'] < 600:
         o['sub_weight'] = 700
@@ -1621,10 +1626,11 @@ def normalize_render_options(opts=None):
     o['sub_shadow'] = _clamp(o.get('sub_shadow', 0), 0, 8, 0)
     o['sub_shadow_color'] = _hex_color(o.get('sub_shadow_color'), '#000000')
     o['sub_letter_spacing'] = _clamp(o.get('sub_letter_spacing', 0), -2, 10, 0)
-    o['sub_line_spacing'] = _clamp(o.get('sub_line_spacing', 1.15), 0.9, 2.0, 1.15)
-    o['sub_box_opacity'] = _clamp(o['sub_box_opacity'], 0.0, 1.0, 0.6)
+    o['sub_line_spacing'] = _clamp(o.get('sub_line_spacing', 1.05), 0.9, 2.0, 1.05)
+    o['sub_scale_x'] = _clamp(o.get('sub_scale_x', 82), 50, 120, 82)
+    o['sub_box_opacity'] = _clamp(o['sub_box_opacity'], 0.0, 1.0, 1.0)
     o['sub_position'] = o['sub_position'] if o['sub_position'] in ('bottom', 'top') else 'bottom'
-    o['sub_margin_v'] = _clamp(o['sub_margin_v'], 0, 200, 30)
+    o['sub_margin_v'] = _clamp(o['sub_margin_v'], 0, 200, 18)
     # Migrate removed modes: black/noise -> manual blur; keep OCR premium.
     if o['cover_mode'] in ('black','noise_inpaint','noise'): o['cover_mode']='blur'
     o['cover_mode'] = o['cover_mode'] if o['cover_mode'] in ('none', 'blur', 'ocr_bbox') else 'none'
@@ -1679,7 +1685,9 @@ def subtitle_style(opts=None, output_size=None):
     # every line inside the central 92% instead of clipping at the edges.
     width = int(output_size[0]) if output_size else 384
     height = int(output_size[1]) if output_size else 288
-    scale = max(0.5, width / 288.0)
+    # Scale theo cạnh ngắn để cùng preset không phình chữ ở video ngang 16:9
+    # nhưng vẫn đủ lớn ở 9:16/1:1 như frame mẫu.
+    scale = max(0.5, min(width, height) / 288.0)
     font_size = max(10, round(o['sub_size'] * scale))
     margin_x = max(8, round(width * 0.04))
     margin_v = max(0, round(o['sub_margin_v'] * height / 288.0))
@@ -1694,7 +1702,7 @@ def subtitle_style(opts=None, output_size=None):
             f"OutlineColour={_ass_color(o['sub_outline_color'])},"
             f"BackColour={back},"
             f"Bold={-1 if o['sub_bold'] else 0},Italic={-1 if o['sub_italic'] else 0},"
-            f"Underline={-1 if o['sub_underline'] else 0},Spacing={spacing},"
+            f"Underline={-1 if o['sub_underline'] else 0},ScaleX={o['sub_scale_x']},ScaleY=100,Spacing={spacing},"
             f"BorderStyle={border},Outline={outline},Shadow={shadow},WrapStyle=0,"
             f"Alignment={8 if o['sub_position'] == 'top' else 2},"
             f"MarginL={margin_x},MarginR={margin_x},MarginV={margin_v}")
@@ -1752,7 +1760,7 @@ def ass_from_srt(srt_path, ass_path, opts=None, output_size=None):
     o = normalize_render_options(opts)
     width = int(output_size[0]) if output_size else 384
     height = int(output_size[1]) if output_size else 288
-    scale = max(0.5, width / 288.0)
+    scale = max(0.5, min(width, height) / 288.0)
     font_size = max(10, round(o['sub_size'] * scale))
     margin_x = max(8, round(width * 0.04))
     margin_v = max(0, round(o['sub_margin_v'] * height / 288.0))
@@ -1762,7 +1770,7 @@ def ass_from_srt(srt_path, ass_path, opts=None, output_size=None):
     style_row = ','.join([
         'Default', kv['FontName'], kv['FontSize'], kv['PrimaryColour'],
         kv['PrimaryColour'], kv['OutlineColour'], kv['BackColour'], kv['Bold'],
-        kv['Italic'], kv['Underline'], '0', '100', '100', kv['Spacing'], '0',
+        kv['Italic'], kv['Underline'], '0', kv['ScaleX'], kv['ScaleY'], kv['Spacing'], '0',
         kv['BorderStyle'], kv['Outline'], kv['Shadow'], kv['Alignment'],
         kv['MarginL'], kv['MarginR'], kv['MarginV'], '1'])
     segs = _parse_srt(Path(srt_path).read_text(encoding='utf-8', errors='replace'))
@@ -3216,7 +3224,7 @@ def run_unit_checks():
     assert _sanitize_font('x,FontSize=99') == 'Arial'
     assert len(SUB_FONTS) >= 30 and 'Segoe UI' in SUB_FONTS
     _fonts = available_subtitle_fonts()
-    assert _fonts and _fonts[0]['name'] == 'Arial' and all(_FONT_NAME_RE.fullmatch(f['name']) for f in _fonts)
+    assert _fonts and _fonts[0]['name'] == 'Arial Narrow' and all(_FONT_NAME_RE.fullmatch(f['name']) for f in _fonts)
     import tempfile as _tf
     with _tf.TemporaryDirectory() as _td:
         _srt = Path(_td) / 't.srt'; _ass = Path(_td) / 't.ass'
@@ -3256,6 +3264,29 @@ def run_unit_checks():
         af,asz=aspect_filter('v0','v1',(1920,1080),{'aspect_ratio':'9:16','aspect_mode':mode,'aspect_offset_x':25})
         assert asz==(1080,1920) and needle in af and 'setsar=1' in af
     assert video_codec_args('libx264','balanced')[1:6]==['libx264','-preset','veryfast','-crf','20']
+    _default_sub = normalize_render_options({})
+    assert (_default_sub['sub_font'], _default_sub['sub_size'], _default_sub['sub_color'],
+            _default_sub['sub_outline'], _default_sub['sub_bold'], _default_sub['sub_italic'],
+            _default_sub['sub_weight'], _default_sub['sub_scale_x'], _default_sub['sub_box'],
+            _default_sub['sub_position'], _default_sub['sub_margin_v']) == \
+        ('Arial Narrow', 20, '#FFFFFF', 4, True, True, 800, 82, False, 'bottom', 18)
+    for _size in ((1080, 1920), (1920, 1080), (1080, 1080)):
+        _dst = subtitle_style({}, _size)
+        for _needle in ('FontName=Arial Narrow', 'FontSize=75', 'PrimaryColour=&H00FFFFFF&',
+                        'OutlineColour=&H00000000&', 'Bold=-1', 'Italic=-1', 'ScaleX=82',
+                        'BorderStyle=1', 'Outline=15', 'Shadow=0', 'Alignment=2'):
+            assert _needle in _dst, (_size, _needle, _dst)
+    assert 'MarginV=120' in subtitle_style({}, (1080, 1920))
+    assert 'MarginV=68' in subtitle_style({}, (1920, 1080))
+    import tempfile as _tf2
+    with _tf2.TemporaryDirectory() as _td2:
+        _srt2 = Path(_td2) / 'ro.srt'; _ass2 = Path(_td2) / 'ro.ass'
+        _srt2.write_text('1\n00:00:00,000 --> 00:00:02,000\n'
+                         'TE SIMȚI ÎMPINS DE LA SPATE DE GRIJI? ăâîșț ĂÂÎȘȚ\n',
+                         encoding='utf-8')
+        assert ass_from_srt(_srt2, _ass2, {}, (1920, 1080))
+        _ro = _ass2.read_text(encoding='utf-8')
+        assert 'Arial Narrow,75' in _ro and ',82,100,' in _ro and 'TE SIMȚI ÎMPINS' in _ro
     _douyin_url_unit_check()
     _compat_api_unit_check()
     _cookie_unit_check()

@@ -407,6 +407,12 @@ def check_voice_ocr_aspect_subtitle_regressions():
     for needle in ('PlayResX=960', 'MarginL=38', 'MarginR=38', 'WrapStyle=0',
                    'Bold=-1', 'Italic=-1'):
         assert needle in style, needle
+    default_sub = P.normalize_render_options({})
+    assert default_sub['sub_font'] == 'Arial Narrow' and default_sub['sub_italic']
+    assert default_sub['sub_weight'] == 800 and default_sub['sub_scale_x'] == 82
+    assert 'BorderStyle=1' in P.subtitle_style({}, (1920, 1080))
+    assert 'data-preset="reference"' in html and 'TE SIMȚI ÎMPINS' in html
+    assert 'sub_scale_x' in js and 'scaleX(${o.sub_scale_x / 100})' in js
     assert P.run_unit_checks()
 
 
