@@ -152,7 +152,7 @@ class SettingsIn(BaseModel):
     claude_model: str = Field('claude-sonnet-5-5', min_length=3, max_length=80, pattern=r'^[A-Za-z0-9._-]+$')
     gemini_model: str = Field('gemini-2.5-flash', min_length=3, max_length=80, pattern=r'^[A-Za-z0-9._-]+$')
     openai_model: str = Field('gpt-4o-mini', min_length=2, max_length=120, pattern=r'^[^\s]+$')
-    deepseek_model: str = Field('deepseek-chat', min_length=2, max_length=120, pattern=r'^[^\s]+$')
+    deepseek_model: str = Field('deepseek-flash', min_length=2, max_length=120, pattern=r'^[^\s]+$')
     openrouter_model: str = Field('openai/gpt-4o-mini', min_length=2, max_length=160, pattern=r'^[^\s]+$')
     custom_model: str = Field('', max_length=160, pattern=r'^[^\s]*$')
     custom_base_url: str = Field('', max_length=300)

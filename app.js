@@ -10,7 +10,14 @@ const post = body => ({ method: 'POST', headers: { 'Content-Type': 'application/
 async function api(url, opts) {
   const r = await fetch(url, opts);
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.detail || 'Có lỗi xảy ra.');
+  if (!r.ok) {
+    const d = j.detail ?? j.message ?? j.error;
+    const msg = typeof d === 'string' ? d
+      : Array.isArray(d) ? d.map(x => x?.msg || x?.message || JSON.stringify(x)).join('; ')
+      : d && typeof d === 'object' ? (d.msg || d.message || d.detail || JSON.stringify(d))
+      : 'Có lỗi xảy ra.';
+    throw new Error(msg);
+  }
   return j;
 }
 
@@ -266,7 +273,7 @@ async function openSettings() {
     $('#' + k + 'Model').value = s[k + '_model'] || '';
   });
   $('#customBaseUrl').value = s.custom_base_url || '';
-  $('#wm').value = s.whisper_model; $('#cookieSource').value = s.cookie_source || 'none';
+  $('#wm').value = s.whisper_model || 'large-v3-turbo'; syncAsrRecommend(); $('#cookieSource').value = s.cookie_source || 'none';
   $('#cookieProfile').innerHTML = (s.coccoc_profiles || [{id:'Default',name:'Default'}]).map(p => `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.id)})${p.has_cookie_db ? '' : ' — chưa thấy cookie DB'}</option>`).join('');
   $('#cookieProfile').value = s.cookie_profile || 'Default'; syncCookieProfile();
   $('#cookieMsg').textContent = s.has_cookie_file ? 'Đã có cookies.txt trên máy.' : ''; $('#cm').value = s.claude_model; $('#outDir').value = s.output_dir;
@@ -276,6 +283,9 @@ async function openSettings() {
   if (!$('#settings').open) $('#settings').showModal();
 }
 $('#provider').addEventListener('change', syncProvider);
+function syncAsrRecommend() { $('#asrRecommend').hidden = $('#wm').value === 'large-v3-turbo'; }
+$('#wm').addEventListener('change', syncAsrRecommend);
+$('#useTurbo').addEventListener('click', () => { $('#wm').value = 'large-v3-turbo'; syncAsrRecommend(); });
 $('#openSettings').addEventListener('click', openSettings);
 $('#closeSet').addEventListener('click', () => $('#settings').close());
 $('#closeSetX').addEventListener('click', () => $('#settings').close());
@@ -307,7 +317,7 @@ async function saveSettings() {
   });
 }
 
-function syncCookieProfile() { $('#cookieProfile').disabled = $('#cookieSource').value !== 'coccoc'; }
+function syncCookieProfile() { const v = $('#cookieSource').value; $('#cookieProfileWrap').hidden = v !== 'coccoc'; $('#cookieFileWrap').hidden = v !== 'file'; $('#testCookies').hidden = v === 'none'; }
 $('#cookieSource').addEventListener('change', syncCookieProfile);
 $('#testCookies').addEventListener('click', async () => {
   const m = $('#cookieMsg'); m.className = 'small muted'; m.textContent = 'Đang kiểm tra nguồn cookie...';
@@ -321,7 +331,7 @@ $('#uploadCookies').addEventListener('click', async () => {
   const f = $('#cookieFile').files[0], m = $('#cookieMsg');
   if (!f) { m.className = 'small bad'; m.textContent = 'Hãy chọn file cookies.txt trước.'; return; }
   const fd = new FormData(); fd.append('file', f);
-  try { await api('/api/cookies', { method: 'POST', body: fd }); $('#cookieSource').value = 'file';
+  try { await api('/api/cookies', { method: 'POST', body: fd }); $('#cookieSource').value = 'file'; syncCookieProfile();
     m.className = 'small ok'; m.textContent = 'Đã nhập cookies.txt. Bấm Thử lại ở job bị lỗi.'; }
   catch (e) { m.className = 'small bad'; m.textContent = e.message; }
 });

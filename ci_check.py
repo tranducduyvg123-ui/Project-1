@@ -68,4 +68,8 @@ for needle in ('function syncCoverSections','function effectiveCoverRect','funct
 for needle in ('.cover-section[hidden]','#coverPreview.editable','data-cover-handle="se"','.tabs{grid-template-columns:repeat(4,minmax(0,1fr))!important'):
     assert needle in css, f'cover drag CSS lost: {needle}'
 assert "'cover_x': 0" in _pipe and "'cover_width': 100" in _pipe and '[(0, 0, x, y, w, h)]' in _pipe
+for needle in ('deepseek-flash','cookieProfileWrap','cookieFileWrap','asrRecommend','useTurbo'):
+    assert needle in html or needle in js, f'settings fix lost: {needle}'
+assert 'deepseek-chat' not in html and 'deepseek-chat' not in _pipe
+assert "d.map(x => x?.msg" in js and 'JSON.stringify(d)' in js, 'API error detail parsing lost'
 print('ci_check OK')

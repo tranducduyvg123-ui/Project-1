@@ -11,7 +11,7 @@ DEFAULTS = {'provider': 'anthropic', 'api_key': '', 'gemini_api_key': '', 'opena
             'deepseek_api_key': '', 'openrouter_api_key': '', 'custom_api_key': '',
             'whisper_model': 'large-v3-turbo', 'claude_model': 'claude-sonnet-5-5',
             'gemini_model': 'gemini-2.5-flash', 'openai_model': 'gpt-4o-mini',
-            'deepseek_model': 'deepseek-chat', 'openrouter_model': 'openai/gpt-4o-mini',
+            'deepseek_model': 'deepseek-flash', 'openrouter_model': 'openai/gpt-4o-mini',
             'custom_model': '', 'custom_base_url': '', 'output_dir': '', 'voice_gender': 'female',
             'cookie_source': 'none', 'cookie_profile': 'Default'}
 _cfg = {}
@@ -31,6 +31,8 @@ def load():
     if 'gemini' in str(_cfg.get('claude_model', '')).lower():
         _cfg.setdefault('provider', 'gemini'); _cfg.setdefault('gemini_model', 'gemini-2.5-flash')
         _cfg['claude_model'] = DEFAULTS['claude_model']
+    if str(_cfg.get('deepseek_model', '')).strip() in ('deepseek-chat', 'deepseek-reasoner'):
+        _cfg['deepseek_model'] = 'deepseek-flash'
     if _cfg.get('provider') not in PROVIDERS:
         _cfg['provider'] = 'anthropic'
     if _cfg.get('voice_gender') not in ('female', 'male'):

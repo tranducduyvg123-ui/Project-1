@@ -701,7 +701,7 @@ def _gemini_generate(system, payload, max_tokens=4096):
 # OpenAI-compatible: OpenAI / DeepSeek / OpenRouter / Custom (base URL + model + key)
 _COMPAT = {
     'openai': ('https://api.openai.com/v1', 'OPENAI_API_KEY', 'OPENAI_MODEL', 'gpt-4o-mini', 'OpenAI'),
-    'deepseek': ('https://api.deepseek.com/v1', 'DEEPSEEK_API_KEY', 'DEEPSEEK_MODEL', 'deepseek-chat', 'DeepSeek'),
+    'deepseek': ('https://api.deepseek.com/v1', 'DEEPSEEK_API_KEY', 'DEEPSEEK_MODEL', 'deepseek-flash', 'DeepSeek'),
     'openrouter': ('https://openrouter.ai/api/v1', 'OPENROUTER_API_KEY', 'OPENROUTER_MODEL', 'openai/gpt-4o-mini', 'OpenRouter'),
     'custom': ('', 'CUSTOM_API_KEY', 'CUSTOM_MODEL', '', 'Custom'),
 }

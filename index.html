@@ -250,8 +250,8 @@
         <input id="deepseekApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-...">
         <p id="deepseekKeyState" class="small muted"></p>
         <label for="deepseekModel">Mô hình dịch (DeepSeek)</label>
-        <input id="deepseekModel" type="text" spellcheck="false" placeholder="deepseek-chat" list="deepseekModelList">
-        <datalist id="deepseekModelList"><option value="deepseek-chat"></option><option value="deepseek-reasoner"></option></datalist>
+        <input id="deepseekModel" type="text" spellcheck="false" placeholder="deepseek-flash" list="deepseekModelList">
+        <datalist id="deepseekModelList"><option value="deepseek-flash"></option></datalist>
       </div>
       <div class="providerFields" data-provider="openrouter" hidden>
         <label for="openrouterApiKey">Khóa API OpenRouter (lấy tại openrouter.ai/keys)</label>
@@ -273,8 +273,8 @@
       <div class="providerFields" data-provider="anthropic" hidden>
         <label for="apiKey">Khóa API Anthropic (dùng để dịch phụ đề)</label>
         <input id="apiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-ant-...">
+        <p id="keyState" class="small muted"></p>
       </div>
-      <p id="keyState" class="small muted"></p>
       <div class="inline"><button type="button" class="ghost" id="testKey">Kiểm tra khóa</button><span id="testMsg" class="small" role="status"></span></div>
 
       <label for="wm">Mô hình nhận dạng lời nói</label>
@@ -287,6 +287,7 @@
         <option value="medium">medium: chính xác hơn small (khoảng 1,5 GB)</option>
         <option value="large-v3">large-v3: chính xác nhất, chậm hơn turbo (khoảng 3,1 GB)</option>
       </select>
+      <p id="asrRecommend" class="small" hidden>Khuyến nghị: chuyển sang <b>large-v3-turbo</b> để nhận lời nhanh và chính xác hơn trên GPU. <button type="button" class="ghost" id="useTurbo">Dùng large-v3-turbo</button></p>
       <p class="small muted">Mô hình được tải về một lần ở lần dùng đầu tiên, cần có mạng. App tự dùng GPU NVIDIA (CUDA int8_float16) nếu khả dụng, nếu không sẽ chuyển CPU int8.</p>
 
       <div class="providerFields" data-provider="anthropic" hidden>
@@ -304,10 +305,12 @@
         <option value="firefox">Lấy từ Firefox (đã đăng nhập Douyin)</option>
         <option value="file">Dùng file cookies.txt đã nhập</option>
       </select>
-      <label for="cookieProfile">Profile Cốc Cốc</label>
-      <select id="cookieProfile"><option value="Default">Default</option></select>
+      <div id="cookieProfileWrap" hidden>
+        <label for="cookieProfile">Profile Cốc Cốc</label>
+        <select id="cookieProfile"><option value="Default">Default</option></select>
+      </div>
       <div class="inline"><button type="button" class="ghost" id="testCookies">Kiểm tra nguồn cookie</button></div>
-      <div class="inline"><input id="cookieFile" type="file" accept=".txt"><button type="button" class="ghost" id="uploadCookies">Nhập cookies.txt</button><span id="cookieMsg" class="small" role="status"></span></div>
+      <div class="inline" id="cookieFileWrap" hidden><input id="cookieFile" type="file" accept=".txt"><button type="button" class="ghost" id="uploadCookies">Nhập cookies.txt</button><span id="cookieMsg" class="small" role="status"></span></div>
       <p class="small muted">Chỉ chọn trình duyệt bạn đã đăng nhập Douyin. Cookie chỉ lưu trên máy này, không gửi đi nơi khác. Nếu trình duyệt chặn đọc cookie hoặc báo lỗi DPAPI/khóa database, hãy đóng trình duyệt rồi kiểm tra lại; vẫn lỗi thì xuất cookies.txt từ chính trình duyệt đó và nhập vào app.</p>
 
       <label for="outDir">Thư mục lưu video đã xuất</label>
