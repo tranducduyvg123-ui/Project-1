@@ -91,8 +91,61 @@ def run(cmd, cwd=None):
 
 
 # ---------- 1. Tải ----------
+def normalize_video_url(url):
+    """Chuẩn hóa link Douyin về dạng yt-dlp hỗ trợ.
+
+    Douyin web hay đưa link dạng /jingxuan?modal_id=<id> (trang khám phá mở
+    video trong modal) — yt-dlp báo Unsupported URL. ID đó chính là aweme_id,
+    nên đổi về https://www.douyin.com/video/<id>. Cũng xử lý link chia sẻ
+    iesdouyin/share và các query video_id/aweme_id. Link rút gọn v.douyin.com
+    không chứa ID thì giữ nguyên để yt-dlp tự theo redirect.
+    """
+    from urllib.parse import urlparse, parse_qs
+    text = str(url or '').strip()
+    m = re.search(r'https?://[^\s<>"\']+', text)
+    if m:
+        text = m.group(0).rstrip(').,;')
+    try:
+        u = urlparse(text)
+    except Exception:
+        return text
+    host = (u.hostname or '').lower()
+    if host not in ('douyin.com', 'www.douyin.com', 'm.douyin.com',
+                    'v.douyin.com', 'iesdouyin.com', 'www.iesdouyin.com'):
+        return text
+    q = parse_qs(u.query)
+    for key in ('modal_id', 'video_id', 'aweme_id', 'item_id'):
+        vals = q.get(key) or []
+        if vals and re.fullmatch(r'\d{6,}', vals[0].strip()):
+            return f'https://www.douyin.com/video/{vals[0].strip()}'
+    m = re.search(r'/(?:share/)?(?:video|note)/(\d{6,})', u.path or '')
+    if m:
+        kind = 'note' if '/note/' in u.path else 'video'
+        return f'https://www.douyin.com/{kind}/{m.group(1)}'
+    return text
+
+
+def _douyin_url_unit_check():
+    cases = {
+        'https://www.douyin.com/jingxuan?modal_id=7718335696570954411':
+            'https://www.douyin.com/video/7718335696570954411',
+        'https://www.douyin.com/discover?modal_id=123456789&x=1':
+            'https://www.douyin.com/video/123456789',
+        'https://www.iesdouyin.com/share/video/123456789/?region=CN':
+            'https://www.douyin.com/video/123456789',
+        'https://www.douyin.com/video/123456789?previous_page=app_code_link':
+            'https://www.douyin.com/video/123456789',
+        'https://v.douyin.com/iAbCdEf/': 'https://v.douyin.com/iAbCdEf/',
+        'https://www.youtube.com/watch?v=abc': 'https://www.youtube.com/watch?v=abc',
+    }
+    for src, want in cases.items():
+        got = normalize_video_url(src)
+        assert got == want, (src, got, want)
+
+
 def download(url, job_dir, progress=None):
     import yt_dlp
+    url = normalize_video_url(url)
     opts = {
         'outtmpl': str(Path(job_dir) / 'source.%(ext)s'),
         'format': 'bv*[height<=1080]+ba/b[height<=1080]/b',
@@ -100,8 +153,21 @@ def download(url, job_dir, progress=None):
         'noplaylist': True, 'quiet': True, 'no_warnings': True,
         'progress_hooks': [lambda d: progress and progress(min(1,(d.get('downloaded_bytes') or 0)/max(1,d.get('total_bytes') or d.get('total_bytes_estimate') or 1)), d.get('downloaded_bytes'), d.get('total_bytes') or d.get('total_bytes_estimate'), 'byte đã tải')] if progress else [],
     }
-    with yt_dlp.YoutubeDL(opts) as y:
-        info = y.extract_info(url, download=True)
+    try:
+        with yt_dlp.YoutubeDL(opts) as y:
+            info = y.extract_info(url, download=True)
+    except Exception as e:
+        msg = str(e)
+        if 'douyin.com' in url and re.search(
+                r'403|login|sign in|region|not available|unsupported|fresh cookies|verify',
+                msg, re.I):
+            raise RuntimeError(
+                'Douyin đang chặn tải video này (có thể do cần đăng nhập, '
+                'giới hạn khu vực hoặc chống tải tự động). Hãy mở link trên '
+                'trình duyệt để kiểm tra, thử link chia sẻ trực tiếp dạng '
+                'douyin.com/video/... , hoặc tải file video về máy rồi thêm '
+                'bằng mục file local.') from e
+        raise
     files = [f for f in Path(job_dir).glob('source.*') if f.suffix.lower() in ('.mp4', '.mkv', '.webm', '.mov')]
     if not files:
         raise RuntimeError('Tải xong nhưng không tìm thấy file video.')
@@ -1907,6 +1973,7 @@ def run_unit_checks():
         af,asz=aspect_filter('v0','v1',(1920,1080),{'aspect_ratio':'9:16','aspect_mode':mode,'aspect_offset_x':25})
         assert asz==(1080,1920) and needle in af and 'setsar=1' in af
     assert video_codec_args('libx264','balanced')[1:6]==['libx264','-preset','veryfast','-crf','20']
+    _douyin_url_unit_check()
     _tts_fallback_unit_check()
     _watchdog_unit_check()
     _asr_unit_check()
