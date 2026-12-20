@@ -17,6 +17,7 @@ import pathlib
 import re
 import sys
 import tempfile
+import time
 import types
 import urllib.error
 import urllib.request
@@ -305,6 +306,8 @@ def check_settings_migration_and_secret_hints():
             assert cfg['voice_gender'] == 'male'
             assert cfg['cookie_source'] == 'coccoc'
             assert cfg['cookie_profile'] == 'Default'
+            assert cfg['whisper_model'] == 'large-v3-turbo'  # legacy small migrated once
+            assert cfg['whisper_turbo_migrated'] is True
             assert os.environ['GEMINI_API_KEY'] == 'AIza-regression-key'
             assert os.environ['DEEPSEEK_MODEL'] == 'deepseek-flash'
 
@@ -318,6 +321,10 @@ def check_settings_migration_and_secret_hints():
             assert os.environ['TRANSLATE_PROVIDER'] == 'deepseek'
             saved = json.loads(settings.FILE.read_text(encoding='utf-8'))
             assert saved['deepseek_model'] == 'deepseek-flash'
+            # After migration, an explicit manual small choice is respected.
+            settings.save(whisper_model='small')
+            settings.load()
+            assert settings.get()['whisper_model'] == 'small'
 
             # Legacy reasoner name migrates too; corrupt config falls back safely.
             settings.FILE.write_text(json.dumps({'deepseek_model': 'deepseek-reasoner'}),
@@ -556,6 +563,78 @@ def check_packaged_smoke_contract():
         assert needle in spec, f'packaging guard lost: {needle}'
 
 
+def check_performance_pipeline_regressions():
+    """Mock benchmarks: parallel network stages must beat sequential waits."""
+    # Translation: 60 sentences = 3 batches, each mocked at 0.20s.
+    segs = [{'start': i * 2.0, 'end': i * 2.0 + 1.5, 'text': f'câu {i}'}
+            for i in range(60)]
+    old_generate = P.provider_generate
+    def slow_generate(system, payload, max_tokens=4096):
+        time.sleep(0.20)
+        batch = json.loads(payload)
+        return json.dumps([{'i': x['i'], 't': 'dịch ' + x['t']} for x in batch],
+                          ensure_ascii=False)
+    try:
+        P.provider_generate = slow_generate
+        started = time.monotonic()
+        translated = P.translate(segs, 'ro', lambda _m: None)
+        elapsed = time.monotonic() - started
+    finally:
+        P.provider_generate = old_generate
+    assert [x['text'] for x in translated] == [f'dịch câu {i}' for i in range(60)]
+    assert elapsed < 0.45, f'parallel translation regressed: {elapsed:.2f}s'
+
+    # TTS: 12 sentences mocked at 0.10s each; bounded workers=3.
+    import numpy as np
+    saved = {k: getattr(P, k) for k in ('duration', 'decode', 'synth')}
+    def slow_synth(text, voice, out, **kwargs):
+        time.sleep(0.10)
+        pathlib.Path(out).write_bytes(b'x' * 2048)
+        return voice
+    try:
+        P.duration = lambda _p: 24.0
+        P.decode = lambda _p, tempo=1.0: np.zeros(P.SR // 2, dtype=np.float32)
+        P.synth = slow_synth
+        with tempfile.TemporaryDirectory() as td, _Env(VDT_TTS_CACHE=str(pathlib.Path(td) / 'tts')):
+            dub_segs = [{'start': i * 2.0, 'end': i * 2.0 + 1.5,
+                         'text': f'Propoziția {i}'} for i in range(12)]
+            started = time.monotonic()
+            P.build_dub('source.mp4', dub_segs, 'ro', 'male', 0.1, td,
+                        pathlib.Path(td) / 'dub.wav', lambda _m: None)
+            elapsed = time.monotonic() - started
+            assert (pathlib.Path(td) / 'dub.wav').is_file()
+    finally:
+        for key, value in saved.items():
+            setattr(P, key, value)
+    assert elapsed < 0.85, f'parallel TTS regressed: {elapsed:.2f}s'
+
+    # OCR sampling/cache: a 74s clip samples every 1.5s, not every second,
+    # and a second call reuses boxes without rescanning.
+    assert P._ocr_sample_interval(74) == 1.5
+    assert P._ocr_sample_interval(600) == 5.0
+    old_ocr = P._ocr_segments
+    calls = []
+    try:
+        P._ocr_segments = lambda *a, **k: calls.append(1) or [(0, 2, .2, .8, .5, .05)]
+        with tempfile.TemporaryDirectory() as td:
+            source = pathlib.Path(td) / 'source.mp4'
+            source.write_bytes(b'video')
+            first = P.ocr_segments_cached(td, 'source.mp4', {'cover_mode': 'ocr_bbox'})
+            second = P.ocr_segments_cached(td, 'source.mp4', {'cover_mode': 'ocr_bbox'})
+        assert first == second and len(calls) == 1
+    finally:
+        P._ocr_segments = old_ocr
+
+    jobs_src = (ROOT / 'jobs.py').read_text(encoding='utf-8')
+    for needle in ('Thời gian {labels.get(name,name)}', 'Tổng thời gian xử lý',
+                   'ocr_background', 'ThreadPoolExecutor', 'cache' ):
+        assert needle in jobs_src, needle
+    pipeline_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
+    for needle in ('condition_on_previous_text=False', 'VDT_TTS_WORKERS',
+                   'VDT_TRANSLATE_WORKERS', '_ocr_sample_interval'):
+        assert needle in pipeline_src, needle
+
+
 CHECKS = (
     ('provider test-key contract (6 providers)', check_provider_generate_and_test_key_contract),
     ('provider translation integration (6 providers)', check_provider_translation_all_providers),
@@ -567,6 +646,8 @@ CHECKS = (
     ('queue store pause/resume/cancel/retry/delete', check_queue_store_regressions),
     ('queue/settings UI ids, handlers and API contract', check_ui_ids_handlers_and_api_contract),
     ('packaged app endpoint smoke contract', check_packaged_smoke_contract),
+    ('performance: parallel translation/TTS, OCR cache, stage timing',
+     check_performance_pipeline_regressions),
 )
 
 

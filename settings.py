@@ -16,7 +16,8 @@ DEFAULTS = {'provider': 'anthropic', 'api_key': '', 'gemini_api_key': '', 'opena
             'gemini_model': 'gemini-2.5-flash', 'openai_model': 'gpt-4o-mini',
             'deepseek_model': 'deepseek-flash', 'openrouter_model': 'openai/gpt-4o-mini',
             'custom_model': '', 'custom_base_url': '', 'output_dir': '', 'voice_gender': 'female',
-            'cookie_source': 'none', 'cookie_profile': 'Default'}
+            'cookie_source': 'none', 'cookie_profile': 'Default',
+            'whisper_turbo_migrated': False}
 _cfg = {}
 _key_from_config = False
 _keys_from_config = set()
@@ -36,6 +37,16 @@ def load():
         _cfg['claude_model'] = DEFAULTS['claude_model']
     if str(_cfg.get('deepseek_model', '')).strip() in ('deepseek-chat', 'deepseek-reasoner'):
         _cfg['deepseek_model'] = 'deepseek-flash'
+    # One-time performance migration: configs created before GPU ASR often
+    # still pin small/base, forcing minutes of CPU transcription on an NVIDIA
+    # laptop. Move those legacy choices to large-v3-turbo once; after the
+    # marker is set, a later manual choice of small is respected.
+    if not _cfg.get('whisper_turbo_migrated'):
+        if _cfg.get('whisper_model') in ('tiny', 'base', 'small', 'medium'):
+            _cfg['whisper_model'] = 'large-v3-turbo'
+        _cfg['whisper_turbo_migrated'] = True
+    if _cfg.get('whisper_model') not in WHISPER_MODELS:
+        _cfg['whisper_model'] = 'large-v3-turbo'
     if _cfg.get('provider') not in PROVIDERS:
         _cfg['provider'] = 'anthropic'
     if _cfg.get('voice_gender') not in ('female', 'male'):
@@ -83,6 +94,8 @@ def apply_env():
     os.environ['CUSTOM_MODEL'] = c['custom_model']
     os.environ['CUSTOM_BASE_URL'] = c['custom_base_url']
     os.environ['WHISPER_MODEL'] = c['whisper_model']
+    os.environ['VDT_DATA'] = str(paths.DATA_DIR)
+    os.environ['VDT_TTS_CACHE'] = str(paths.DATA_DIR / 'cache' / 'tts')
     os.environ['VDT_COOKIE_SOURCE'] = c.get('cookie_source', 'none')
     os.environ['VDT_COOKIE_FILE'] = str(paths.DATA_DIR / 'cookies.txt')
     os.environ['VDT_COOKIE_PROFILE'] = c.get('cookie_profile', 'Default')

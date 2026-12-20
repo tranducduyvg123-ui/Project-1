@@ -1,5 +1,6 @@
 """Hàng đợi công việc: lưu trạng thái ra file và xử lý lần lượt từng video."""
 import copy, hashlib, json, os, queue, re, shutil, threading, time, uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 try:
@@ -106,6 +107,25 @@ def _digest(obj):
     return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
 
 
+def _format_seconds(seconds):
+    seconds = max(0.0, float(seconds or 0))
+    if seconds < 60:
+        return f'{seconds:.1f} giây'
+    return f'{int(seconds // 60)} phút {seconds % 60:.0f} giây'
+
+
+def _source_fingerprint(path):
+    """Cheap content fingerprint for cross-job cache reuse (sampled hash)."""
+    path = Path(path)
+    size = path.stat().st_size
+    digest = hashlib.sha256(str(size).encode())
+    with path.open('rb') as fh:
+        for offset in (0, max(0, size // 2 - 131072), max(0, size - 262144)):
+            fh.seek(offset)
+            digest.update(fh.read(262144))
+    return digest.hexdigest()
+
+
 def _cache_load(path, key):
     """Đọc cache trong thư mục job; sai khóa/hỏng file thì coi như chưa có."""
     try:
@@ -118,7 +138,7 @@ def _cache_load(path, key):
 def _cache_save(path, key, value):
     """Lưu cache để Thử lại chạy tiếp; lỗi ghi cache không làm hỏng job."""
     try:
-        path = Path(path)
+        path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix('.tmp')
         tmp.write_text(json.dumps({'key': key, 'value': value}, ensure_ascii=False), encoding='utf-8')
         tmp.replace(path)
@@ -176,6 +196,7 @@ def process(jid):
     units=[('download',None),('transcribe',None)]+[(n,l) for l in langs for n in per_lang]
     total=sum(weights[n] for n,_ in units); done_weight=0.0; started=time.time(); cur=[None,None]
     stage_state={'key':None,'started':started,'frac':0.0,'advance_at':started}
+    timings={}; stage_started={}; process_started=time.monotonic()
     def report(frac=0,current=None,total_count=None,label=None):
         if (store.get(jid) or {}).get('cancel_requested'): raise _Cancelled('Đã hủy theo yêu cầu.')
         frac=max(0,min(1,float(frac or 0))); overall=100*(done_weight+weights.get(cur[0],0)*frac)/max(1,total)
@@ -196,11 +217,19 @@ def process(jid):
         detail={'current':current,'total':total_count,'label':label,'lang':cur[1]} if label else None
         store.update(jid,step=cur[0],progress=round(min(99,overall),1),stage_progress=round(frac*100,1),detail=detail,eta_seconds=eta,started_at=started)
     def step(name,lang=None):
-        cur[0],cur[1]=name,lang; report(0)
-    def finish(name):
-        nonlocal done_weight; done_weight+=weights[name]; report(1)
+        cur[0],cur[1]=name,lang; stage_started[(name,lang)]=time.monotonic(); report(0)
+    def finish(name,lang=None):
+        nonlocal done_weight
+        elapsed=time.monotonic()-stage_started.pop((name,lang),time.monotonic())
+        key=name if not lang else f'{name}:{lang}'
+        timings[key]=round(timings.get(key,0)+elapsed,2)
+        labels={'download':'Tải','transcribe':'Nhận lời','translate':'Dịch','dub':'Lồng tiếng','render':'Xuất video'}
+        log(f"Thời gian {labels.get(name,name)}: {_format_seconds(elapsed)}.")
+        _meta(timings=dict(timings))
+        done_weight+=weights[name]; report(1)
     def cb(name,lang=None):
         return lambda frac,current=None,total_count=None,label=None: (cur.__setitem__(0,name),cur.__setitem__(1,lang),report(frac,current,total_count,label))[2]
+    ocr_pool=None; ocr_future=None; ocr_started=None
     store.update(jid, status='running', error=None, steps=steps, step=None, progress=0, stage_progress=0, detail=None, eta_seconds=None, started_at=started, finished_at=None, outputs=[], meta={'aspect':f"{o.get('aspect_ratio','original')} · {o.get('aspect_mode','fit')}",'export_speed':o.get('export_speed','balanced'),'voice':('Đang chờ giọng thực tế' if o['dub'] else 'Không lồng tiếng'),'langs':langs})
     try:
         checkpoint()
@@ -229,17 +258,27 @@ def process(jid):
             log(f"Nhạc nền: {found[0].name}, âm lượng {round(float(o.get('music_volume', 0.15)) * 100)}%"
                 + (', tự giảm khi có giọng đọc.' if o.get('music_ducking', True) else '.'))
 
+        if o.get('cover_mode') == 'ocr_bbox':
+            # OCR is CPU work; ASR/translation/TTS mostly wait on GPU/network.
+            # Overlap them instead of discovering OCR only at render time.
+            ocr_started = time.monotonic()
+            ocr_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='vdt-ocr')
+            ocr_future = ocr_pool.submit(
+                P.ocr_segments_cached, d, name, dict(o),
+                lambda m: store.log(jid, '[ocr nền] ' + str(m)))
+            log('Đang quét OCR che text gốc ở nền song song với nhận lời/dịch/lồng tiếng.')
         checkpoint(); step('transcribe')
-        tkey = _digest({'file': name, 'size': source.stat().st_size,
-                        'whisper': os.environ.get('WHISPER_MODEL', 'large-v3-turbo'), 'asr_backend': 'fw-cuda-auto-v2'})
-        cached = _cache_load(d / 'transcript-cache.json', tkey)
+        tkey = _digest({'source': _source_fingerprint(source),
+                        'whisper': os.environ.get('WHISPER_MODEL', 'large-v3-turbo'), 'asr_backend': 'fw-cuda-auto-v3'})
+        transcript_cache = DATA / 'cache' / 'transcript' / f'{tkey}.json'
+        cached = _cache_load(transcript_cache, tkey) or _cache_load(d / 'transcript-cache.json', tkey)
         if cached and cached.get('segs') and cached.get('lang'):
             segs, src_lang = cached['segs'], cached['lang']
             log(f'Dùng lại kết quả nhận lời đã lưu: {len(segs)} câu, ngôn ngữ gốc: {src_lang}')
         else:
             log('Đang nhận dạng lời nói (lần đầu có thể mất thời gian tải mô hình)...')
             segs, src_lang = P.transcribe(source, progress=cb('transcribe'), log=log)
-            _cache_save(d / 'transcript-cache.json', tkey, {'segs': segs, 'lang': src_lang})
+            _cache_save(transcript_cache, tkey, {'segs': segs, 'lang': src_lang}); _cache_save(d / 'transcript-cache.json', tkey, {'segs': segs, 'lang': src_lang})
             log(f'Nhận được {len(segs)} câu, ngôn ngữ gốc: {src_lang}')
         finish('transcribe')
 
@@ -257,23 +296,24 @@ def process(jid):
                     'TRANSLATE_PROVIDER', 'CLAUDE_MODEL', 'GEMINI_MODEL', 'OPENAI_MODEL',
                     'DEEPSEEK_MODEL', 'OPENROUTER_MODEL', 'CUSTOM_MODEL', 'CUSTOM_BASE_URL'))
                 trkey = _digest({'segs': segs, 'lang': lang, 'models': model_key})
-                tr = _cache_load(d / f'translation-cache-{lang}.json', trkey)
+                translation_cache = DATA / 'cache' / 'translation' / f'{trkey}.json'
+                tr = _cache_load(translation_cache, trkey) or _cache_load(d / f'translation-cache-{lang}.json', trkey)
                 if tr and len(tr) == len(segs):
                     log(f'Dùng lại bản dịch {P.LANG_NAMES[lang]} đã lưu từ lần chạy trước.')
                 else:
                     log(f'Đang dịch sang {P.LANG_NAMES[lang]}...')
                     tr = P.translate(segs, lang, log, progress=cb('translate',lang))
-                    _cache_save(d / f'translation-cache-{lang}.json', trkey, tr)
-            finish('translate')
+                    _cache_save(translation_cache, trkey, tr); _cache_save(d / f'translation-cache-{lang}.json', trkey, tr)
+            finish('translate',lang)
 
             wav = None
             if not o['dub']:
-                step('dub',lang); finish('dub')
+                step('dub',lang); finish('dub',lang)
             if o['dub']:
                 checkpoint(); step('dub',lang); log(f'Đang tạo giọng đọc {P.LANG_NAMES[lang]}...')
                 wav = f'dub_{lang}.wav'
                 P.build_dub(source, tr, lang, o['gender'], o['bg_volume'], d, d / wav, log, voice_profile=o.get('voice_profile','natural'), voice_rate=o.get('voice_rate',0), voice_pitch=o.get('voice_pitch',0), voice_volume=o.get('voice_volume',0), tick=lambda c,t: cb('dub',lang)(c/max(1,t),c,t,'câu đã lồng tiếng'))
-                finish('dub')
+                finish('dub',lang)
 
             checkpoint(); step('render',lang); log('Đang xuất video...')
             srt = None
@@ -281,8 +321,19 @@ def process(jid):
                 srt = f'subs_{lang}.srt'
                 P.write_srt(tr, d / srt)
             out = f'out_{lang}.mp4'
-            P.render(d, name, wav, srt, out, options=o, progress=cb('render',lang), log=log)
-            finish('render')
+            render_options = dict(o)
+            if ocr_future is not None:
+                try:
+                    render_options['_ocr_segments'] = ocr_future.result()
+                    timings['ocr_background'] = round(time.monotonic() - ocr_started, 2)
+                    log(f"OCR nền xong: {len(render_options['_ocr_segments'])} vùng che, {_format_seconds(timings['ocr_background'])} (chạy song song).")
+                    _meta(timings=dict(timings))
+                except Exception as exc:
+                    log(f'OCR nền lỗi ({type(exc).__name__}); render sẽ tự quét lại nếu cần.')
+                finally:
+                    ocr_pool.shutdown(wait=False); ocr_future = None
+            P.render(d, name, wav, srt, out, options=render_options, progress=cb('render',lang), log=log)
+            finish('render',lang)
             title = store.get(jid)['title']
             final = export_copy(d / out, title, lang)
             if wav:
@@ -290,11 +341,17 @@ def process(jid):
             outputs.append({'lang': lang, 'name': out, 'size': final.stat().st_size, 'path': str(final)}); _meta(output=str(final),output_name=final.name)
             store.update(jid, outputs=list(outputs))
             log(f'Đã lưu: {final}')
+        total_elapsed = time.monotonic() - process_started
+        timings['total'] = round(total_elapsed, 2); _meta(timings=dict(timings))
+        breakdown = ', '.join(f"{k} {_format_seconds(v)}" for k, v in timings.items() if k != 'total')
+        log(f'Tổng thời gian xử lý: {_format_seconds(total_elapsed)}' + (f' ({breakdown}).' if breakdown else '.'))
         store.update(jid, status='done', step=None, progress=100, stage_progress=100, detail=None, eta_seconds=0, finished_at=time.time(), paused=False)
         log('Hoàn thành.')
     except _Cancelled as e:
+        if ocr_pool is not None: ocr_pool.shutdown(wait=False)
         store.update(jid, status='cancelled', step=None, eta_seconds=None, finished_at=time.time(), paused=False, error=None); log(str(e))
     except Exception as e:
+        if ocr_pool is not None: ocr_pool.shutdown(wait=False)
         store.update(jid, status='error', error=str(e)[:700], finished_at=time.time(), paused=False)
         log('Lỗi: ' + str(e)[:300])
 

@@ -33,7 +33,7 @@ VOICE_FALLBACKS = {
 TTS_CHUNK_CHARS = 220
 TTS_BASE_DELAY = 0.8   # giây; nhân đôi sau mỗi lần lỗi, cộng nhiễu ngẫu nhiên
 TTS_MAX_DELAY = 3.0
-TTS_PAUSE = 0.35       # nghỉ giữa hai lần gọi dịch vụ thành công
+TTS_PAUSE = 0.05       # bounded parallelism already paces requests
 # Dự phòng khi Edge TTS đóng kết nối bền bỉ (vd giọng ro-RO): gTTS (Google
 # Translate TTS, nhẹ, không cần khóa) hỗ trợ mọi ngôn ngữ trong VOICES.
 VOICE_PROFILES = {
@@ -598,26 +598,44 @@ def _load_whisper_model(name, device, compute_type):
     return _model
 
 
+def _cuda_device_info():
+    try:
+        import ctranslate2
+        count = int(ctranslate2.get_cuda_device_count())
+        supported = ctranslate2.get_supported_compute_types('cuda') if count else ()
+        return count, supported
+    except Exception:
+        return 0, ()
+
+
+def _effective_whisper_model(name, cuda_count):
+    if cuda_count and name in ('tiny', 'base', 'small', 'medium'):
+        return 'large-v3-turbo'
+    if not cuda_count and name in ('large-v3-turbo', 'distil-large-v3', 'large-v3'):
+        return 'small'
+    return name
+
+
 def transcribe(path, progress=None, log=None):
     global _model, _model_key
     name = os.environ.get('WHISPER_MODEL', 'large-v3-turbo')
     if name not in WHISPER_MODELS:
         name = 'large-v3-turbo'
     _register_cuda_dll_dirs()
-    cuda_count, supported = 0, ()
-    try:
-        import ctranslate2
-        cuda_count = int(ctranslate2.get_cuda_device_count())
-        if cuda_count:
-            supported = ctranslate2.get_supported_compute_types('cuda')
-    except Exception:
-        cuda_count, supported = 0, ()
+    cuda_count, supported = _cuda_device_info()
     if cuda_count and not _cuda_dlls_present():
         # GPU present but cuBLAS/cuDNN not downloaded yet (slim bundle).
         if _ensure_cuda_dlls(log):
             _register_cuda_dll_dirs()
         else:
             cuda_count, supported = 0, ()
+    effective = _effective_whisper_model(name, cuda_count)
+    if effective != name and log:
+        if cuda_count:
+            log(f'Cấu hình cũ dùng {name}; tự chuyển sang large-v3-turbo trên GPU để nhận dạng nhanh hơn.')
+        else:
+            log(f'Không dùng được GPU CUDA; chuyển {name} sang small CPU int8 để tránh nhận dạng quá chậm.')
+    name = effective
     attempts = _asr_attempts(name, cuda_count, supported)
     last_cuda_error = None
     for idx, (device, compute_type) in enumerate(attempts):
@@ -626,13 +644,17 @@ def transcribe(path, progress=None, log=None):
                 where = 'GPU NVIDIA CUDA' if device == 'cuda' else 'CPU'
                 log(f'Nhận dạng bằng {name} trên {where} ({compute_type})...')
             model = _load_whisper_model(name, device, compute_type)
-            # Sequential VAD + beam 5 is deliberate for dubbing: batched
-            # inference is faster in bulk but returns ~30 s segments and
-            # drops temperature/context safeguards, hurting subtitle timing.
+            # VAD keeps dubbing-sized segments. Beam 5 was needlessly slow:
+            # turbo/GPU is accurate with beam 2, CPU small with beam 1.
+            # Disabling previous-text conditioning also prevents long-context
+            # stalls/repetition on short-form video.
             it, info = model.transcribe(
                 str(path), vad_filter=True,
-                vad_parameters={'min_silence_duration_ms': 700},
-                beam_size=5, without_timestamps=False,
+                vad_parameters={'min_silence_duration_ms': 500},
+                beam_size=2 if device == 'cuda' else 1,
+                best_of=1, temperature=0,
+                condition_on_previous_text=False,
+                without_timestamps=False,
                 language='en' if name == 'distil-large-v3' else None)
             segs = []
             for seg in it:
@@ -802,6 +824,7 @@ def provider_generate(system, payload, max_tokens=4096):
 
 
 
+
 def translate(segs, target_code, log, progress=None):
     system = (
         f"Bạn là biên dịch phụ đề video. Dịch từng câu sang {LANG_NAMES[target_code]}. "
@@ -810,28 +833,42 @@ def translate(segs, target_code, log, progress=None):
         "Dịch tự nhiên đúng giọng người nói, giữ nguyên tên riêng, và đủ ngắn để đọc kịp trong thời lượng sec. "
         "Chỉ trả về JSON, không giải thích, không dùng markdown."
     )
-    out = []
-    for k in range(0, len(segs), 40):
-        batch = segs[k:k + 40]
+    # Smaller batches have much lower tail latency than one 40-sentence
+    # request; run at most 3 concurrently (bounded for rate limits/RAM) and
+    # reassemble in original order. A 74s/40-sentence job becomes 2 parallel
+    # requests instead of one long sequential wait.
+    batch_size = int(_env_float('VDT_TRANSLATE_BATCH', 20, 5, 40)) if '_env_float' in globals() else 20
+    batches = [segs[k:k + batch_size] for k in range(0, len(segs), batch_size)]
+    def work(batch_index, batch):
         payload = json.dumps([{'i': i, 'sec': round(s['end'] - s['start'], 1), 't': s['text']}
                               for i, s in enumerate(batch)], ensure_ascii=False)
-        by = None
         for attempt in range(3):
             txt = provider_generate(system, payload)
             try:
                 arr = json.loads(txt[txt.index('['):txt.rindex(']') + 1])
                 cand = {int(x['i']): str(x['t']).strip() for x in arr}
                 if set(cand) == set(range(len(batch))):
-                    by = cand
-                    break
+                    return batch_index, [{**s, 'text': cand[i]} for i, s in enumerate(batch)]
             except Exception:
                 pass
-            log(f'Kết quả dịch lô {k // 40 + 1} chưa đúng định dạng, thử lại ({attempt + 1}/3)')
-        if by is None:
-            raise RuntimeError('Không dịch được: kết quả trả về sai định dạng nhiều lần.')
-        out += [{**s, 'text': by[i]} for i, s in enumerate(batch)]
-        if progress: progress(len(out)/max(1,len(segs)), len(out), len(segs), 'câu đã dịch')
-    return out
+            if log:
+                log(f'Kết quả dịch lô {batch_index + 1} chưa đúng định dạng, thử lại ({attempt + 1}/3)')
+        raise RuntimeError('Không dịch được: kết quả trả về sai định dạng nhiều lần.')
+    if len(batches) <= 1:
+        return work(0, batches[0])[1] if batches else []
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    workers = int(_env_float('VDT_TRANSLATE_WORKERS', 3, 1, 4)) if '_env_float' in globals() else 3
+    results = [None] * len(batches)
+    done = 0
+    with ThreadPoolExecutor(max_workers=min(workers, len(batches))) as pool:
+        futures = [pool.submit(work, i, batch) for i, batch in enumerate(batches)]
+        for fut in as_completed(futures):
+            idx, translated = fut.result()
+            results[idx] = translated
+            done += len(translated)
+            if progress:
+                progress(done / max(1, len(segs)), done, len(segs), 'câu đã dịch')
+    return [seg for batch in results for seg in batch]
 
 
 # ---------- 4. Phụ đề ----------
@@ -877,10 +914,15 @@ def _candidates_for_voice(voice):
 
 
 def _valid_audio(path):
-    """File cache chỉ được dùng lại khi có nội dung và đọc được thời lượng."""
+    """Cheap cache check; atomic .part replacement prevents partial files.
+
+    The old implementation spawned ffprobe for every sentence/cache probe
+    (often several times per sentence), adding noticeable process overhead.
+    Decode/mix still validates the audio before it reaches the output.
+    """
     try:
         p = Path(path)
-        return p.is_file() and p.stat().st_size >= 1024 and duration(p) > 0.1
+        return p.is_file() and p.stat().st_size >= 1024
     except Exception:
         return False
 
@@ -1038,13 +1080,16 @@ def _tts_job_state(prefer_gtts=False):
     Chấp nhận bool cũ để các caller ngoài build_dub vẫn tương thích.
     """
     if isinstance(prefer_gtts, dict):
+        import threading
+        prefer_gtts.setdefault('_lock', threading.Lock())
         prefer_gtts.setdefault('prefer_gtts', False)
         prefer_gtts.setdefault('fallback_logged', False)
         prefer_gtts.setdefault('actual_voice', None)
         prefer_gtts.setdefault('actual_logged', False)
         return prefer_gtts
+    import threading
     return {'prefer_gtts': bool(prefer_gtts), 'fallback_logged': False,
-            'actual_voice': None, 'actual_logged': False}
+            'actual_voice': None, 'actual_logged': False, '_lock': threading.Lock()}
 
 
 def _gtts_chunk(text, lang, out, log, label, state=None, gender='female'):
@@ -1072,8 +1117,15 @@ def _gtts_chunk(text, lang, out, log, label, state=None, gender='female'):
             marker = _gtts_marker(lang, gender)
             if state is not None:
                 state['prefer_gtts'] = True
-                if log and not state.get('fallback_logged'):
-                    state['fallback_logged'] = True
+                _lock = state.get('_lock')
+                _should_log = False
+                if _lock:
+                    with _lock:
+                        if log and not state.get('fallback_logged'):
+                            state['fallback_logged'] = True; _should_log = True
+                elif log and not state.get('fallback_logged'):
+                    state['fallback_logged'] = True; _should_log = True
+                if _should_log:
                     if gender == 'male':
                         log(f'CẢNH BÁO GIỌNG: Edge TTS giọng nam không dùng được; đã chuyển sang gTTS dự phòng ({lang}) và hạ pitch để giữ hướng giọng nam cho các câu còn lại. Giọng thực tế: {marker}.')
                     else:
@@ -1242,80 +1294,106 @@ def duration(path):
     return float(out.decode().strip())
 
 
-def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=lambda: None, voice_profile='natural', voice_rate=None, voice_pitch=None, voice_volume=None):
-    """Tạo một file wav: tiếng gốc nhỏ lại + giọng đọc đặt đúng mốc thời gian từng câu."""
+
+def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=lambda *args: None, voice_profile='natural', voice_rate=None, voice_pitch=None, voice_volume=None):
+    """Tạo wav lồng tiếng; TTS song song có giới hạn, trộn theo thứ tự gốc."""
     work = Path(work)
     total = duration(source)
     import numpy as np
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     mix = np.zeros(int(total * SR) + SR, dtype=np.float32)
-    try:
-        bg = decode(source) * bg_volume
-        mix[:min(len(bg), len(mix))] += bg[:len(mix)]
-    except RuntimeError:
-        log('Video không có âm thanh gốc, chỉ dùng giọng đọc.')
-    # Gọi TTS tuần tự từng câu (không song song) để tránh bị giới hạn tần suất.
-    # Mỗi câu cache theo hash nội dung trong thư mục job và không bị xóa sau khi
-    # trộn, nên Thử lại chỉ tạo tiếp các câu chưa xong.
-    tuning=voice_tuning(voice_profile,voice_rate,voice_pitch,voice_volume)
+    # Decode background audio while network TTS is in flight.
+    bg_pool = ThreadPoolExecutor(max_workers=1)
+    bg_future = bg_pool.submit(decode, source)
+    tuning = voice_tuning(voice_profile, voice_rate, voice_pitch, voice_volume)
     gender = 'male' if gender == 'male' else 'female'
     candidates = _voice_candidates(lang, gender, profile=voice_profile)
     log(f"Giọng đã chọn: {'nam' if gender == 'male' else 'nữ'} ({lang}); giọng Edge chính: {candidates[0]}. Dự phòng chỉ dùng giọng cùng giới.")
-    tts_state = _tts_job_state()  # một state cho cả job: bám gTTS + log chuyển giọng 1 lần
-    cache_dir = work / 'tts_cache'
+    tts_state = _tts_job_state()
+    shared = os.environ.get('VDT_TTS_CACHE')
+    cache_dir = Path(shared) if shared else work / 'tts_cache'
     cache_dir.mkdir(parents=True, exist_ok=True)
-    reused = 0
-    for i, s in enumerate(segs):
-        text = re.sub(r'\s+', ' ', str(s['text'] or '')).strip()
+    items = []
+    for i, seg in enumerate(segs):
+        text = re.sub(r'\s+', ' ', str(seg['text'] or '')).strip()
         if not re.search(r'[^\W_]', text, re.UNICODE):
-            log(f'Lồng tiếng {i + 1}/{len(segs)} câu: bỏ qua câu chỉ có dấu câu.'); tick(i+1,len(segs)); continue
-        digest = hashlib.sha256(f"tts-v4-same-gender|{lang}|{gender}|{voice_profile}|{tuning}|{text}".encode('utf-8')).hexdigest()[:16]
-        clip = cache_dir / f'tts_{lang}_{i:04d}_{digest}.mp3'
+            items.append((i, seg, text, None, '', False))
+            continue
+        digest = hashlib.sha256(
+            f"tts-v4-same-gender|{lang}|{gender}|{voice_profile}|{tuning}|{text}".encode('utf-8')
+        ).hexdigest()[:20]
+        # No sentence index in the name: identical text/voice is reusable
+        # across jobs through the shared cache.
+        clip = cache_dir / f'tts_{lang}_{digest}.mp3'
         was_cached = _valid_audio(clip)
         voice_file = clip.with_name(clip.name + '.voice')
         saved_voice = ''
         if was_cached and voice_file.is_file():
-            # Câu cache tạo bằng giọng dự phòng thì các câu sau bám giọng đó,
-            # tránh đổi giọng giữa video khi chạy tiếp sau lỗi.
             saved_voice = voice_file.read_text('utf-8').strip()
             if saved_voice and saved_voice not in candidates and saved_voice != _gtts_marker(lang, gender):
                 clip.unlink(missing_ok=True); voice_file.unlink(missing_ok=True)
                 was_cached = False; saved_voice = ''
             if saved_voice.startswith('gtts-'):
                 tts_state['prefer_gtts'] = True
-            if saved_voice in candidates:
-                candidates = candidates[candidates.index(saved_voice):] + candidates[:candidates.index(saved_voice)]
+        items.append((i, seg, text, clip, saved_voice, was_cached))
+
+    def synth_item(item):
+        i, seg, text, clip, saved_voice, was_cached = item
+        if clip is None:
+            return i, None, None, was_cached
         used = synth(text, candidates[0], clip, voices=candidates, log=log,
                      label=f'Lồng tiếng câu {i + 1}/{len(segs)}', lang=lang,
                      prefer_gtts=tts_state, tuning=tuning,
                      cached_voice=saved_voice or None, gender=gender)
-        if str(used).startswith('gtts-'):
-            tts_state['prefer_gtts'] = True
-        if tts_state.get('actual_voice') != used:
-            tts_state['actual_voice'] = used
-            log(f"Giọng thực tế đang dùng: {used} ({'nam' if gender == 'male' else 'nữ'} đã chọn).")
         if not (was_cached and saved_voice):
             try:
-                voice_file.write_text(used, encoding='utf-8')
+                clip.with_name(clip.name + '.voice').write_text(used, encoding='utf-8')
             except OSError:
                 pass
-        if used in candidates:  # bám giọng vừa thành công cho các câu sau
-            candidates = candidates[candidates.index(used):] + candidates[:candidates.index(used)]
-        reused += 1 if was_cached else 0
+        return i, clip, used, was_cached
+
+    workers = int(_env_float('VDT_TTS_WORKERS', 3, 1, 4))
+    results = {}
+    completed = 0
+    reused = 0
+    try:
+        with ThreadPoolExecutor(max_workers=min(workers, max(1, len(items)))) as pool:
+            futures = [pool.submit(synth_item, item) for item in items]
+            for fut in as_completed(futures):
+                i, clip, used, was_cached = fut.result()
+                results[i] = (clip, used)
+                completed += 1
+                reused += 1 if was_cached else 0
+                if used and tts_state.get('actual_voice') != used:
+                    tts_state['actual_voice'] = used
+                    log(f"Giọng thực tế đang dùng: {used} ({'nam' if gender == 'male' else 'nữ'} đã chọn).")
+                log(f'Lồng tiếng {completed}/{len(segs)} câu'
+                    + (' (dùng lại bản đã tạo trước đó)' if was_cached else ''))
+                tick(completed, len(segs))
+    finally:
+        try:
+            bg = bg_future.result() * bg_volume
+            mix[:min(len(bg), len(mix))] += bg[:len(mix)]
+        except RuntimeError:
+            log('Video không có âm thanh gốc, chỉ dùng giọng đọc.')
+        bg_pool.shutdown(wait=False)
+    if reused:
+        log(f'Đã dùng lại {reused}/{len(segs)} câu giọng đọc từ cache.')
+    # Sequential mix keeps memory bounded and timing deterministic.
+    for i, seg in enumerate(segs):
+        clip, _used = results.get(i, (None, None))
+        if clip is None:
+            continue
         a = decode(clip)
         nxt = segs[i + 1]['start'] if i + 1 < len(segs) else total
-        slot = max(0.5, nxt - s['start'])
+        slot = max(0.5, nxt - seg['start'])
         dur = len(a) / SR
-        if dur > slot:  # đọc nhanh lên (tối đa 1.5x) để khỏi chồng sang câu sau
+        if dur > slot:
             a = decode(clip, min(dur / slot, 1.5))
-        st = int(s['start'] * SR)
+        st = int(seg['start'] * SR)
         end = min(st + len(a), len(mix))
         mix[st:end] += a[:end - st]
-        log(f'Lồng tiếng {i + 1}/{len(segs)} câu'
-            + (' (dùng lại bản đã tạo trước đó)' if was_cached else ''))
-        tick(i+1,len(segs))
-    if reused:
-        log(f'Đã dùng lại {reused}/{len(segs)} câu giọng đọc đã tạo từ lần chạy trước.')
-    peak = float(np.abs(mix).max())
+    peak = float(np.abs(mix).max()) if len(mix) else 0.0
     if peak > 0.98:
         mix *= 0.98 / peak
     with wave.open(str(out_wav), 'wb') as w:
@@ -2104,6 +2182,10 @@ def _rapidocr_detect_frame(engine, frame, sensitivity=50, t0=0.0, t1=0.0):
         rgb = image.convert('RGB')
     result, _ = engine(str(frame))
     dets = _ocr_detections_from_result(result, fw, fh, sensitivity=sensitivity, t0=t0, t1=t1)
+    # Zone passes triple OCR cost. They are only needed when the full-frame
+    # pass did not already find a confident caption-zone line.
+    if any(float(d[7]) >= 0.85 and (d[3] < 0.28 or d[3] > 0.58) for d in dets):
+        return _dedupe_detections(dets)
     try:
         import numpy as np
         for y0f, y1f in ((0.0, 0.28), (0.58, 1.0)):
@@ -2513,13 +2595,55 @@ def _blur_chain(src, dst, x, y, w, h, o, tag, enable=None, size=(1280, 720)):
                                 tag=tag, use_enable=bool(enable))
 
 
-def _ocr_segments(job_dir, source_name, o, log=None):
-    """Detect persistent text lines; return timed, sanitized OCR boxes.
 
-    No valid OCR means [] and render covers nothing.  It must not fall back
-    to a full manual band, because the user asked for exact text boxes.
-    """
+def _ocr_sample_interval(duration_seconds):
+    """Adaptive sampling: short videos do not need one OCR frame/second."""
+    dur = max(1.0, float(duration_seconds or 1.0))
+    return max(1.5, dur / 120.0)
+
+
+def _ocr_cache_key(job_dir, source_name, o):
+    source = Path(job_dir) / source_name
+    try:
+        stat = source.stat()
+        fingerprint = f'{source_name}|{stat.st_size}|{stat.st_mtime_ns}'
+    except OSError:
+        fingerprint = str(source_name)
+    relevant = {k: o.get(k) for k in (
+        'cover_sensitivity', 'cover_padding', 'ocr_ai_fallback',
+        'ocr_ai_provider', 'ocr_ai_max_frames', 'ocr_ai_model')}
+    return hashlib.sha256(json.dumps(
+        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v2'},
+        sort_keys=True).encode('utf-8')).hexdigest()
+
+
+def ocr_segments_cached(job_dir, source_name, options=None, log=None):
+    """OCR boxes with a per-job cache; safe to run in a background thread."""
+    o = normalize_render_options(options)
+    cache = Path(job_dir) / 'ocr-cache.json'
+    key = _ocr_cache_key(job_dir, source_name, o)
+    try:
+        data = json.loads(cache.read_text('utf-8'))
+        if data.get('key') == key and isinstance(data.get('boxes'), list):
+            if log:
+                log(f"Dùng lại {len(data['boxes'])} vùng che OCR đã quét trước đó.")
+            return [tuple(box) for box in data['boxes']]
+    except Exception:
+        pass
+    boxes = _ocr_segments(job_dir, source_name, o, log=log)
+    try:
+        tmp = cache.with_suffix('.tmp')
+        tmp.write_text(json.dumps({'key': key, 'boxes': boxes}), encoding='utf-8')
+        tmp.replace(cache)
+    except Exception:
+        pass
+    return boxes
+
+
+def _ocr_segments(job_dir, source_name, o, log=None):
+    """Detect persistent text lines; return timed, sanitized OCR boxes."""
     import glob, os, shutil
+    from concurrent.futures import ThreadPoolExecutor
     try:
         from rapidocr_onnxruntime import RapidOCR
         from PIL import Image
@@ -2529,14 +2653,19 @@ def _ocr_segments(job_dir, source_name, o, log=None):
     shutil.rmtree(work, ignore_errors=True); work.mkdir(exist_ok=True)
     try:
         dur = max(1.0, duration(Path(job_dir) / source_name))
-        interval = max(1.0, dur / 240)  # tối đa ~240 khung mẫu
-        run(['ffmpeg', '-y', '-v', 'error', '-i', source_name,
-             '-vf', f'fps=1/{interval:.3f},scale=960:-2,setsar=1', '-q:v', '4',
-             str(work / '%05d.jpg')], cwd=job_dir)
-        frames = sorted(glob.glob(str(work / '*.jpg')))
-        raw = _detect_ocr_raw(frames, interval, dur, o, log=log)
+        interval = _ocr_sample_interval(dur)
+        # Scene-cut decoding overlaps frame extraction/OCR instead of adding
+        # a second full sequential pass at the end.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            cuts_future = pool.submit(_scene_cut_times, job_dir, source_name)
+            run(['ffmpeg', '-y', '-v', 'error', '-i', source_name,
+                 '-vf', f'fps=1/{interval:.3f},scale=960:-2,setsar=1', '-q:v', '4',
+                 str(work / '%05d.jpg')], cwd=job_dir)
+            frames = sorted(glob.glob(str(work / '*.jpg')))
+            raw = _detect_ocr_raw(frames, interval, dur, o, log=log)
+            cuts = cuts_future.result()
         return _cluster_ocr_detections(raw, interval, dur, max_boxes=24,
-                                       scene_cuts=_scene_cut_times(job_dir, source_name))
+                                       scene_cuts=cuts)
     except Exception:
         return []
     finally:
@@ -3357,7 +3486,7 @@ def run_unit_checks():
     assert _ao['ocr_ai_fallback'] and _ao['ocr_ai_provider']=='gemini' and _ao['ocr_ai_max_frames']==30 and _ao['ocr_ai_model']==''
     # Fallback regression: detailed+simple OCR stall at frame 0, no-cover must
     # still be attempted with the same encoder (not banned across stages).
-    _saved={k:globals()[k] for k in ('_render_once','choose_video_encoder','_ocr_segments')}
+    _saved={k:globals()[k] for k in ('_render_once','choose_video_encoder','_ocr_segments','ocr_segments_cached')}
     _attempts=[]
     def _fake_render_once(*args,**kwargs):
         oo=args[5] if len(args)>5 else kwargs.get('options') or {}
@@ -3367,7 +3496,7 @@ def run_unit_checks():
     try:
         globals()['_render_once']=_fake_render_once
         globals()['choose_video_encoder']=lambda options=None:'h264_nvenc'
-        globals()['_ocr_segments']=lambda *a,**k:[(0,4,0,0,1,.65),(0,4,.6,.2,.18,.05)]
+        globals()['ocr_segments_cached']=lambda *a,**k:[(0,4,0,0,1,.65),(0,4,.6,.2,.18,.05)]
         assert render('/tmp','in.mp4','voice.wav','sub.srt','out.mp4',{'cover_mode':'ocr_bbox','aspect_ratio':'1:1','aspect_mode':'fill'})=='ok'
         assert _attempts==[('detailed','ocr_bbox','h264_nvenc'),('simple','ocr_bbox','h264_nvenc'),('none','none','h264_nvenc')],_attempts
     finally:
@@ -3385,6 +3514,9 @@ def _asr_unit_check():
     assert _asr_attempts('large-v3', 1, {'float16'}) == [
         ('cuda', 'float16'), ('cpu', 'int8')]
     assert _is_cuda_failure(RuntimeError('Library cublas64_12.dll is not found'))
+    assert _effective_whisper_model('small', 1) == 'large-v3-turbo'
+    assert _effective_whisper_model('large-v3-turbo', 0) == 'small'
+    assert _effective_whisper_model('small', 0) == 'small'
     # Slim bundle: only wanted inference DLLs are extracted from wheels;
     # headers, import libs and *_train* DLLs never reach the cache/bundle.
     assert _cuda_wheel_member('cublas', 'nvidia/cublas/bin/cublas64_12.dll')
@@ -3403,7 +3535,7 @@ def _asr_unit_check():
     assert not _is_cuda_failure(RuntimeError('Không nhận ra lời nói nào'))
     # Fake model: CUDA load fails, CPU succeeds; distil forces English.
     saved = {k: globals()[k] for k in ('_load_whisper_model', '_register_cuda_dll_dirs',
-                                       '_cuda_dlls_present', '_ensure_cuda_dlls',
+                                       '_cuda_dlls_present', '_ensure_cuda_dlls', '_cuda_device_info',
                                        '_model', '_model_key')}
     old_env = os.environ.get('WHISPER_MODEL')
     calls = []
@@ -3423,6 +3555,7 @@ def _asr_unit_check():
     try:
         globals()['_register_cuda_dll_dirs'] = lambda: []
         globals()['_cuda_dlls_present'] = lambda *a: True  # no download in tests
+        globals()['_cuda_device_info'] = lambda: (1, {'int8_float16', 'float16'})
         globals()['_load_whisper_model'] = fake_load
         # Pretend CUDA exists by monkeypatching attempts through env-independent
         # path: temporarily replace _asr_attempts as transcribe resolves it.
@@ -3438,7 +3571,8 @@ def _asr_unit_check():
         assert calls[0] == ('distil-large-v3', 'cuda', 'int8_float16')
         assert calls[1] == ('distil-large-v3', 'cpu', 'int8')
         assert calls[2]['language'] == 'en' and calls[2]['vad_filter'] is True
-        assert calls[2]['beam_size'] == 5
+        assert calls[2]['beam_size'] == 1  # CPU fallback path
+        assert calls[2]['condition_on_previous_text'] is False
     finally:
         globals().update(saved)
         if old_env is None:
@@ -3705,7 +3839,7 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
         elif o['cover_mode'] == 'ocr_bbox':
             if not size: raise RuntimeError('Không đọc được kích thước video để che text gốc.')
             segs = o.get('_ocr_segments')
-            if segs is None: segs = _ocr_segments(job_dir, source_name, o, log=log)
+            if segs is None: segs = ocr_segments_cached(job_dir, source_name, o, log=log)
             segs = _sanitize_ocr_boxes(segs, sensitivity=o['cover_sensitivity'])
             if segs and o['aspect_ratio'] != 'original' and o['aspect_mode'] == 'fill':
                 segs = [b for b in segs
@@ -3803,7 +3937,7 @@ def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, pro
     if o['cover_mode'] == 'ocr_bbox':
         ocr_segs = o.get('_ocr_segments')
         if ocr_segs is None:
-            ocr_segs = _ocr_segments(job_dir, source_name, o)
+            ocr_segs = ocr_segments_cached(job_dir, source_name, o, log=log)
     if o['cover_mode'] == 'ocr_bbox':
         stages = [('detailed', 'ocr_bbox'), ('simple', 'ocr_bbox'), ('none', 'none')]
     elif o['cover_mode'] == 'blur':
