@@ -1389,7 +1389,7 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         slot = max(0.5, nxt - seg['start'])
         dur = len(a) / SR
         if dur > slot:
-            a = decode(clip, min(dur / slot, 1.5))
+            a = decode(clip, min(dur / slot, 1.35))  # naturalness cap
         st = int(seg['start'] * SR)
         end = min(st + len(a), len(mix))
         mix[st:end] += a[:end - st]
@@ -1514,8 +1514,6 @@ RENDER_DEFAULTS = {
     'cover_x': 0, 'cover_y': 82, 'cover_width': 100, 'cover_height': 15,
     'cover_opacity': 0.85, 'cover_blur': 20,
     'cover_strength': 60, 'cover_sensitivity': 50, 'cover_padding': 100,
-    'ocr_ai_fallback': False, 'ocr_ai_provider': 'gemini',
-    'ocr_ai_max_frames': 12, 'ocr_ai_model': '',
     'music_enabled': False, 'music_volume': 0.15, 'music_fade_in': 2.0,
     'music_fade_out': 3.0, 'music_ducking': True, 'music_file': '',
     'export_speed': 'balanced', 'export_encoder': 'auto',
@@ -1640,11 +1638,6 @@ def normalize_render_options(opts=None):
     o['cover_strength'] = _clamp(o['cover_strength'], 0, 100, 60)
     o['cover_sensitivity'] = _clamp(o['cover_sensitivity'], 0, 100, 50)
     o['cover_padding'] = _clamp(o.get('cover_padding', 100), 0, 200, 100)
-    o['ocr_ai_fallback'] = bool(o.get('ocr_ai_fallback'))
-    o['ocr_ai_provider'] = o.get('ocr_ai_provider') if o.get('ocr_ai_provider') in ('gemini', 'openrouter') else 'gemini'
-    o['ocr_ai_max_frames'] = _clamp(o.get('ocr_ai_max_frames', 12), 1, 30, 12)
-    _am = str(o.get('ocr_ai_model') or '').strip()
-    o['ocr_ai_model'] = _am if re.fullmatch(r'[A-Za-z0-9._/-]{3,80}', _am) else ''
     if o['cover_region'] == 'bottom':
         o['cover_x'], o['cover_y'], o['cover_width'], o['cover_height'] = 0, 82, 100, 18
     elif o['cover_region'] == 'top':
@@ -2140,20 +2133,10 @@ def _ocr_detections_from_result(result, frame_w, frame_h, sensitivity=50,
 # installer by hundreds of MB to GBs for little gain on burned-in subtitles,
 # so they are deliberately not bundled. Accuracy is improved instead by
 # multi-pass local detection (full frame + upscaled subtitle zones) and an
-# optional BYOK AI-vision fallback (Gemini / Qwen-VL via OpenRouter) that
-# only runs on a capped number of sampled frames when local confidence is
-# low. Vision boxes pass through the same sanitize/cluster/scene-cut rules.
+# Local OCR only by product decision: no frame is sent to an AI API.
 OCR_ENGINES = {
     'rapidocr': {'label': 'RapidOCR (PP-OCR/ONNX, trên máy)', 'local': True},
-    'gemini': {'label': 'Gemini vision (khóa của bạn)', 'local': False},
-    'openrouter': {'label': 'Qwen-VL qua OpenRouter (khóa của bạn)', 'local': False},
 }
-_VISION_PROMPT = (
-    'Find every burned-in subtitle/caption text line in this video frame. '
-    'Ignore logos, watermarks, faces and scenery text that is not a caption. '
-    'Return ONLY a JSON array; each item: {"box_2d":[ymin,xmin,ymax,xmax],'
-    '"label":"<exact text>","confidence":0.0-1.0} with coordinates '
-    'normalized to 0-1000. Return [] if there is no caption text.')
 
 
 def _dedupe_detections(dets, iou_min=0.6):
@@ -2184,7 +2167,7 @@ def _rapidocr_detect_frame(engine, frame, sensitivity=50, t0=0.0, t1=0.0):
     dets = _ocr_detections_from_result(result, fw, fh, sensitivity=sensitivity, t0=t0, t1=t1)
     # Zone passes triple OCR cost. They are only needed when the full-frame
     # pass did not already find a confident caption-zone line.
-    if any(float(d[7]) >= 0.85 and (d[3] < 0.28 or d[3] > 0.58) for d in dets):
+    if any(float(d[7]) >= 0.90 and (d[3] < 0.28 or d[3] > 0.58) for d in dets):
         return _dedupe_detections(dets)
     try:
         import numpy as np
@@ -2210,90 +2193,6 @@ def _rapidocr_detect_frame(engine, frame, sensitivity=50, t0=0.0, t1=0.0):
     return _dedupe_detections(dets)
 
 
-def _parse_vision_boxes(text):
-    """Parse Gemini/Qwen JSON boxes -> [(x,y,w,h,score,label)] normalized."""
-    raw = re.sub(r'^```(?:json)?|```$', '', str(text or '').strip(), flags=re.M).strip()
-    start, end = raw.find('['), raw.rfind(']')
-    if start < 0 or end <= start:
-        return []
-    try:
-        items = json.loads(raw[start:end + 1])
-    except Exception:
-        return []
-    out = []
-    for item in items if isinstance(items, list) else []:
-        if not isinstance(item, dict):
-            continue
-        coords = item.get('box_2d') or item.get('bbox_2d') or item.get('bbox') or item.get('box')
-        if not (isinstance(coords, (list, tuple)) and len(coords) == 4):
-            continue
-        try:
-            a, b, c, d = [float(v) for v in coords]
-            score = float(item.get('confidence', 0.9))
-        except (TypeError, ValueError):
-            continue
-        # box_2d is [ymin,xmin,ymax,xmax] 0-1000 (Gemini + prompt contract);
-        # values <=1 are treated as already-normalized fractions.
-        scale = 1.0 if max(abs(a), abs(b), abs(c), abs(d)) <= 1.0 else 1000.0
-        ymin, xmin, ymax, xmax = a / scale, b / scale, c / scale, d / scale
-        if xmax <= xmin or ymax <= ymin:
-            continue
-        out.append((xmin, ymin, xmax - xmin, ymax - ymin,
-                    max(0.0, min(1.0, score)), str(item.get('label') or 'text')))
-    return out
-
-
-def _vision_detect_frame(frame, provider='gemini', model='', sensitivity=50,
-                         t0=0.0, t1=0.0):
-    """One sampled frame -> detections via BYOK vision. Raises on API error;
-    caller logs and continues with local OCR. Key never logged."""
-    import base64, urllib.error, urllib.parse, urllib.request
-    with open(frame, 'rb') as fh:
-        b64 = base64.b64encode(fh.read()).decode('ascii')
-    if provider == 'openrouter':
-        key = os.environ.get('OPENROUTER_API_KEY', '')
-        if not key:
-            raise RuntimeError('Chưa nhập khóa OpenRouter cho OCR AI.')
-        model = model or 'qwen/qwen2.5-vl-72b-instruct'
-        body = json.dumps({'model': model, 'temperature': 0, 'messages': [
-            {'role': 'user', 'content': [
-                {'type': 'text', 'text': _VISION_PROMPT},
-                {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,' + b64}}]}]}).encode()
-        req = urllib.request.Request(
-            'https://openrouter.ai/api/v1/chat/completions', data=body, method='POST',
-            headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key})
-        with urllib.request.urlopen(req, timeout=90) as r:
-            data = json.loads(r.read().decode('utf-8'))
-        text = data['choices'][0]['message']['content']
-    else:
-        key = os.environ.get('GEMINI_API_KEY', '')
-        if not key:
-            raise RuntimeError('Chưa nhập khóa Gemini cho OCR AI.')
-        model = model or os.environ.get('GEMINI_MODEL', 'gemini-2.5-flash').strip()
-        if not re.fullmatch(r'[A-Za-z0-9._-]{3,80}', model):
-            model = 'gemini-2.5-flash'
-        body = json.dumps({'contents': [{'role': 'user', 'parts': [
-            {'text': _VISION_PROMPT},
-            {'inline_data': {'mime_type': 'image/jpeg', 'data': b64}}]}],
-            'generationConfig': {'temperature': 0, 'responseMimeType': 'application/json'}}).encode()
-        req = urllib.request.Request(
-            'https://generativelanguage.googleapis.com/v1beta/models/'
-            + urllib.parse.quote(model, safe='') + ':generateContent',
-            data=body, method='POST',
-            headers={'Content-Type': 'application/json', 'x-goog-api-key': key})
-        with urllib.request.urlopen(req, timeout=90) as r:
-            data = json.loads(r.read().decode('utf-8'))
-        text = ''.join(part.get('text', '')
-                       for part in data['candidates'][0]['content']['parts'])
-    dets = []
-    for x, y, w, h, score, label in _parse_vision_boxes(text):
-        box = _sanitize_ocr_box([t0, t1, x, y, w, h], score=score, text=label,
-                                sensitivity=sensitivity)
-        if box:
-            dets.append(box + [score, label])
-    return dets
-
-
 def _ocr_confidence_stats(raw, frame_count):
     scores = [float(d[7]) for d in (raw or [])]
     frames_hit = len({round(float(d[0]), 3) for d in (raw or [])})
@@ -2301,13 +2200,6 @@ def _ocr_confidence_stats(raw, frame_count):
             'mean_score': sum(scores) / len(scores) if scores else 0.0,
             'frame_coverage': frames_hit / max(1, frame_count)}
 
-
-def _needs_ai_fallback(raw, frame_count):
-    """AI vision only when local OCR looks weak: nothing found, low mean
-    confidence, or captions seen on a minority of sampled frames."""
-    stats = _ocr_confidence_stats(raw, frame_count)
-    return (stats['detections'] == 0 or stats['mean_score'] < 0.82
-            or stats['frame_coverage'] < 0.35)
 
 def _cluster_ocr_detections(raw, interval, duration, max_boxes=24, scene_cuts=()):
     """Keep persistent text, but one exact-width box per line/time segment.
@@ -2599,7 +2491,11 @@ def _blur_chain(src, dst, x, y, w, h, o, tag, enable=None, size=(1280, 720)):
 def _ocr_sample_interval(duration_seconds):
     """Adaptive sampling: short videos do not need one OCR frame/second."""
     dur = max(1.0, float(duration_seconds or 1.0))
-    return max(1.5, dur / 120.0)
+    if dur <= 90:
+        return 1.0  # short lines change quickly; OCR overlaps other stages
+    if dur <= 300:
+        return 1.5
+    return max(1.5, dur / 180.0)
 
 
 def _ocr_cache_key(job_dir, source_name, o):
@@ -2610,8 +2506,7 @@ def _ocr_cache_key(job_dir, source_name, o):
     except OSError:
         fingerprint = str(source_name)
     relevant = {k: o.get(k) for k in (
-        'cover_sensitivity', 'cover_padding', 'ocr_ai_fallback',
-        'ocr_ai_provider', 'ocr_ai_max_frames', 'ocr_ai_model')}
+        'cover_sensitivity', 'cover_padding')}
     return hashlib.sha256(json.dumps(
         {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v2'},
         sort_keys=True).encode('utf-8')).hexdigest()
@@ -2671,7 +2566,7 @@ def _ocr_segments(job_dir, source_name, o, log=None):
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
-# ---------- AI OCR Auto Scan & Smart Blur (modular pipeline) ----------
+# ---------- OCR Auto Scan & Smart Blur (modular pipeline) ----------
 # Stages shown to the user, in order. The scan never blurs a broad
 # "likely text" region: masks come only from sanitized, temporally
 # clustered text-line boxes (same validation as render), and preview
@@ -2734,12 +2629,7 @@ def probe_video_metadata(path):
 
 
 def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=None):
-    """OCR Text Recognition + optional AI region detection (hybrid).
-
-    Local multi-pass RapidOCR first; BYOK AI vision only when local
-    confidence/coverage is weak and the user opted in. Returns raw
-    detections; tracking/validation happens in _cluster_ocr_detections.
-    """
+    """Local multi-pass RapidOCR only; no frame leaves the machine."""
     from rapidocr_onnxruntime import RapidOCR
     engine = RapidOCR()
     raw = []
@@ -2757,38 +2647,6 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
             continue
         if progress:
             progress((i + 1) / total)
-    if o.get('ocr_ai_fallback') and _needs_ai_fallback(raw, len(frames)):
-        cap = max(1, min(30, int(o.get('ocr_ai_max_frames', 12))))
-        step = max(1, len(frames) // cap)
-        chosen = list(range(0, len(frames), step))[:cap]
-        provider = o.get('ocr_ai_provider', 'gemini')
-        _vision_env = 'OPENROUTER_API_KEY' if provider == 'openrouter' else 'GEMINI_API_KEY'
-        if not os.environ.get(_vision_env):
-            if log:
-                log('AI vision OCR chưa bật được: cần khóa Gemini hoặc '
-                    'OpenRouter (khóa DeepSeek chỉ dịch văn bản, không '
-                    'nhận diện hình ảnh). Tiếp tục với OCR trên máy.')
-            return raw
-        if log:
-            log(f'OCR trên máy độ tin cậy thấp; dò thêm bằng AI vision '
-                f'({provider}) trên {len(chosen)} khung mẫu bằng khóa của bạn.')
-        for i in chosen:
-            _scan_deadline_check(deadline)
-            t0 = i * interval
-            try:
-                raw.extend(_vision_detect_frame(
-                    frames[i], provider=provider,
-                    model=o.get('ocr_ai_model', ''),
-                    sensitivity=o['cover_sensitivity'],
-                    t0=t0, t1=min(dur, t0 + interval)))
-            except OcrScanTimeout:
-                raise
-            except Exception as exc:
-                if log:
-                    log(f'OCR AI vision không dùng được ({type(exc).__name__}); '
-                        'tiếp tục với OCR trên máy.')
-                break
-        raw = _dedupe_detections(raw)
     return raw
 
 
@@ -2808,7 +2666,7 @@ def _serialize_ocr_boxes(boxes):
 
 
 def _validate_ocr_scan_boxes(boxes):
-    """AI Validation: no broad band, capped simultaneous blur area."""
+    """Validation: no broad band, capped simultaneous blur area."""
     boxes = list(boxes or [])
     broad = [b for b in boxes if b[4] > OCR_MAX_WIDTH or b[5] > 0.13
              or b[4] * b[5] > OCR_MAX_AREA]
@@ -2909,7 +2767,7 @@ def ocr_scan_video(source, work_dir, options=None, progress=None, timeout=None):
     raw = _detect_ocr_raw(
         frames, interval, dur, o,
         progress=lambda frac: emit('detecting', 15 + frac * 55,
-                                   'Đang dò chữ gốc (OCR + AI khi cần)…'),
+                                   'Đang dò chữ gốc (OCR trên máy)…'),
         deadline=deadline)
     _scan_deadline_check(deadline)
     emit('masks', 75, 'Đang theo dõi dòng chữ và tạo vùng che…')
@@ -2956,8 +2814,7 @@ def ocr_scan_video(source, work_dir, options=None, progress=None, timeout=None):
         'validation': validation,
         'previews': previews,
         'options': {k: o[k] for k in ('cover_sensitivity', 'cover_padding',
-                                       'cover_strength', 'ocr_ai_fallback',
-                                       'ocr_ai_provider', 'ocr_ai_max_frames')},
+                                       'cover_strength')},
     }
     (work / 'scan-result.json').write_text(
         json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -3475,15 +3332,8 @@ def run_unit_checks():
     q=ocr_cover_quality([(0,1,.05,.7,.9,.1),(0,1,.05,.82,.9,.1)])
     assert q['max_area']>=.18 and q['warnings'], q
     assert _expand_ocr_line_box((0,1,.02,.7,.9,.1),200)[4]<=.92
-    _vb=_parse_vision_boxes('```json\n[{"box_2d":[820,100,880,900],"label":"Xin chào","confidence":0.93}]\n```')
-    assert len(_vb)==1 and abs(_vb[0][0]-.1)<1e-9 and abs(_vb[0][1]-.82)<1e-9 and _vb[0][5]=='Xin chào'
-    assert _parse_vision_boxes('no json')==[] and _parse_vision_boxes('[{"box_2d":[0,0,0,0]}]')==[]
-    assert _needs_ai_fallback([],10) and not _needs_ai_fallback([(i,i+1,.1,.8,.5,.05,(),.95,'x') for i in range(10)],10)
-    assert _needs_ai_fallback([(0,1,.1,.8,.5,.05,(),.6,'x')],10)
     _dd=_dedupe_detections([(0,1,.1,.8,.5,.05,(),.7,'a'),(0,1,.11,.8,.5,.05,(),.95,'b')])
     assert len(_dd)==1 and _dd[0][8]=='b'
-    _ao=normalize_render_options({'ocr_ai_fallback':True,'ocr_ai_provider':'qwen','ocr_ai_max_frames':99,'ocr_ai_model':'bad model!'})
-    assert _ao['ocr_ai_fallback'] and _ao['ocr_ai_provider']=='gemini' and _ao['ocr_ai_max_frames']==30 and _ao['ocr_ai_model']==''
     # Fallback regression: detailed+simple OCR stall at frame 0, no-cover must
     # still be attempted with the same encoder (not banned across stages).
     _saved={k:globals()[k] for k in ('_render_once','choose_video_encoder','_ocr_segments','ocr_segments_cached')}
@@ -3809,8 +3659,8 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
                  and (Path(job_dir) / o['music_file']).is_file())
     if o['music_enabled'] and not music:
         raise RuntimeError('Đã bật nhạc nền nhưng không tìm thấy file nhạc. Hãy chọn lại file nhạc.')
-    threads = 2  # RAM thấp: 2 luồng lọc/decode, tránh giữ nhiều khung hình
-    cmd = ['ffmpeg', '-y', '-v', 'error', '-threads', '2', '-filter_complex_threads', str(threads), '-i', source_name]
+    threads = 4  # filter graph is CPU-bound; 4 threads still modest RAM
+    cmd = ['ffmpeg', '-y', '-v', 'error', '-threads', '4', '-filter_complex_threads', str(threads), '-i', source_name]
     main_idx = None
     if wav_name:
         cmd += ['-i', wav_name]; main_idx = 1

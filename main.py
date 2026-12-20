@@ -65,10 +65,6 @@ class Options(BaseModel):
     cover_strength: int = Field(60, ge=0, le=100)
     cover_sensitivity: int = Field(50, ge=0, le=100)
     cover_padding: int = Field(100, ge=0, le=200)
-    ocr_ai_fallback: bool = False
-    ocr_ai_provider: Literal['gemini', 'openrouter'] = 'gemini'
-    ocr_ai_max_frames: int = Field(12, ge=1, le=30)
-    ocr_ai_model: str = Field('', max_length=80)
     # Nhạc nền (mặc định tắt = hành vi cũ)
     music_enabled: bool = False
     music_id: Optional[str] = Field(None, pattern=r'^[a-f0-9]{16}$')
@@ -122,11 +118,6 @@ def config():
             'deepseek': 'DEEPSEEK_API_KEY', 'openrouter': 'OPENROUTER_API_KEY', 'custom': 'CUSTOM_API_KEY'}
     return {'ffmpeg': bool(shutil.which('ffmpeg')), 'provider': c['provider'],
             'ai_key': bool(os.environ.get(_env.get(c['provider'], 'ANTHROPIC_API_KEY'))),
-            # AI vision OCR needs an image-capable key; a DeepSeek text key
-            # alone cannot do it. Booleans only — never expose key values.
-            'has_gemini_key': bool(os.environ.get('GEMINI_API_KEY')),
-            'has_openrouter_key': bool(os.environ.get('OPENROUTER_API_KEY')),
-            'has_deepseek_key': bool(os.environ.get('DEEPSEEK_API_KEY')),
             'voice_gender': c.get('voice_gender','female'), 'version': __version__, 'langs': [{'code': c, 'name': P.LANG_NAMES[c]} for c in P.VOICES]}
 
 
@@ -407,7 +398,7 @@ def ocr_preview(file: UploadFile = File(...), sensitivity: int = Form(70), paddi
         tmp.unlink(missing_ok=True)
 
 
-# ---------- AI OCR Auto Scan & Smart Blur (background) ----------
+# ---------- OCR Auto Scan & Smart Blur (background) ----------
 _OCR_SCANS = {}
 _OCR_SCANS_LOCK = threading.Lock()
 _OCR_SCAN_MAX_BYTES = 4 * 1024 * 1024 * 1024
@@ -479,9 +470,6 @@ def _start_ocr_scan(entry):
 def create_ocr_scan(file: UploadFile = File(...),
                     sensitivity: int = Form(70), padding: int = Form(100),
                     strength: int = Form(60),
-                    ai_fallback: bool = Form(False),
-                    ai_provider: str = Form('gemini'),
-                    ai_max_frames: int = Form(12),
                     timeout: float = Form(0)):
     """SCAN OCR: upload one local video, scan in background, poll status."""
     ext = Path(file.filename or '').suffix.lower()
@@ -511,10 +499,7 @@ def create_ocr_scan(file: UploadFile = File(...),
              'source': str(source), 'attempt': 1,
              'options': {'cover_sensitivity': sensitivity,
                          'cover_padding': padding,
-                         'cover_strength': strength,
-                         'ocr_ai_fallback': ai_fallback,
-                         'ocr_ai_provider': ai_provider,
-                         'ocr_ai_max_frames': ai_max_frames},
+                         'cover_strength': strength},
              'timeout': timeout if timeout and timeout > 0 else 0}
     with _OCR_SCANS_LOCK:
         _OCR_SCANS[scan_id] = entry

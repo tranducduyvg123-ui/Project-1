@@ -114,6 +114,30 @@ def _format_seconds(seconds):
     return f'{int(seconds // 60)} phút {seconds % 60:.0f} giây'
 
 
+def _stage_budgets(duration_seconds):
+    """Wall-clock budgets for the 1-5 minute / max-5-minute target.
+
+    OCR runs in background, so its budget overlaps ASR/translation/TTS and
+    is not added to the sequential total. Budgets are diagnostic guardrails:
+    exceeding one logs immediately instead of discovering an 8-minute job
+    only at render time.
+    """
+    dur = max(0.0, float(duration_seconds or 0))
+    if dur <= 300:
+        return {
+            'download': 20 if dur > 60 else 10,
+            'transcribe': min(60, max(20, dur * 0.25)),
+            'translate': 30 if dur > 60 else 15,
+            'dub': 60 if dur > 60 else 30,
+            'render': 110 if dur > 60 else 45,
+            'ocr_background': 90 if dur > 60 else 45,
+            'total': 300,
+        }
+    return {'download': 60, 'transcribe': dur * 0.35, 'translate': 60,
+            'dub': dur * 0.5, 'render': dur * 0.7,
+            'ocr_background': dur * 0.5, 'total': dur * 1.5}
+
+
 def _source_fingerprint(path):
     """Cheap content fingerprint for cross-job cache reuse (sampled hash)."""
     path = Path(path)
@@ -196,7 +220,7 @@ def process(jid):
     units=[('download',None),('transcribe',None)]+[(n,l) for l in langs for n in per_lang]
     total=sum(weights[n] for n,_ in units); done_weight=0.0; started=time.time(); cur=[None,None]
     stage_state={'key':None,'started':started,'frac':0.0,'advance_at':started}
-    timings={}; stage_started={}; process_started=time.monotonic()
+    timings={}; stage_started={}; process_started=time.monotonic(); budgets={}
     def report(frac=0,current=None,total_count=None,label=None):
         if (store.get(jid) or {}).get('cancel_requested'): raise _Cancelled('Đã hủy theo yêu cầu.')
         frac=max(0,min(1,float(frac or 0))); overall=100*(done_weight+weights.get(cur[0],0)*frac)/max(1,total)
@@ -224,8 +248,12 @@ def process(jid):
         key=name if not lang else f'{name}:{lang}'
         timings[key]=round(timings.get(key,0)+elapsed,2)
         labels={'download':'Tải','transcribe':'Nhận lời','translate':'Dịch','dub':'Lồng tiếng','render':'Xuất video'}
-        log(f"Thời gian {labels.get(name,name)}: {_format_seconds(elapsed)}.")
-        _meta(timings=dict(timings))
+        budget=budgets.get(name)
+        suffix=f" / ngân sách {_format_seconds(budget)}" if budget else ''
+        log(f"Thời gian {labels.get(name,name)}: {_format_seconds(elapsed)}{suffix}.")
+        if budget and elapsed>budget:
+            log(f"CẢNH BÁO TỐC ĐỘ: {labels.get(name,name)} vượt ngân sách {_format_seconds(elapsed-budget)}; kiểm tra GPU/mạng/cache trong log giai đoạn này.")
+        _meta(timings=dict(timings),budgets=dict(budgets))
         done_weight+=weights[name]; report(1)
     def cb(name,lang=None):
         return lambda frac,current=None,total_count=None,label=None: (cur.__setitem__(0,name),cur.__setitem__(1,lang),report(frac,current,total_count,label))[2]
@@ -258,6 +286,14 @@ def process(jid):
             log(f"Nhạc nền: {found[0].name}, âm lượng {round(float(o.get('music_volume', 0.15)) * 100)}%"
                 + (', tự giảm khi có giọng đọc.' if o.get('music_ducking', True) else '.'))
 
+        try:
+            video_duration=P.duration(source)
+        except Exception:
+            video_duration=0
+        budgets=_stage_budgets(video_duration)
+        if video_duration:
+            log(f"Mục tiêu tốc độ: video {_format_seconds(video_duration)}, tổng tối đa {_format_seconds(budgets['total'])}; ngân sách nhận lời {_format_seconds(budgets['transcribe'])}, dịch {_format_seconds(budgets['translate'])}, lồng tiếng {_format_seconds(budgets['dub'])}, xuất {_format_seconds(budgets['render'])} (OCR nền {_format_seconds(budgets['ocr_background'])} chạy song song).")
+            _meta(video_duration=round(video_duration,1),budgets=dict(budgets))
         if o.get('cover_mode') == 'ocr_bbox':
             # OCR is CPU work; ASR/translation/TTS mostly wait on GPU/network.
             # Overlap them instead of discovering OCR only at render time.
@@ -344,7 +380,11 @@ def process(jid):
         total_elapsed = time.monotonic() - process_started
         timings['total'] = round(total_elapsed, 2); _meta(timings=dict(timings))
         breakdown = ', '.join(f"{k} {_format_seconds(v)}" for k, v in timings.items() if k != 'total')
-        log(f'Tổng thời gian xử lý: {_format_seconds(total_elapsed)}' + (f' ({breakdown}).' if breakdown else '.'))
+        verdict=''
+        if budgets.get('total'):
+            verdict=(' Đạt mục tiêu tối đa 5 phút.' if total_elapsed<=budgets['total']
+                     else f" Vượt mục tiêu {_format_seconds(total_elapsed-budgets['total'])}.")
+        log(f'Tổng thời gian xử lý: {_format_seconds(total_elapsed)}' + (f' ({breakdown}).' if breakdown else '.') + verdict)
         store.update(jid, status='done', step=None, progress=100, stage_progress=100, detail=None, eta_seconds=0, finished_at=time.time(), paused=False)
         log('Hoàn thành.')
     except _Cancelled as e:

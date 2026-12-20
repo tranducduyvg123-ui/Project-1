@@ -470,8 +470,7 @@ def check_ui_ids_handlers_and_api_contract():
                      'aspectRatio', 'aspectMode', 'subFont', 'subBold', 'subItalic',
                      'coverMode', 'coverPreview', 'ocrPreviewBtn', 'ocrScanBtn',
                      'ocrScanStatus', 'ocrScanStages', 'ocrScanResults',
-                     'ocrScanRetryBtn', 'ocrAiFallback', 'ocrAiProvider',
-                     'ocrAiMaxFrames', 'ocrAiNotice'):
+                     'ocrScanRetryBtn'):
         assert required in ids, required
 
     # Every queue action rendered by JS must have a delegated handler branch.
@@ -481,18 +480,15 @@ def check_ui_ids_handlers_and_api_contract():
         assert (f"b.dataset.act === '{action}'" in js
                 or "['pause','resume','cancel'].includes(b.dataset.act)" in js), action
 
-    # DeepSeek-only users: text key cannot do vision OCR. UI must say so,
-    # disable AI vision, and keep local OCR available.
-    for needle in ('syncOcrAiVision', 'has_gemini_key', 'has_openrouter_key',
-                   'Khóa DeepSeek là API văn bản',
-                   'OCR trên máy vẫn hoạt động bình thường',
-                   "box.disabled = !any", "sel.disabled = !any"):
-        assert needle in js, f'AI vision key gating lost: {needle}'
+    # Local OCR only: no AI-vision UI, options, endpoints or frame upload.
+    for needle in ('ocrAiFallback', 'ocrAiProvider', 'ocr_ai_fallback',
+                   'AI vision', 'Qwen-VL'):
+        assert needle not in js and needle not in html, needle
     main_src = (ROOT / 'main.py').read_text(encoding='utf-8')
-    for needle in ("'has_gemini_key'", "'has_openrouter_key'", "'has_deepseek_key'"):
-        assert needle in main_src, f'config vision-key flags lost: {needle}'
     pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
-    assert 'khóa DeepSeek chỉ dịch văn bản' in pipe_src
+    for needle in ('ocr_ai_fallback', '_vision_detect_frame', '_VISION_PROMPT'):
+        assert needle not in main_src and needle not in pipe_src, needle
+    assert 'OCR chạy hoàn toàn trên máy' in html
 
     routes = _routes_from_main()
     required_routes = {
@@ -608,10 +604,11 @@ def check_performance_pipeline_regressions():
             setattr(P, key, value)
     assert elapsed < 0.85, f'parallel TTS regressed: {elapsed:.2f}s'
 
-    # OCR sampling/cache: a 74s clip samples every 1.5s, not every second,
+    # OCR sampling/cache: short clips sample every second for accuracy,
     # and a second call reuses boxes without rescanning.
-    assert P._ocr_sample_interval(74) == 1.5
-    assert P._ocr_sample_interval(600) == 5.0
+    assert P._ocr_sample_interval(74) == 1.0
+    assert P._ocr_sample_interval(300) == 1.5
+    assert P._ocr_sample_interval(600) > 3.0
     old_ocr = P._ocr_segments
     calls = []
     try:
@@ -625,6 +622,11 @@ def check_performance_pipeline_regressions():
     finally:
         P._ocr_segments = old_ocr
 
+    import jobs
+    budgets = jobs._stage_budgets(300)
+    assert budgets['total'] == 300
+    assert budgets['transcribe'] + budgets['translate'] + budgets['dub'] + budgets['render'] <= 280
+    assert jobs._stage_budgets(60)['total'] == 300
     jobs_src = (ROOT / 'jobs.py').read_text(encoding='utf-8')
     for needle in ('Thời gian {labels.get(name,name)}', 'Tổng thời gian xử lý',
                    'ocr_background', 'ThreadPoolExecutor', 'cache' ):

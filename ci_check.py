@@ -86,9 +86,7 @@ for needle in ('id="ocrScanBtn"','SCAN OCR','data-scan-stage="preview_ready"','i
 for needle in ('ocr_scan_video','OCR_SCAN_STAGES','_validate_ocr_scan_boxes','_select_representative_frames','OcrScanTimeout'):
     assert needle in _pipe, f'OCR scan pipeline lost: {needle}'
 assert '/api/ocr-scan' in _main and 'retry_ocr_scan' in _main, 'OCR scan endpoints lost'
-for needle in ('id="ocrAiNotice"','cần khóa Gemini','cần khóa OpenRouter'):
-    assert needle in html, f'AI vision notice HTML lost: {needle}'
-for needle in ('syncOcrAiVision','Khóa DeepSeek là API văn bản','OCR trên máy vẫn hoạt động bình thường'):
-    assert needle in js, f'AI vision DeepSeek gating lost: {needle}'
-assert "'has_gemini_key'" in _main and "'has_openrouter_key'" in _main, 'vision key flags lost'
+for needle in ('ocrAiFallback','ocr_ai_fallback','AI vision','Qwen-VL'):
+    assert needle not in html and needle not in js and needle not in _main and needle not in _pipe, f'AI vision removal regressed: {needle}'
+assert 'OCR chạy hoàn toàn trên máy' in html, 'local OCR notice lost'
 print('ci_check OK')
