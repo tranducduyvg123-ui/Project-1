@@ -120,20 +120,107 @@ _model_key = None
 _cuda_dll_handles = []
 _cuda_dll_dirs = []
 
+# cuBLAS+cuDNN wheels are ~967 MB compressed; bundling them doubled the
+# Windows artifact (installer + portable) from 579 MB to ~2.05 GB. Only the
+# tiny cudart DLL ships in the bundle (enough for CTranslate2 to count CUDA
+# devices); cuBLAS/cuDNN inference DLLs download once, on first GPU use,
+# into the app data dir and are reused afterwards. No Whisper model is ever
+# bundled either. Set VDT_NO_CUDA_DOWNLOAD=1 to stay on CPU.
+_CUDA_DLLS = {
+    'cublas': ('cublas64_12.dll', 'cublasLt64_12.dll'),
+    'cudnn': ('cudnn64_9.dll', 'cudnn_adv64_9.dll', 'cudnn_cnn64_9.dll',
+              'cudnn_engines_precompiled64_9.dll',
+              'cudnn_engines_runtime_compiled64_9.dll', 'cudnn_graph64_9.dll',
+              'cudnn_heuristic64_9.dll', 'cudnn_ops64_9.dll'),
+}
+_CUDA_WHEELS = (  # pinned PyPI wheels, sha256 verified before extraction
+    ('cublas', 'https://files.pythonhosted.org/packages/e2/2a/4f27ca96232e8b5269074a72e03b4e0d43aa68c9b965058b1684d07c6ff8/nvidia_cublas_cu12-12.4.5.8-py3-none-win_amd64.whl',
+     '5a796786da89203a0657eda402bcdcec6180254a8ac22d72213abc42069522dc'),
+    ('cudnn', 'https://files.pythonhosted.org/packages/ca/f2/7e558cb7016174095e59c6ad164910dd955627140ddbd2f56b4754b6a693/nvidia_cudnn_cu12-9.2.1.18-py3-none-win_amd64.whl',
+     '5cda70eac95d7e02d42b377b1088a45a36d57cfb4bfc16a07794755901b3f2ae'),
+)
+
+
+def _cuda_cache_root():
+    base = os.environ.get('VDT_DATA') or os.path.join(
+        os.environ.get('LOCALAPPDATA') or str(Path.home() / 'AppData' / 'Local'),
+        'VideoDubTool')
+    return Path(base) / 'cuda12'
+
+
+def _cuda_dlls_present(root=None):
+    root = Path(root) if root else _cuda_cache_root()
+    return all((root / 'nvidia' / lib / 'bin' / name).is_file()
+               and (root / 'nvidia' / lib / 'bin' / name).stat().st_size > 0
+               for lib, names in _CUDA_DLLS.items() for name in names)
+
+
+def _cuda_wheel_member(lib, member):
+    """True only for the wanted inference DLL inside an nvidia wheel."""
+    parts = member.replace('\\', '/').split('/')
+    return (len(parts) == 4 and parts[0] == 'nvidia' and parts[1] == lib
+            and parts[2] == 'bin' and parts[3] in _CUDA_DLLS.get(lib, ()))
+
+
+def _ensure_cuda_dlls(log=None):
+    """Download cuBLAS/cuDNN inference DLLs once; False -> CPU fallback."""
+    if sys.platform != 'win32' or os.environ.get('VDT_NO_CUDA_DOWNLOAD'):
+        return _cuda_dlls_present()
+    if _cuda_dlls_present():
+        return True
+    import shutil, tempfile, urllib.request, zipfile
+    root = _cuda_cache_root()
+    try:
+        if log:
+            log('Lần đầu dùng GPU: đang tải thư viện CUDA/cuDNN khoảng 970 MB '
+                '(chỉ một lần, lưu trong thư mục dữ liệu của app)...')
+        with tempfile.TemporaryDirectory(prefix='vdt-cuda-') as td:
+            for lib, url, sha in _CUDA_WHEELS:
+                wheel = Path(td) / f'{lib}.whl'
+                digest = hashlib.sha256()
+                with urllib.request.urlopen(url, timeout=120) as resp, open(wheel, 'wb') as fh:
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        digest.update(chunk); fh.write(chunk)
+                if digest.hexdigest() != sha:
+                    raise RuntimeError(f'sha256 không khớp cho {lib}')
+                dest = root / 'nvidia' / lib / 'bin'
+                dest.mkdir(parents=True, exist_ok=True)
+                with zipfile.ZipFile(wheel) as zf:
+                    got = [m for m in zf.namelist() if _cuda_wheel_member(lib, m)]
+                    if {Path(m).name for m in got} != set(_CUDA_DLLS[lib]):
+                        raise RuntimeError(f'wheel {lib} thiếu DLL cần thiết')
+                    for m in got:
+                        tmp = dest / (Path(m).name + '.part')
+                        with zf.open(m) as src, open(tmp, 'wb') as fh:
+                            shutil.copyfileobj(src, fh, 1024 * 1024)
+                        tmp.replace(dest / Path(m).name)
+        ok = _cuda_dlls_present()
+        if log:
+            log('Đã tải xong thư viện CUDA/cuDNN cho GPU.' if ok
+                else 'Tải thư viện CUDA chưa đủ, sẽ nhận dạng bằng CPU.')
+        return ok
+    except Exception as exc:
+        if log:
+            log(f'Không tải được thư viện CUDA ({exc}); nhận dạng bằng CPU int8.')
+        return False
+
 
 def _register_cuda_dll_dirs():
-    """Make bundled/system CUDA 12 + cuDNN 9 DLLs discoverable on Windows.
+    """Make CUDA 12 + cuDNN 9 DLLs discoverable on Windows.
 
     CTranslate2 dynamically loads cublas64_12.dll/cudnn*_9.dll; having an
-    NVIDIA driver alone is not enough. The Windows build bundles only the
-    inference DLLs under nvidia/<lib>/bin. Source installs can use the
-    nvidia-*-cu12 pip packages or a system CUDA installation on PATH.
-    Registration is idempotent and harmless when no DLLs are present.
+    NVIDIA driver alone is not enough. The bundle ships only cudart;
+    cuBLAS/cuDNN live in the app-data cache (see _ensure_cuda_dlls), a
+    source install's nvidia-*-cu12 packages, or a system CUDA on PATH.
+    Registration is idempotent and can be re-run after the download.
     """
     global _cuda_dll_handles, _cuda_dll_dirs
-    if sys.platform != 'win32' or _cuda_dll_dirs:
+    if sys.platform != 'win32':
         return list(_cuda_dll_dirs)
-    roots = []
+    roots = [_cuda_cache_root()]
     for base in (getattr(sys, '_MEIPASS', ''), str(Path(sys.executable).parent),
                  str(Path(sys.executable).parent / '_internal')):
         if base:
@@ -153,7 +240,7 @@ def _register_cuda_dll_dirs():
                        root / 'nvidia' / 'cuda_runtime' / 'bin', root]
     # A system CUDA/cuDNN install already on PATH remains usable.
     candidates += [Path(x) for x in os.environ.get('PATH', '').split(os.pathsep) if x]
-    seen = set()
+    seen = {x.lower() for x in _cuda_dll_dirs}
     for cand in candidates:
         try:
             key = str(cand.resolve()).lower()
@@ -233,6 +320,12 @@ def transcribe(path, progress=None, log=None):
             supported = ctranslate2.get_supported_compute_types('cuda')
     except Exception:
         cuda_count, supported = 0, ()
+    if cuda_count and not _cuda_dlls_present():
+        # GPU present but cuBLAS/cuDNN not downloaded yet (slim bundle).
+        if _ensure_cuda_dlls(log):
+            _register_cuda_dll_dirs()
+        else:
+            cuda_count, supported = 0, ()
     attempts = _asr_attempts(name, cuda_count, supported)
     last_cuda_error = None
     for idx, (device, compute_type) in enumerate(attempts):
@@ -1903,9 +1996,25 @@ def _asr_unit_check():
     assert _asr_attempts('large-v3', 1, {'float16'}) == [
         ('cuda', 'float16'), ('cpu', 'int8')]
     assert _is_cuda_failure(RuntimeError('Library cublas64_12.dll is not found'))
+    # Slim bundle: only wanted inference DLLs are extracted from wheels;
+    # headers, import libs and *_train* DLLs never reach the cache/bundle.
+    assert _cuda_wheel_member('cublas', 'nvidia/cublas/bin/cublas64_12.dll')
+    assert not _cuda_wheel_member('cudnn', 'nvidia/cudnn/bin/cudnn_ops_train64_9.dll')
+    assert not _cuda_wheel_member('cudnn', 'nvidia/cudnn/include/cudnn.h')
+    assert not _cuda_wheel_member('cublas', 'nvidia/cublas/lib/cublas.lib')
+    assert all(len(v) == 64 for _l, _u, v in _CUDA_WHEELS)
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as _td:
+        assert not _cuda_dlls_present(_td)
+        for _lib, _names in _CUDA_DLLS.items():
+            _d = Path(_td) / 'nvidia' / _lib / 'bin'; _d.mkdir(parents=True)
+            for _n in _names:
+                (_d / _n).write_bytes(b'x')
+        assert _cuda_dlls_present(_td)
     assert not _is_cuda_failure(RuntimeError('Không nhận ra lời nói nào'))
     # Fake model: CUDA load fails, CPU succeeds; distil forces English.
     saved = {k: globals()[k] for k in ('_load_whisper_model', '_register_cuda_dll_dirs',
+                                       '_cuda_dlls_present', '_ensure_cuda_dlls',
                                        '_model', '_model_key')}
     old_env = os.environ.get('WHISPER_MODEL')
     calls = []
@@ -1924,6 +2033,7 @@ def _asr_unit_check():
         return _Fake()
     try:
         globals()['_register_cuda_dll_dirs'] = lambda: []
+        globals()['_cuda_dlls_present'] = lambda *a: True  # no download in tests
         globals()['_load_whisper_model'] = fake_load
         # Pretend CUDA exists by monkeypatching attempts through env-independent
         # path: temporarily replace _asr_attempts as transcribe resolves it.

@@ -25,3 +25,14 @@ In `.github/workflows/build.yml`:
    and job `timeout-minutes: 30` so stale runs stop burning 8 minutes.
 4. Long term: commit a real `vdt_app/` package (and `vdt_app/static/`),
    delete flat duplicates + Restore-layout step, desktop imports vdt_app only.
+
+## Bundle size (2026-12-20)
+
+Artifact carries installer + portable zip, so every bundled MB counts twice.
+cuBLAS+cuDNN wheels are ~967 MB compressed; bundling them took the artifact
+579 MB -> ~2.05 GB. Only cudart64_12.dll ships; pipeline downloads pinned,
+sha256-verified cuBLAS/cuDNN inference DLLs once on first GPU use into
+%LOCALAPPDATA%\VideoDubTool\cuda12 (VDT_NO_CUDA_DOWNLOAD=1 opts out), and
+falls back to CPU int8 if the download fails. No Whisper model is bundled.
+Expected artifact back near ~579 MB; verify on the next build and check the
+log line about downloading CUDA libraries on first GPU transcription.

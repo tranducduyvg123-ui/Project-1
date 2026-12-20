@@ -37,6 +37,9 @@ for needle in ("'large-v3-turbo', 'distil-large-v3'","'int8_float16'","_register
     assert needle in _pipe, f'ASR GPU guard lost: {needle}'
 assert "device='cpu', compute_type='int8'" not in _pipe, 'ASR forced back to CPU-only'
 assert 'large-v3-turbo' in html and 'distil-large-v3' in html and 'CHỈ tiếng Anh' in html
-assert 'nvidia-cudnn-cu12==9.2.1.18' in (ROOT/'requirements.txt').read_text(encoding='utf-8')
-assert 'cudnn_ops64_9.dll' in spec and 'cublas64_12.dll' in spec
+_req=(ROOT/'requirements.txt').read_text(encoding='utf-8')
+assert 'nvidia-cuda-runtime-cu12==12.4.127' in _req
+assert not any(l.startswith(('nvidia-cublas','nvidia-cudnn')) for l in _req.splitlines()), 'cuBLAS/cuDNN must download on first GPU use, not bundle (artifact 579MB->2.05GB)'
+assert 'cudart64_12.dll' in spec and '_ensure_cuda_dlls' in _pipe and '_cuda_wheel_member' in _pipe
+assert "'torch'" in spec and '_slim' in spec, 'spec slimming/torch exclusion lost'
 print('ci_check OK')

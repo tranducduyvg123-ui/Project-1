@@ -33,36 +33,55 @@ def _pkg_data(src,dest):
 datas=[x for x in datas if not _pkg_data(*x)]; binaries=[x for x in binaries if not _pkg_data(*x)]
 _x='.exe' if sys.platform=='win32' else ''
 binaries+=[(f'build/bin/ffmpeg{_x}','bin'),(f'build/bin/ffprobe{_x}','bin')]
-# Bundle only CUDA 12/cuDNN 9 *inference* DLLs for faster-whisper GPU mode.
-# collect_all('nvidia...') would add headers/docs and *_train* DLLs (hundreds
-# of MB unused). pipeline._register_cuda_dll_dirs() looks in nvidia/<lib>/bin.
+# Slim bundle: cuBLAS+cuDNN wheels are ~967 MB compressed and the artifact
+# carries installer + portable, so bundling them took it 579 MB -> ~2.05 GB.
+# Only cudart64_12.dll ships (lets CTranslate2 count CUDA devices); pipeline
+# downloads cuBLAS/cuDNN inference DLLs once on first GPU use into the app
+# data dir, with CPU int8 fallback if that fails. No Whisper model is
+# bundled. torch is never a dependency and must stay out even if a stray
+# package pulls it into the build environment.
 if sys.platform=='win32':
     import importlib.util as _ilu
-    _cuda_wanted={
-      'nvidia.cublas':('cublas','cublas64_12.dll','cublasLt64_12.dll'),
-      'nvidia.cudnn':('cudnn','cudnn64_9.dll','cudnn_adv64_9.dll',
-                      'cudnn_cnn64_9.dll','cudnn_engines_precompiled64_9.dll',
-                      'cudnn_engines_runtime_compiled64_9.dll',
-                      'cudnn_graph64_9.dll','cudnn_heuristic64_9.dll',
-                      'cudnn_ops64_9.dll'),
-      'nvidia.cuda_runtime':('cuda_runtime','cudart64_12.dll'),
-    }
-    for _pkg,_names in _cuda_wanted.items():
-        _spec=_ilu.find_spec(_pkg)
-        _locs=list(getattr(_spec,'submodule_search_locations',None) or [])
-        if not _locs: raise SystemExit(f'[spec] missing CUDA package {_pkg}; install requirements.txt')
-        _bin=os.path.join(_locs[0],'bin')
-        for _name in _names[1:]:
-            _src=os.path.join(_bin,_name)
-            if not os.path.isfile(_src): raise SystemExit(f'[spec] missing CUDA DLL {_src}')
-            binaries.append((_src,f'nvidia/{_names[0]}/bin'))
-    print('[spec] bundled CUDA inference DLLs:',len([b for b in binaries if b[1].startswith('nvidia/')]))
+    _spec=_ilu.find_spec('nvidia.cuda_runtime')
+    _locs=list(getattr(_spec,'submodule_search_locations',None) or [])
+    if not _locs: raise SystemExit('[spec] missing nvidia-cuda-runtime-cu12; install requirements.txt')
+    _src=os.path.join(_locs[0],'bin','cudart64_12.dll')
+    if not os.path.isfile(_src): raise SystemExit(f'[spec] missing CUDA DLL {_src}')
+    binaries.append((_src,'nvidia/cuda_runtime/bin'))
+    print('[spec] bundled CUDA DLLs: cudart only (cuBLAS/cuDNN download on first GPU use)')
+
+def _slim(entries):
+    """Drop build-only files and duplicate destinations from collect_all."""
+    out,seen=[],set()
+    for src,dest in entries:
+        s=str(src).replace('\\','/'); d=str(dest).replace('\\','/').strip('/')
+        low=(d+'/'+os.path.basename(s)).lower()
+        if low.endswith(('.lib','.a','.h','.hpp','.pdb')): continue
+        if '/tests/' in '/'+low or '/test/' in '/'+low or '__pycache__' in low: continue
+        if any(x in low for x in ('cublas64','cublaslt64','cudnn','torch')): continue
+        if low in seen: continue
+        seen.add(low); out.append((src,dest))
+    return out
+datas,binaries=_slim(datas),_slim(binaries)
+print('[spec] slimmed datas/binaries:',len(datas),len(binaries))
 
 a=Analysis([os.path.join(ROOT,'desktop.py')],pathex=[ROOT],binaries=binaries,datas=datas,
            hiddenimports=sorted(set(hidden)),
-           excludes=['tkinter','matplotlib','scipy','pandas','IPython','pytest','PyQt5','PyQt6','PySide2','PySide6'])
+           excludes=['tkinter','matplotlib','scipy','pandas','IPython','pytest','PyQt5','PyQt6','PySide2','PySide6','torch','torchvision','torchaudio','tensorflow','jax'])
 a.datas=[e for e in a.datas if not _pkg_data(e[1],e[0])]
 a.binaries=[e for e in a.binaries if not _pkg_data(e[1],e[0])]
+def _slim_analysis(entries):
+    out,seen=[],set()
+    for e in entries:
+        low=str(e[0]).replace('\\','/').lower()
+        if low.endswith(('.lib','.a','.h','.hpp','.pdb')): continue
+        if '/tests/' in '/'+low or '__pycache__' in low: continue
+        if any(x in low for x in ('cublas64','cublaslt64','cudnn','torch')): continue
+        if low in seen: continue
+        seen.add(low); out.append(e)
+    return out
+a.datas,a.binaries=_slim_analysis(a.datas),_slim_analysis(a.binaries)
+print('[spec] final datas/binaries:',len(a.datas),len(a.binaries))
 # Modulegraph may register pipeline under a flat/app name because the same
 # file exists at root and in app/; force the canonical name into the PYZ.
 if 'vdt_app.pipeline' not in {e[0] for e in a.pure}:
