@@ -96,4 +96,6 @@ for needle in ('reference:{','subScaleX:82','sub_scale_x','outlineShadows'):
     assert needle in js, f'default subtitle preset JS lost: {needle}'
 for needle in ("'sub_font': 'Arial Narrow'","'sub_scale_x': 82",'ScaleX=','BorderStyle=1'):
     assert needle in _pipe, f'default subtitle preset pipeline lost: {needle}'
+_reg=(ROOT/'regression_check.py').read_text(encoding='utf-8')
+assert 'SKIP regression: parallel TTS benchmark (numpy not installed yet)' in _reg, 'pre-dependency numpy skip lost'
 print('ci_check OK')

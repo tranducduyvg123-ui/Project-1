@@ -1,4 +1,5 @@
-"""Continuous regression gate for Video Dub Tool (stdlib only, no network).
+"""Continuous regression gate for Video Dub Tool (no network; stdlib only
+before dependencies are installed, with the NumPy TTS benchmark optional).
 
 Run directly or through ci_check.py before PyInstaller creates an artifact:
     python regression_check.py
@@ -587,28 +588,36 @@ def check_performance_pipeline_regressions():
     assert elapsed < 0.45, f'parallel translation regressed: {elapsed:.2f}s'
 
     # TTS: 12 sentences mocked at 0.10s each; bounded workers=3.
-    import numpy as np
-    saved = {k: getattr(P, k) for k in ('duration', 'decode', 'synth')}
-    def slow_synth(text, voice, out, **kwargs):
-        time.sleep(0.10)
-        pathlib.Path(out).write_bytes(b'x' * 2048)
-        return voice
+    # ci_check runs before dependencies are installed, so NumPy (used by
+    # build_dub's audio mixing) may be absent. This benchmark is optional:
+    # skip only it, never fail the whole pre-dependency gate.
     try:
-        P.duration = lambda _p: 24.0
-        P.decode = lambda _p, tempo=1.0: np.zeros(P.SR // 2, dtype=np.float32)
-        P.synth = slow_synth
-        with tempfile.TemporaryDirectory() as td, _Env(VDT_TTS_CACHE=str(pathlib.Path(td) / 'tts')):
-            dub_segs = [{'start': i * 2.0, 'end': i * 2.0 + 1.5,
-                         'text': f'Propoziția {i}'} for i in range(12)]
-            started = time.monotonic()
-            P.build_dub('source.mp4', dub_segs, 'ro', 'male', 0.1, td,
-                        pathlib.Path(td) / 'dub.wav', lambda _m: None)
-            elapsed = time.monotonic() - started
-            assert (pathlib.Path(td) / 'dub.wav').is_file()
-    finally:
-        for key, value in saved.items():
-            setattr(P, key, value)
-    assert elapsed < 0.85, f'parallel TTS regressed: {elapsed:.2f}s'
+        import numpy as np
+    except ModuleNotFoundError:
+        np = None
+        print('SKIP regression: parallel TTS benchmark (numpy not installed yet)')
+    if np is not None:
+        saved = {k: getattr(P, k) for k in ('duration', 'decode', 'synth')}
+        def slow_synth(text, voice, out, **kwargs):
+            time.sleep(0.10)
+            pathlib.Path(out).write_bytes(b'x' * 2048)
+            return voice
+        try:
+            P.duration = lambda _p: 24.0
+            P.decode = lambda _p, tempo=1.0: np.zeros(P.SR // 2, dtype=np.float32)
+            P.synth = slow_synth
+            with tempfile.TemporaryDirectory() as td, _Env(VDT_TTS_CACHE=str(pathlib.Path(td) / 'tts')):
+                dub_segs = [{'start': i * 2.0, 'end': i * 2.0 + 1.5,
+                             'text': f'Propoziția {i}'} for i in range(12)]
+                started = time.monotonic()
+                P.build_dub('source.mp4', dub_segs, 'ro', 'male', 0.1, td,
+                            pathlib.Path(td) / 'dub.wav', lambda _m: None)
+                elapsed = time.monotonic() - started
+                assert (pathlib.Path(td) / 'dub.wav').is_file()
+        finally:
+            for key, value in saved.items():
+                setattr(P, key, value)
+        assert elapsed < 0.85, f'parallel TTS regressed: {elapsed:.2f}s'
 
     # OCR sampling/cache: short clips sample every second for accuracy,
     # and a second call reuses boxes without rescanning.
