@@ -1694,9 +1694,10 @@ def _numeric_box(box, size):
     return px, py, max(2, pw), max(2, ph)
 
 
-OCR_MAX_WIDTH = 0.97
-OCR_MAX_HEIGHT = 0.17
-OCR_MAX_AREA = 0.15
+OCR_MAX_WIDTH = 0.92
+OCR_MAX_HEIGHT = 0.11
+OCR_MAX_AREA = 0.075
+OCR_MAX_SIMULTANEOUS_AREA = 0.18
 OCR_MIN_WIDTH = 0.018
 OCR_MIN_HEIGHT = 0.010
 
@@ -1763,7 +1764,14 @@ def _sanitize_ocr_box(box, score=None, text=None, sensitivity=50, pad=True):
         return None
     if score is not None:
         try:
-            if float(score) < _ocr_confidence_threshold(sensitivity):
+            threshold = _ocr_confidence_threshold(sensitivity)
+            cy = float(box[3]) + float(box[5]) / 2
+            # Original subtitles live in the top/bottom bands; small text
+            # there gets a modest confidence allowance so it is not left
+            # visible, while mid-frame face/torso guesses get none.
+            if (cy >= 0.58 or cy <= 0.20) and float(box[5]) <= 0.075:
+                threshold -= 0.08
+            if float(score) < threshold:
                 return None
         except (TypeError, ValueError):
             return None
@@ -1780,6 +1788,14 @@ def _sanitize_ocr_box(box, score=None, text=None, sensitivity=50, pad=True):
     if w > OCR_MAX_WIDTH or h > OCR_MAX_HEIGHT or w * h > OCR_MAX_AREA:
         return None
     if w / h < 0.8 or w / h > 45:
+        return None
+    cy = y + h / 2
+    # A wide band across the face/torso is not a subtitle line.  Rendered
+    # evaluation showed such bands persisting over faces while the real
+    # (small, bottom-zone) original subtitles stayed visible.
+    if 0.22 < cy < 0.62 and w > 0.55 and not (score is not None and float(score) >= 0.94 and h <= 0.055):
+        return None
+    if w > 0.86 and h > 0.055:
         return None
     if x < 0:
         w += x; x = 0.0
@@ -1865,10 +1881,15 @@ def _expand_ocr_line_box(box, padding=100):
         scale = 1.0
     out = list(box)
     x, y, w, h = [float(v) for v in out[2:6]]
-    pad_x = (0.014 + 0.85 * h) * scale
-    pad_y = (0.005 + 0.38 * h) * scale
+    pad_x = (0.006 + 0.35 * h) * scale
+    pad_y = (0.003 + 0.18 * h) * scale
     x0, y0 = max(0.0, x - pad_x), max(0.0, y - pad_y)
     x1, y1 = min(1.0, x + w + pad_x), min(1.0, y + h + pad_y)
+    # Quality guard: padding must never recreate a face/torso band.
+    if x1 - x0 > 0.92:
+        excess = (x1 - x0 - 0.92) / 2; x0 += excess; x1 -= excess
+    if y1 - y0 > 0.13:
+        excess = (y1 - y0 - 0.13) / 2; y0 += excess; y1 -= excess
     out[2:6] = [x0, y0, x1 - x0, y1 - y0]
     return tuple(out)
 
@@ -1892,7 +1913,7 @@ def _limit_ocr_boxes(boxes, max_boxes):
                                if any(a <= start <= z for a, z in _box_intervals(b)))
                 if coverage > worst_coverage:
                     worst_time, worst_coverage = start, coverage
-        if worst_coverage <= 0.38:
+        if worst_coverage <= OCR_MAX_SIMULTANEOUS_AREA:
             break
         active = [b for b in boxes if any(a <= worst_time <= z for a, z in _box_intervals(b))]
         boxes.remove(min(active, key=_ocr_box_priority))
@@ -1979,7 +2000,7 @@ def _ocr_detections_from_result(result, frame_w, frame_h, sensitivity=50,
     return out
 
 
-def _cluster_ocr_detections(raw, interval, duration, max_boxes=24):
+def _cluster_ocr_detections(raw, interval, duration, max_boxes=24, scene_cuts=()):
     """Keep persistent text, but one exact-width box per line/time segment.
 
     Lines at the same baseline with uneven lengths must not collapse into a
@@ -2047,20 +2068,36 @@ def _cluster_ocr_detections(raw, interval, duration, max_boxes=24):
             sub_items = sub['items']
             distinct_times = {round(float(d[0]), 3) for d in sub_items}
             max_score = max(float(d[7]) for d in sub_items)
+            # Each exact line needs its own evidence; baseline persistence
+            # alone let one-off wide guesses ride along for the whole video.
+            if len(distinct_times) < 2 and max_score < 0.90:
+                continue
             # Robust extent of THIS line length only (not the baseline max).
-            x0 = quantile([d[2] for d in sub_items], 0.15)
-            x1 = quantile([d[2] + d[4] for d in sub_items], 0.85)
-            y0 = quantile([d[3] for d in sub_items], 0.15)
-            y1 = quantile([d[3] + d[5] for d in sub_items], 0.85)
+            x0 = quantile([d[2] for d in sub_items], 0.05)
+            x1 = quantile([d[2] + d[4] for d in sub_items], 0.95)
+            y0 = quantile([d[3] for d in sub_items], 0.05)
+            y1 = quantile([d[3] + d[5] for d in sub_items], 0.95)
             geometry = [x0, y0, x1 - x0, y1 - y0]
             if geometry[3] > 0.085 and not ((len(distinct_times) >= 3 and max_score >= 0.82)
                                             or max_score >= 0.92):
                 continue
+            # Never persist across a scene cut or a detection gap: a box
+            # only lives where this exact line was actually seen.
+            cuts = sorted(float(c) for c in (scene_cuts or ()) if 0 < float(c) < (duration or 1e18))
+            raw_intervals = []
+            for d in sub_items:
+                a, b = float(d[0]), float(d[1])
+                points = [a] + [c for c in cuts if a < c < b] + [b]
+                raw_intervals.extend(zip(points, points[1:]))
             intervals = _coalesce_intervals(
-                [(d[0], d[1]) for d in sub_items], gap=max(0.6, float(interval) * 1.1))
+                raw_intervals, gap=min(0.45, max(0.15, float(interval) * 0.55)))
+            # Re-split any interval the coalesce step bridged over a cut.
+            split = []
+            for a, b in intervals:
+                points = [a] + [c for c in cuts if a < c < b] + [b]
+                split.extend(zip(points, points[1:]))
+            intervals = tuple(split)
             covered = sum(b - a for a, b in intervals)
-            if duration and covered >= 0.8 * duration and len(distinct_times) >= 3:
-                intervals = ((0.0, float(duration)),)
             box = _sanitize_ocr_box([intervals[0][0], intervals[-1][1]] + geometry + [intervals],
                                     pad=False)
             if box:
@@ -2068,6 +2105,43 @@ def _cluster_ocr_detections(raw, interval, duration, max_boxes=24):
     boxes.sort(key=lambda item: item[0], reverse=True)
     return _merge_ocr_boxes([box for _priority, box in boxes[:max_boxes]],
                             max_boxes=max_boxes)
+
+
+def ocr_cover_quality(boxes):
+    """Max simultaneous blur width/area + warnings (preview + guard)."""
+    boxes = [b for b in (boxes or []) if len(b) >= 6]
+    max_width = max((float(b[4]) for b in boxes), default=0.0)
+    max_area = 0.0
+    for box in boxes:
+        for start, _end in _box_intervals(box):
+            area = sum(float(b[4]) * float(b[5]) for b in boxes
+                       if any(a <= start <= z for a, z in _box_intervals(b)))
+            max_area = max(max_area, area)
+    warnings = []
+    if max_width > 0.86:
+        warnings.append('Vùng che OCR rất rộng; kiểm tra xem có che mặt/thân người không.')
+    if max_area > OCR_MAX_SIMULTANEOUS_AREA:
+        warnings.append('Tổng diện tích che OCR cùng lúc quá lớn; app sẽ bỏ bớt vùng kém tin cậy.')
+    return {'max_width': round(max_width, 4), 'max_area': round(max_area, 4),
+            'warnings': warnings}
+
+
+def _scene_cut_times(job_dir, source_name):
+    """Scene-cut timestamps via FFmpeg scene detection (best effort)."""
+    try:
+        proc = subprocess.run(
+            ['ffmpeg', '-v', 'info', '-i', source_name, '-vf',
+             "select='gt(scene,0.35)',showinfo", '-an', '-f', 'null', '-'],
+            cwd=job_dir, capture_output=True, timeout=600)
+        text = proc.stderr.decode('utf-8', 'replace')
+    except Exception:
+        return ()
+    cuts = []
+    for match in re.finditer(r'pts_time:([0-9.]+)', text):
+        value = float(match.group(1))
+        if value > 0.2 and (not cuts or value - cuts[-1] > 0.4):
+            cuts.append(value)
+    return tuple(cuts)
 
 
 def ocr_preview_image(path, sensitivity=50, padding=100):
@@ -2088,8 +2162,11 @@ def ocr_preview_image(path, sensitivity=50, padding=100):
     merged = _merge_ocr_boxes(detections, max_boxes=12,
                               sensitivity=min(float(sensitivity), 70))
     kept = [_expand_ocr_line_box(b, padding) for b in merged]
+    quality = ocr_cover_quality(kept)
     return [{'x': round(d[2], 4), 'y': round(d[3], 4), 'w': round(d[4], 4),
-             'h': round(d[5], 4), 'score': 0.0}
+             'h': round(d[5], 4), 'score': 0.0,
+             'warning': bool(d[4] > 0.86 or d[4] * d[5] > 0.055),
+             'quality_warnings': quality['warnings']}
             for d in sorted(kept, key=lambda d: (d[3], d[2]))]
 
 
@@ -2242,7 +2319,8 @@ def _ocr_segments(job_dir, source_name, o):
             raw.extend(_ocr_detections_from_result(
                 result, fw, fh, sensitivity=o['cover_sensitivity'],
                 t0=t0, t1=min(dur, t0 + interval)))
-        return _cluster_ocr_detections(raw, interval, dur, max_boxes=24)
+        return _cluster_ocr_detections(raw, interval, dur, max_boxes=24,
+                                       scene_cuts=_scene_cut_times(job_dir, source_name))
     except Exception:
         return []
     finally:
@@ -2524,9 +2602,20 @@ def run_unit_checks():
     assert len(frag)==2, frag  # same-time fragments merge; later short line separate
     assert max(b[4] for b in frag)>=.72 and min(b[4] for b in frag)<=.25, frag
     expanded=_expand_ocr_line_box((0,1,.14,.82,.72,.045),100)
-    assert expanded[2]<.09 and expanded[2]+expanded[4]>.91, expanded
+    assert expanded[2]<.12 and expanded[2]+expanded[4]>.88 and expanded[4]<=.92, expanded
     assert _expand_ocr_line_box((0,1,.38,.82,.24,.045),0)[4]==.24
     assert normalize_render_options({'cover_padding':999})['cover_padding']==200
+    # Rendered-video regression: wide mid-frame band over face/torso is
+    # rejected, small bottom-zone original subtitle is kept, boxes do not
+    # persist across scene cuts/gaps, simultaneous blur area is capped.
+    assert _sanitize_ocr_box((0,1,.05,.38,.90,.09),score=.97,text='wide band',sensitivity=50) is None
+    assert _sanitize_ocr_box((0,1,.20,.72,.60,.045),score=.70,text='Original Untertitel',sensitivity=50) is not None
+    cut_boxes=_cluster_ocr_detections([_det(0,.20,.60),_det(1,.20,.60),_det(10,.20,.60),_det(11,.20,.60)],interval=1,duration=20,scene_cuts=(5.0,))
+    assert cut_boxes and all(not (a<5<z) for b in cut_boxes for a,z in _box_intervals(b)), cut_boxes
+    assert all(z-a<=2.01 for b in cut_boxes for a,z in _box_intervals(b)), cut_boxes
+    q=ocr_cover_quality([(0,1,.05,.7,.9,.1),(0,1,.05,.82,.9,.1)])
+    assert q['max_area']>=.18 and q['warnings'], q
+    assert _expand_ocr_line_box((0,1,.02,.7,.9,.1),200)[4]<=.92
     # Fallback regression: detailed+simple OCR stall at frame 0, no-cover must
     # still be attempted with the same encoder (not banned across stages).
     _saved={k:globals()[k] for k in ('_render_once','choose_video_encoder','_ocr_segments')}

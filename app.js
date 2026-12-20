@@ -416,7 +416,8 @@ function renderOcrBoxes(boxes, actual=false) {
     const el = document.createElement('span'); el.className = 'bbox';
     el.style.left = (b.x * 100) + '%'; el.style.top = (b.y * 100) + '%';
     el.style.width = (b.w * 100) + '%'; el.style.height = (b.h * 100) + '%';
-    el.textContent = (actual ? 'OCR ' : 'Mẫu OCR ') + Math.round((b.score || 0) * 100) + '%';
+    el.textContent = (b.warning ? '⚠ ' : '') + (actual ? 'OCR ' : 'Mẫu OCR ') + Math.round((b.score || 0) * 100) + '%';
+    if (b.warning) el.title = 'Vùng che rất rộng — kiểm tra có che mặt/thân người không.';
     return el;
   }));
 }
@@ -448,7 +449,8 @@ async function previewOcrBoxes() {
     $('#coverMode').value = 'ocr_bbox'; syncCoverCards();
     window._ocrPreviewSensitivity = Number($('#coverSensitivity').value); window._ocrPreviewFile = item.file.name + ':' + item.file.size;
     renderOcrBoxes(data.boxes || [], true); updatePreview();
-    msg.textContent = data.count ? `Đã dò thật: ${data.count} dòng chữ sẽ được che trên khung mẫu này.` : 'Không thấy dòng chữ đủ tin cậy trên khung này; app sẽ không che cả dải.';
+    const warns=[...new Set((data.boxes||[]).flatMap(b=>b.quality_warnings||[]))];
+    msg.textContent = data.count ? `Đã dò thật: ${data.count} dòng chữ sẽ được che trên khung mẫu này.` + (warns.length ? ' ⚠ ' + warns.join(' ') : '') : 'Không thấy dòng chữ đủ tin cậy trên khung này; app sẽ không che cả dải.';
   } catch (e) {
     msg.textContent = e.message || 'Không dò được OCR trên khung này.';
   } finally { btn.disabled = false; }
