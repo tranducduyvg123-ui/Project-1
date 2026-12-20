@@ -139,9 +139,23 @@ def process(jid):
     weights={'download':10,'transcribe':25,'translate':15,'dub':30,'render':20}
     units=([('download',None)] if job['url'] else [])+[('transcribe',None)]+[(n,l) for l in langs for n in per_lang]
     total=sum(weights[n] for n,_ in units); done_weight=0.0; started=time.time(); cur=[None,None]
+    stage_state={'key':None,'started':started,'frac':0.0,'advance_at':started}
     def report(frac=0,current=None,total_count=None,label=None):
         frac=max(0,min(1,float(frac or 0))); overall=100*(done_weight+weights.get(cur[0],0)*frac)/max(1,total)
-        eta=int((time.time()-started)*(100-overall)/overall) if overall>=2 else None
+        now=time.time(); key=(cur[0],cur[1])
+        if stage_state['key'] != key or frac < stage_state['frac']-0.001:
+            stage_state.update(key=key,started=now,frac=frac,advance_at=now)
+        elif frac > stage_state['frac']+0.001:
+            stage_state.update(frac=frac,advance_at=now)
+        stage_elapsed=max(0.01,now-stage_state['started'])
+        # ETA theo tốc độ tiến triển thật của giai đoạn hiện tại. Nếu xuất đứng
+        # khung hình, heartbeat làm ETA thành None thay vì giữ số cũ sai lệch.
+        if frac>=0.02 and now-stage_state['advance_at']<=10:
+            rate=weights.get(cur[0],0)*frac/stage_elapsed
+            remaining=max(0.0,total-done_weight-weights.get(cur[0],0)*frac)
+            eta=int(remaining/rate) if rate>0 else None
+        else:
+            eta=None
         detail={'current':current,'total':total_count,'label':label,'lang':cur[1]} if label else None
         store.update(jid,step=cur[0],progress=round(min(99,overall),1),stage_progress=round(frac*100,1),detail=detail,eta_seconds=eta,started_at=started)
     def step(name,lang=None):
