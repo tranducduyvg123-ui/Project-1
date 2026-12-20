@@ -680,7 +680,7 @@ async function previewOcrBoxes() {
 }
 $('#ocrPreviewBtn')?.addEventListener('click', previewOcrBoxes);
 
-// ---- OCR Auto Scan & Smart Blur: one button, background scan ----
+// ---- OCR Auto Scan & Smart Cover: one button, background scan ----
 const OCR_SCAN_STAGE_ORDER = ['initializing', 'extracting', 'detecting', 'masks', 'preview_ready'];
 let ocrScanId = null, ocrScanTimer = null;
 function renderOcrScanState(scan) {
@@ -714,7 +714,7 @@ function renderOcrScanResults(scan) {
     (previews.length ? previews.map(p =>
       `<div class="ocr-beforeafter">
          <figure><img src="${esc(p.before_url)}" alt="Khung gốc tại ${p.t} giây"><figcaption>Original · ${p.t}s</figcaption></figure>
-         <figure><img src="${esc(p.after_url)}" alt="Smart Blur tại ${p.t} giây"><figcaption>Smart Blur · ${p.t}s · ${p.box_count} vùng chữ</figcaption></figure>
+         <figure><img src="${esc(p.after_url)}" alt="Smart Cover tại ${p.t} giây"><figcaption>Smart Cover · ${p.t}s · ${p.box_count} vùng chữ</figcaption></figure>
        </div>`).join('')
       : '<p class="small muted">Không thấy dòng chữ đủ tin cậy; app sẽ không che cả dải.</p>');
   const first = previews.find(p => (p.boxes || []).length);

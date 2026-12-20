@@ -387,7 +387,29 @@ def check_voice_ocr_aspect_subtitle_regressions():
         P.normalize_render_options({'cover_strength': 100}), (1280, 720),
         tag='regression', ocr=True)
     assert 'geq=' not in chain and 'alphamerge' in chain
-    # AI OCR Auto Scan & Smart Blur: stage order, representative real
+    # Natural cover: glyph-mask Telea inpainting is primary, blur is the
+    # fallback; mask guards reject broad blocks, budget caps the pre-pass
+    # inside the 5-minute total, cache key tracks boxes.
+    P._inpaint_unit_check()
+    assert P._inpaint_budget_seconds(300) == 150.0
+    assert P.INPAINT_MAX_MASK_COVERAGE <= 0.45
+    pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
+    for needle in ('inpaint_ocr_source', '_text_glyph_mask', 'INPAINT_TELEA',
+                   'glyph-telea-v1', "('inpaint', 'none', cleaned)"):
+        assert needle in pipe_src, needle
+    assert 'opencv-python-headless' in (ROOT / 'requirements.txt').read_text(encoding='utf-8')
+    # Speed: detector-only OCR (no cls/rec), parallel engines, learned
+    # zone gating, background OCR->inpaint chain, NVENC balanced p3/CQ21.
+    for needle in ('use_cls=False, use_rec=False', 'OCR_DET_ONLY_SCORE',
+                   '_ocr_worker_count', "zones = ('bottom',)",
+                   "'balanced':('p3','21')", '_cleaned_source'):
+        assert needle in pipe_src, needle
+    jobs_src = (ROOT / 'jobs.py').read_text(encoding='utf-8')
+    assert '_ocr_then_inpaint' in jobs_src and '_cleaned_source' in jobs_src
+    det_item = [[[200, 460], [700, 460], [700, 495], [200, 495]]]
+    dets = P._ocr_detections_from_result(det_item, 960, 540)
+    assert len(dets) == 1 and dets[0][7] == P.OCR_DET_ONLY_SCORE, dets
+    # AI OCR Auto Scan & Smart Cover: stage order, representative real
     # frames, temporal masks, broad-blur validation, timeout.
     P._ocr_scan_unit_check()
     html = (ROOT / 'index.html').read_text(encoding='utf-8')
@@ -621,9 +643,10 @@ def check_performance_pipeline_regressions():
 
     # OCR sampling/cache: short clips sample every second for accuracy,
     # and a second call reuses boxes without rescanning.
-    assert P._ocr_sample_interval(74) == 1.0
+    assert P._ocr_sample_interval(30) == 1.0
+    assert P._ocr_sample_interval(74) == 1.5
     assert P._ocr_sample_interval(300) == 1.5
-    assert P._ocr_sample_interval(600) > 3.0
+    assert P._ocr_sample_interval(600) >= 3.0
     old_ocr = P._ocr_segments
     calls = []
     try:

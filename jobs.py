@@ -299,10 +299,24 @@ def process(jid):
             # Overlap them instead of discovering OCR only at render time.
             ocr_started = time.monotonic()
             ocr_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='vdt-ocr')
-            ocr_future = ocr_pool.submit(
-                P.ocr_segments_cached, d, name, dict(o),
-                lambda m: store.log(jid, '[ocr nền] ' + str(m)))
-            log('Đang quét OCR che text gốc ở nền song song với nhận lời/dịch/lồng tiếng.')
+            def _ocr_then_inpaint():
+                # Chain inpainting right after OCR in the background so the
+                # render stage does not wait for either: both overlap
+                # ASR/translation/TTS (GPU/network bound).
+                segs = P.ocr_segments_cached(
+                    d, name, dict(o),
+                    lambda m: store.log(jid, '[ocr nền] ' + str(m)))
+                cleaned = None
+                if segs:
+                    try:
+                        cleaned = P.inpaint_ocr_source(
+                            d, name, segs, dict(o),
+                            log=lambda m: store.log(jid, '[che text nền] ' + str(m)))
+                    except Exception:
+                        cleaned = None
+                return segs, cleaned
+            ocr_future = ocr_pool.submit(_ocr_then_inpaint)
+            log('Đang quét OCR + che text tự nhiên ở nền song song với nhận lời/dịch/lồng tiếng.')
         checkpoint(); step('transcribe')
         tkey = _digest({'source': _source_fingerprint(source),
                         'whisper': os.environ.get('WHISPER_MODEL', 'large-v3-turbo'), 'asr_backend': 'fw-cuda-auto-v3'})
@@ -360,9 +374,13 @@ def process(jid):
             render_options = dict(o)
             if ocr_future is not None:
                 try:
-                    render_options['_ocr_segments'] = ocr_future.result()
+                    segs, cleaned = ocr_future.result()
+                    render_options['_ocr_segments'] = segs
+                    if cleaned:
+                        # Pre-cleaned source: render skips cover entirely.
+                        render_options['_cleaned_source'] = cleaned
                     timings['ocr_background'] = round(time.monotonic() - ocr_started, 2)
-                    log(f"OCR nền xong: {len(render_options['_ocr_segments'])} vùng che, {_format_seconds(timings['ocr_background'])} (chạy song song).")
+                    log(f"OCR nền xong: {len(segs)} vùng che, {_format_seconds(timings['ocr_background'])} (chạy song song).")
                     _meta(timings=dict(timings))
                 except Exception as exc:
                     log(f'OCR nền lỗi ({type(exc).__name__}); render sẽ tự quét lại nếu cần.')
