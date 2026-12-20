@@ -136,3 +136,12 @@ def _stability_guards():
         assert '.tmp.mp4' in jobs and '_artifact_ok(tmp_out)' in jobs
         assert 'không quét lại' in jobs
 _stability_guards()
+
+# cover-95 guards: multi-approach inpaint before blur fallback
+def _cover95_guards():
+    import pathlib as _pl
+    pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
+    if pipe:
+        assert '_inpaint_roi_ns' in pipe and 'INPAINT_NS' in pipe
+        assert 'deterministic best-of' in pipe
+_cover95_guards()

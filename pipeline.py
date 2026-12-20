@@ -2940,9 +2940,58 @@ def _inpaint_roi(cv2, np, roi, mask):
     return out
 
 
+def _inpaint_roi_ns(cv2, np, roi, mask):
+    """Navier-Stokes variant: better on structured/edge backgrounds."""
+    h, w = roi.shape[:2]
+    scale = 0.5 if w >= 480 else 1.0
+    if scale < 1.0:
+        small = cv2.resize(roi, (max(8, w // 2), max(4, h // 2)), interpolation=cv2.INTER_AREA)
+        smask = cv2.dilate(cv2.resize(mask, (small.shape[1], small.shape[0]),
+                           interpolation=cv2.INTER_NEAREST), np.ones((3, 3), np.uint8))
+        fixed = cv2.resize(cv2.inpaint(small, smask, 3, cv2.INPAINT_NS),
+                           (w, h), interpolation=cv2.INTER_LINEAR)
+    else:
+        fixed = cv2.inpaint(roi, mask, 3, cv2.INPAINT_NS)
+    out = roi.copy()
+    cv2.copyTo(fixed, cv2.GaussianBlur(mask, (0, 0), 1.0), out)
+    return out
+
+
+def _edge_fill_roi(cv2, np, roi, mask):
+    """Continue background horizontally into the mask (nearest valid
+    pixel per row): preserves vertical stripes/edges Telea smears."""
+    out = roi.copy()
+    valid = mask == 0
+    h, w = mask.shape
+    for y in range(h):
+        row_valid = np.flatnonzero(valid[y])
+        if len(row_valid) == 0:
+            continue
+        xs = np.arange(w)
+        nearest = row_valid[np.searchsorted(row_valid, xs).clip(0, len(row_valid) - 1)]
+        left = row_valid[(np.searchsorted(row_valid, xs) - 1).clip(0, len(row_valid) - 1)]
+        pick = np.where(xs - left <= nearest - xs, left, nearest)
+        out[y, ~valid[y]] = roi[y, pick[~valid[y]]]
+    result = roi.copy()
+    cv2.copyTo(cv2.GaussianBlur(out, (3, 3), 0),
+               cv2.GaussianBlur(mask, (0, 0), 1.0), result)
+    return result
+
+
+def _boundary_score(cv2, np, roi, mask):
+    """Lower = smoother continuation across mask boundary."""
+    edge = cv2.dilate(mask, np.ones((5, 5), np.uint8)) > 0
+    inner = mask > 0
+    ring = edge & ~inner
+    if ring.sum() < 20 or inner.sum() < 20:
+        return 1e9
+    return float(np.abs(roi[ring].astype(np.int16).mean(0) -
+                        roi[inner].astype(np.int16).mean(0)).mean())
+
+
 def _blur_roi(cv2, np, roi, mask=None):
     """Last-resort exact-box blur: text must not survive a failed mask."""
-    k = max(9, min(51, (roi.shape[0] // 2) | 1))
+    k = max(15, min(71, (roi.shape[0] * 3 // 4) | 1))
     blurred = cv2.GaussianBlur(roi, (k, k), 0)
     if mask is None:
         mask = np.full(roi.shape[:2], 255, np.uint8)
@@ -3076,6 +3125,12 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             if mask is None:
                 fixed = _blur_roi(cv2, np, roi)
                 quality['blurred'] += 1
+            elif float(np.mean(mask > 0)) > 0.40:
+                # Mask swallowed structured background (stripes/edges):
+                # inpaint smears it and glyphs can survive. Exact-box blur
+                # deterministically removes the text -- success over beauty.
+                fixed = _blur_roi(cv2, np, roi)
+                quality['blurred'] += 1
             else:
                 fixed = _inpaint_roi(cv2, np, roi, mask)
         # Quality gate on sampled frames (state carries a frame counter).
@@ -3090,11 +3145,26 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                 if zone.sum() > 50:
                     after = min(after, _glyph_residual(
                         cv2, np, np.where(zone[:, :, None], fixed, 128).astype(np.uint8)))
+            if mask is not None and _boundary_score(cv2, np, fixed, mask) > 26.0:
+                for retry in (_edge_fill_roi(cv2, np, roi, mask),
+                              _inpaint_roi_ns(cv2, np, roi, mask)):
+                    if (_boundary_score(cv2, np, retry, mask) <
+                            _boundary_score(cv2, np, fixed, mask) and
+                            _glyph_residual(cv2, np, retry) <= max(after, 0.018)):
+                        fixed = retry
             if after > 0.018 and after > 0.35 * max(before, 1e-9):
                 fill = _text_glyph_mask(cv2, np, roi, fill_boxes=True)
-                retry = _inpaint_roi(cv2, np, roi, fill) if fill is not None else fixed
-                if _glyph_residual(cv2, np, retry) < after:
-                    fixed, after = retry, _glyph_residual(cv2, np, retry)
+                # Multi-approach, deterministic best-of: filled Telea,
+                # filled Navier-Stokes, keep whichever leaves less glyph
+                # residual; blur only if both still fail the gate.
+                candidates = []
+                if fill is not None:
+                    candidates = [_inpaint_roi(cv2, np, roi, fill),
+                                  _inpaint_roi_ns(cv2, np, roi, fill)]
+                for retry in candidates:
+                    score = _glyph_residual(cv2, np, retry)
+                    if score < after:
+                        fixed, after = retry, score
                 if after > 0.018 and after > 0.35 * max(before, 1e-9):
                     fixed = _blur_roi(cv2, np, roi, fill)
                     quality['blurred'] += 1
