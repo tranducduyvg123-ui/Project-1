@@ -7,11 +7,13 @@ for _s in (sys.stdout, sys.stderr):
     try: _s.reconfigure(encoding='utf-8', errors='replace')
     except Exception: pass
 ROOT=pathlib.Path(__file__).parent
-for name in ('desktop.py','pipeline.py','jobs.py','main.py','paths.py','settings.py','VideoDubTool.spec'):
+for name in ('desktop.py','pipeline.py','jobs.py','main.py','paths.py','settings.py','regression_check.py','VideoDubTool.spec'):
     ast.parse((ROOT/name).read_text(encoding='utf-8'),filename=name,feature_version=(3,11))  # CI runs Python 3.11: catches f-string backslash etc.
 sys.path.insert(0,str(ROOT))
 import pipeline as P  # flat root module; stdlib-only at import time
 print(P.run_unit_checks())
+import regression_check
+print(regression_check.run_regression_checks())
 spec=(ROOT/'VideoDubTool.spec').read_text(encoding='utf-8')
 for needle in ("'vdt_app.pipeline'","forced vdt_app.pipeline","missing in PYZ"):
     assert needle in spec, f'spec lost guard: {needle}'

@@ -784,9 +784,20 @@ def provider_generate(system, payload, max_tokens=4096):
     import anthropic
     if not os.environ.get('ANTHROPIC_API_KEY'):
         raise RuntimeError('Chưa nhập khóa API Anthropic. Mở Cài đặt để nhập khóa.')
-    msg = anthropic.Anthropic().messages.create(
-        model=os.environ.get('CLAUDE_MODEL', 'claude-sonnet-5-5'), max_tokens=max_tokens,
-        system=system, messages=[{'role': 'user', 'content': payload}])
+    model = os.environ.get('CLAUDE_MODEL', 'claude-sonnet-5-5')
+    try:
+        msg = anthropic.Anthropic().messages.create(
+            model=model, max_tokens=max_tokens,
+            system=system, messages=[{'role': 'user', 'content': payload}])
+    except Exception as e:
+        code = getattr(e, 'status_code', None) or getattr(getattr(e, 'response', None), 'status_code', None)
+        if code is None:
+            name = type(e).__name__
+            code = (401 if 'Authentication' in name else 403 if 'PermissionDenied' in name
+                    else 404 if 'NotFound' in name else 429 if 'RateLimit' in name else None)
+        if code:
+            raise RuntimeError(_provider_http_error('Anthropic', code, model)) from e
+        raise RuntimeError(f'Không kết nối được Anthropic: {type(e).__name__}') from e
     return ''.join(b.text for b in msg.content if b.type == 'text')
 
 

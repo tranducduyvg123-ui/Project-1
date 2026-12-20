@@ -2,7 +2,10 @@
 import copy, hashlib, json, os, queue, re, shutil, threading, time, uuid
 from pathlib import Path
 
-from . import paths, settings, pipeline as P
+try:
+    from . import paths, settings, pipeline as P
+except ImportError:  # flat-root regression/source run
+    import paths, settings, pipeline as P
 
 DATA = paths.DATA_DIR
 JOBS_DIR = paths.JOBS_DIR

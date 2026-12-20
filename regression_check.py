@@ -1,0 +1,528 @@
+"""Continuous regression gate for Video Dub Tool (stdlib only, no network).
+
+Run directly or through ci_check.py before PyInstaller creates an artifact:
+    python regression_check.py
+
+The suite deliberately mocks every translation provider. It must never use a
+real API key, browser cookie, Douyin/YouTube download, or external network.
+Packaged endpoint smoke checks live in desktop.selftest(), because only the
+packaged app has FastAPI/uvicorn and the staged static directory available.
+"""
+import ast
+import collections
+import io
+import json
+import os
+import pathlib
+import re
+import sys
+import tempfile
+import types
+import urllib.error
+import urllib.request
+
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
+ROOT = pathlib.Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+# paths/settings/jobs read VDT_DATA at import time. Point them at a throwaway
+# directory before importing those modules so CI never touches user data.
+_REGRESSION_TMP = tempfile.TemporaryDirectory(prefix='vdt-regression-')
+os.environ['VDT_DATA'] = _REGRESSION_TMP.name
+
+import pipeline as P  # noqa: E402
+
+PROVIDERS = ('anthropic', 'gemini', 'openai', 'deepseek', 'openrouter', 'custom')
+KEY_ENVS = {
+    'anthropic': 'ANTHROPIC_API_KEY', 'gemini': 'GEMINI_API_KEY',
+    'openai': 'OPENAI_API_KEY', 'deepseek': 'DEEPSEEK_API_KEY',
+    'openrouter': 'OPENROUTER_API_KEY', 'custom': 'CUSTOM_API_KEY',
+}
+MODEL_ENVS = {
+    'anthropic': 'CLAUDE_MODEL', 'gemini': 'GEMINI_MODEL',
+    'openai': 'OPENAI_MODEL', 'deepseek': 'DEEPSEEK_MODEL',
+    'openrouter': 'OPENROUTER_MODEL', 'custom': 'CUSTOM_MODEL',
+}
+DEFAULT_MODELS = {
+    'anthropic': 'claude-sonnet-5-5', 'gemini': 'gemini-2.5-flash',
+    'openai': 'gpt-4o-mini', 'deepseek': 'deepseek-flash',
+    'openrouter': 'openai/gpt-4o-mini', 'custom': 'custom-model-test',
+}
+FAKE_KEY = 'sk-regression-SECRET-do-not-leak'
+
+
+class _Env:
+    """Restore environment exactly after a check, including deletions."""
+
+    def __init__(self, **values):
+        self.values = values
+        self.old = {}
+
+    def __enter__(self):
+        for key, value in self.values.items():
+            self.old[key] = os.environ.get(key)
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = str(value)
+        return self
+
+    def __exit__(self, *exc):
+        for key, value in self.old.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        return False
+
+
+class _Response:
+    def __init__(self, payload):
+        self.payload = json.dumps(payload).encode('utf-8')
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return self.payload
+
+
+def _provider_env(provider):
+    values = {'TRANSLATE_PROVIDER': provider, 'CUSTOM_BASE_URL': 'https://custom.example.test/v1'}
+    for name in PROVIDERS:
+        values[KEY_ENVS[name]] = FAKE_KEY
+        values[MODEL_ENVS[name]] = DEFAULT_MODELS[name]
+    return values
+
+
+def _mock_urlopen(calls, *, text='ok', status=None):
+    def fake(req, timeout=None):
+        body = json.loads(req.data.decode('utf-8')) if req.data else {}
+        headers = {k.lower(): v for k, v in req.header_items()}
+        calls.append({'url': req.full_url, 'method': req.get_method(),
+                      'headers': headers, 'body': body, 'timeout': timeout})
+        if status:
+            raise urllib.error.HTTPError(req.full_url, status, 'mock', {}, io.BytesIO(b'{}'))
+        if 'generativelanguage.googleapis.com' in req.full_url:
+            return _Response({'candidates': [{'content': {'parts': [{'text': text}]}}]})
+        return _Response({'choices': [{'message': {'content': text}}]})
+    return fake
+
+
+def _install_fake_anthropic(calls, *, text='ok', status=None):
+    module = types.ModuleType('anthropic')
+
+    class FakeError(Exception):
+        def __init__(self, code):
+            super().__init__(f'mock anthropic {code} {FAKE_KEY}')
+            self.status_code = code
+
+    class Messages:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            if status:
+                raise FakeError(status)
+            block = types.SimpleNamespace(type='text', text=text)
+            return types.SimpleNamespace(content=[block])
+
+    class Anthropic:
+        def __init__(self, *args, **kwargs):
+            self.messages = Messages()
+
+    module.Anthropic = Anthropic
+    old = sys.modules.get('anthropic')
+    sys.modules['anthropic'] = module
+    return old
+
+
+def _restore_anthropic(old):
+    if old is None:
+        sys.modules.pop('anthropic', None)
+    else:
+        sys.modules['anthropic'] = old
+
+
+def check_provider_generate_and_test_key_contract():
+    """Every provider: endpoint, auth header, model, payload and response."""
+    old_urlopen = urllib.request.urlopen
+    try:
+        for provider in PROVIDERS:
+            calls = []
+            old_anthropic = None
+            if provider == 'anthropic':
+                old_anthropic = _install_fake_anthropic(calls, text='ok')
+            else:
+                urllib.request.urlopen = _mock_urlopen(calls, text='ok')
+            try:
+                with _Env(**_provider_env(provider)):
+                    # Same call shape as POST /api/settings/test-key.
+                    assert P.provider_generate('Trả lời ngắn gọn.', 'ok', max_tokens=8) == 'ok'
+            finally:
+                if provider == 'anthropic':
+                    _restore_anthropic(old_anthropic)
+            assert len(calls) == 1, (provider, calls)
+            call = calls[0]
+            if provider == 'anthropic':
+                assert call['model'] == DEFAULT_MODELS[provider]
+                assert call['max_tokens'] == 8
+                assert call['messages'] == [{'role': 'user', 'content': 'ok'}]
+            elif provider == 'gemini':
+                assert call['url'].endswith('/models/gemini-2.5-flash:generateContent'), call
+                assert call['headers'].get('x-goog-api-key') == FAKE_KEY
+                assert FAKE_KEY not in call['url'], 'Gemini key must not be in URL/logs'
+                assert call['body']['generationConfig']['maxOutputTokens'] == 8
+            else:
+                expected_base = {
+                    'openai': 'https://api.openai.com/v1',
+                    'deepseek': 'https://api.deepseek.com/v1',
+                    'openrouter': 'https://openrouter.ai/api/v1',
+                    'custom': 'https://custom.example.test/v1',
+                }[provider]
+                assert call['url'] == expected_base + '/chat/completions', call
+                assert call['headers'].get('authorization') == 'Bearer ' + FAKE_KEY
+                assert call['body']['model'] == DEFAULT_MODELS[provider], call
+                assert call['body']['max_tokens'] == 8
+                assert call['body']['messages'][-1] == {'role': 'user', 'content': 'ok'}
+    finally:
+        urllib.request.urlopen = old_urlopen
+
+
+def check_provider_translation_all_providers():
+    """Translation integration, not just test-key, for all six providers."""
+    translated = json.dumps([{'i': 0, 't': 'Xin chào'}, {'i': 1, 't': 'Tạm biệt'}],
+                            ensure_ascii=False)
+    segs = [{'start': 0.0, 'end': 1.0, 'text': 'Hello'},
+            {'start': 1.0, 'end': 2.0, 'text': 'Goodbye'}]
+    old_urlopen = urllib.request.urlopen
+    try:
+        for provider in PROVIDERS:
+            calls = []
+            old_anthropic = None
+            if provider == 'anthropic':
+                old_anthropic = _install_fake_anthropic(calls, text=translated)
+            else:
+                urllib.request.urlopen = _mock_urlopen(calls, text=translated)
+            try:
+                with _Env(**_provider_env(provider)):
+                    out = P.translate(segs, 'vi', lambda _msg: None)
+            finally:
+                if provider == 'anthropic':
+                    _restore_anthropic(old_anthropic)
+            assert [x['text'] for x in out] == ['Xin chào', 'Tạm biệt'], (provider, out)
+            assert calls, provider
+    finally:
+        urllib.request.urlopen = old_urlopen
+
+
+def check_provider_errors_are_vietnamese_and_secret_free():
+    expected = {
+        400: 'từ chối yêu cầu', 401: 'không đúng hoặc đã bị thu hồi',
+        402: 'không đủ số dư', 403: 'không có quyền dùng mô hình',
+        404: 'Không tìm thấy mô hình', 429: 'giới hạn tần suất',
+        500: 'HTTP 500',
+    }
+    old_urlopen = urllib.request.urlopen
+    try:
+        for provider in PROVIDERS:
+            for status, needle in expected.items():
+                calls = []
+                old_anthropic = None
+                if provider == 'anthropic':
+                    old_anthropic = _install_fake_anthropic(calls, status=status)
+                else:
+                    urllib.request.urlopen = _mock_urlopen(calls, status=status)
+                try:
+                    with _Env(**_provider_env(provider)):
+                        try:
+                            P.provider_generate('system', 'ok', max_tokens=8)
+                        except RuntimeError as exc:
+                            message = str(exc)
+                        else:
+                            raise AssertionError(f'{provider} HTTP {status} did not fail')
+                finally:
+                    if provider == 'anthropic':
+                        _restore_anthropic(old_anthropic)
+                assert needle in message, (provider, status, message)
+                assert FAKE_KEY not in message, (provider, status, message)
+                assert '[object Object]' not in message
+            # Missing key must be a clear settings instruction, never a network call.
+            values = _provider_env(provider)
+            values[KEY_ENVS[provider]] = ''
+            calls = []
+            urllib.request.urlopen = _mock_urlopen(calls)
+            old_anthropic = _install_fake_anthropic(calls) if provider == 'anthropic' else None
+            try:
+                with _Env(**values):
+                    try:
+                        P.provider_generate('system', 'ok', max_tokens=8)
+                    except RuntimeError as exc:
+                        assert 'Chưa nhập khóa API' in str(exc), (provider, exc)
+                    else:
+                        raise AssertionError(f'{provider} missing key did not fail')
+            finally:
+                if provider == 'anthropic':
+                    _restore_anthropic(old_anthropic)
+            assert not calls, (provider, calls)
+    finally:
+        urllib.request.urlopen = old_urlopen
+
+
+def check_settings_migration_and_secret_hints():
+    import paths
+    import settings
+
+    assert pathlib.Path(paths.DATA_DIR).resolve() == pathlib.Path(_REGRESSION_TMP.name).resolve()
+    old_file, old_cfg = settings.FILE, dict(settings._cfg)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            settings.FILE = pathlib.Path(td) / 'config.json'
+            settings.FILE.write_text(json.dumps({
+                'provider': 'not-a-provider',
+                'api_key': 'AIza-regression-key',
+                'claude_model': 'gemini-2.5-flash',
+                'deepseek_model': 'deepseek-chat',
+                'voice_gender': 'male',
+                'cookie_source': 'coccoc',
+                'cookie_profile': '../secret',
+                'whisper_model': 'small',
+            }), encoding='utf-8')
+            settings._cfg = {}
+            settings.load()
+            cfg = settings.get()
+            assert cfg['provider'] == 'anthropic'  # invalid provider is repaired
+            assert cfg['gemini_api_key'] == 'AIza-regression-key'
+            assert cfg['claude_model'] == settings.DEFAULTS['claude_model']
+            assert cfg['deepseek_model'] == 'deepseek-flash'
+            assert cfg['voice_gender'] == 'male'
+            assert cfg['cookie_source'] == 'coccoc'
+            assert cfg['cookie_profile'] == 'Default'
+            assert os.environ['GEMINI_API_KEY'] == 'AIza-regression-key'
+            assert os.environ['DEEPSEEK_MODEL'] == 'deepseek-flash'
+
+            # Saving one provider must not erase another provider's key/model.
+            settings.save(provider='deepseek', deepseek_api_key='sk-deepseek-test',
+                          deepseek_model='deepseek-flash', cookie_source='file')
+            cfg = settings.get()
+            assert cfg['provider'] == 'deepseek'
+            assert cfg['gemini_api_key'] == 'AIza-regression-key'
+            assert cfg['deepseek_api_key'] == 'sk-deepseek-test'
+            assert os.environ['TRANSLATE_PROVIDER'] == 'deepseek'
+            saved = json.loads(settings.FILE.read_text(encoding='utf-8'))
+            assert saved['deepseek_model'] == 'deepseek-flash'
+
+            # Legacy reasoner name migrates too; corrupt config falls back safely.
+            settings.FILE.write_text(json.dumps({'deepseek_model': 'deepseek-reasoner'}),
+                                     encoding='utf-8')
+            settings.load()
+            assert settings.get()['deepseek_model'] == 'deepseek-flash'
+            settings.FILE.write_text('{broken json', encoding='utf-8')
+            settings.load()
+            assert settings.get()['provider'] == settings.DEFAULTS['provider']
+    finally:
+        settings.FILE, settings._cfg = old_file, old_cfg
+        settings.apply_env()
+
+
+def check_douyin_and_cookie_regressions():
+    # Detailed URL/cookie cases also run in pipeline.run_unit_checks(); these
+    # guard the exact user-reported shapes and secret-free diagnostics.
+    assert P.normalize_video_url(
+        'Chia sẻ https://www.douyin.com/jingxuan?modal_id=7718335696570954411 nhé'
+    ) == 'https://www.douyin.com/video/7718335696570954411'
+    assert P.normalize_video_url(
+        'https://www.douyin.com/video/123456789?previous_page=app_code_link'
+    ) == 'https://www.douyin.com/video/123456789'
+    assert P._cookie_opts('coccoc', profile='../secret')['cookiesfrombrowser'][1].endswith('Default')
+    result = P.test_cookie_source('none')
+    assert result['ok'] is False and result['category'] == 'no_douyin_cookies'
+    assert 'SECRET' not in json.dumps(result)
+    for raw, category in (
+        ('Fresh cookies needed', 'cookie_rejected'),
+        ('database is locked', 'browser_db_locked'),
+        ('Failed to decrypt with DPAPI', 'dpapi_decrypt_failed'),
+        ('session expired', 'cookie_expired'),
+        ('not available in your country', 'region_blocked'),
+    ):
+        assert P.classify_cookie_error(raw) == category
+        assert raw not in P.cookie_error_message(category, 'coccoc')
+
+
+def check_voice_ocr_aspect_subtitle_regressions():
+    # Full historical regressions are in run_unit_checks; keep explicit
+    # high-value assertions here so failures name the broken user feature.
+    assert P._voice_candidates('ro', 'male') == ['ro-RO-EmilNeural']
+    assert P._voice_candidates('ro', 'female') == ['ro-RO-AlinaNeural']
+    assert P._gtts_marker('ro', 'male') == 'gtts-ro-male-pitch'
+    for lang in P.VOICES:
+        for gender in ('female', 'male'):
+            for profile in P.VOICE_PROFILES:
+                candidates = P._voice_candidates(lang, gender, profile=profile)
+                assert candidates
+                assert all(P._voice_gender(lang, voice) == gender for voice in candidates)
+                assert all(voice.startswith(P.VOICE_LOCALES[lang] + '-') for voice in candidates)
+
+    assert P._sanitize_ocr_box((0, 1, .05, .38, .90, .09), score=.97,
+                               text='wide band', sensitivity=50) is None
+    assert P._sanitize_ocr_box((0, 1, .20, .72, .60, .045), score=.70,
+                               text='Original Untertitel', sensitivity=50) is not None
+    chain = P._blurred_cover_chain(
+        'vsrc', 'v0', [(0, 2, .2, .8, .6, .05)],
+        P.normalize_render_options({'cover_strength': 100}), (1280, 720),
+        tag='regression', ocr=True)
+    assert 'geq=' not in chain and 'alphamerge' in chain
+
+    assert P.normalize_render_options({})['aspect_mode'] == 'blur_pad'
+    assert P.aspect_output_size((1920, 1080), {'aspect_ratio': '9:16'}) == (1080, 1920)
+    square = P.aspect_output_size((576, 1024), {'aspect_ratio': '1:1'})
+    assert square[0] == square[1] and square[0] % 2 == 0 and square[0] <= 1920
+    style = P.subtitle_style({'sub_size': 16, 'sub_bold': True, 'sub_italic': True},
+                             (960, 960))
+    for needle in ('PlayResX=960', 'MarginL=38', 'MarginR=38', 'WrapStyle=0',
+                   'Bold=-1', 'Italic=-1'):
+        assert needle in style, needle
+    assert P.run_unit_checks()
+
+
+def check_queue_store_regressions():
+    import jobs
+
+    store = jobs.Store()
+    jid = store.create('https://example.test/video', 'https://example.test/video',
+                       {'langs': ['ro']})
+    job = store.get(jid)
+    assert job['status'] == 'queued'
+    assert job['steps'] == ['download', 'transcribe', 'translate', 'dub', 'render']
+    store.set_paused(jid, True)
+    assert store.get(jid)['paused'] is True
+    store.set_paused(jid, False)
+    assert store.get(jid)['paused'] is False
+    store.request_cancel(jid)
+    assert store.get(jid)['status'] == 'cancelled'
+    store.retry(jid)
+    job = store.get(jid)
+    assert job['status'] == 'queued' and job['progress'] == 0 and job['error'] is None
+    store.delete(jid)
+    assert store.get(jid) is None
+
+
+def _routes_from_main():
+    tree = ast.parse((ROOT / 'main.py').read_text(encoding='utf-8'), filename='main.py')
+    routes = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for decorator in node.decorator_list:
+            if not isinstance(decorator, ast.Call) or not decorator.args:
+                continue
+            func = decorator.func
+            if (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
+                    and func.value.id == 'app' and func.attr in ('get', 'post', 'delete', 'put', 'patch')):
+                path = decorator.args[0]
+                if isinstance(path, ast.Constant) and isinstance(path.value, str):
+                    routes.add((func.attr.upper(), path.value))
+    return routes
+
+
+def check_ui_ids_handlers_and_api_contract():
+    html = (ROOT / 'index.html').read_text(encoding='utf-8')
+    js = (ROOT / 'app.js').read_text(encoding='utf-8')
+    ids = re.findall(r'\bid="([^"]+)"', html)
+    duplicates = [name for name, count in collections.Counter(ids).items() if count > 1]
+    assert not duplicates, f'duplicate HTML ids: {duplicates}'
+    refs = set(re.findall(r"\$\('#([A-Za-z0-9_-]+)'\)", js))
+    dynamic_ids = {'videoPreview'}  # created by the file-preview handler
+    missing = sorted(refs - set(ids) - dynamic_ids)
+    assert not missing, f'app.js references missing HTML ids: {missing}'
+
+    # Provider fields are addressed dynamically as $('#' + k + 'ApiKey'), etc.
+    for provider in ('gemini', 'openai', 'deepseek', 'openrouter', 'custom'):
+        for suffix in ('ApiKey', 'KeyState', 'Model'):
+            assert provider + suffix in ids, provider + suffix
+    for required in ('provider', 'testKey', 'testMsg', 'cookieSource', 'cookieProfile',
+                     'testCookies', 'jobs', 'activityLog', 'topupBody', 'queuePills',
+                     'aspectRatio', 'aspectMode', 'subFont', 'subBold', 'subItalic',
+                     'coverMode', 'coverPreview', 'ocrPreviewBtn'):
+        assert required in ids, required
+
+    # Every queue action rendered by JS must have a delegated handler branch.
+    rendered_actions = {'settings', 'open', 'reveal', 'retry', 'pause', 'resume', 'cancel', 'del'}
+    for action in rendered_actions:
+        assert f"data-act=\"{action}\"" in js or f"'{action}'" in js, action
+        assert (f"b.dataset.act === '{action}'" in js
+                or "['pause','resume','cancel'].includes(b.dataset.act)" in js), action
+
+    routes = _routes_from_main()
+    required_routes = {
+        ('GET', '/api/config'), ('GET', '/api/settings'), ('POST', '/api/settings'),
+        ('POST', '/api/settings/test-key'), ('GET', '/api/fonts'),
+        ('POST', '/api/voice-gender'), ('POST', '/api/cookies'),
+        ('POST', '/api/cookies/test'), ('POST', '/api/music'),
+        ('POST', '/api/voice-preview'), ('POST', '/api/ocr-preview'),
+        ('GET', '/api/jobs'), ('POST', '/api/jobs'), ('POST', '/api/upload'),
+        ('POST', '/api/jobs/{jid}/retry'), ('POST', '/api/jobs/{jid}/pause'),
+        ('POST', '/api/jobs/{jid}/resume'), ('POST', '/api/jobs/{jid}/cancel'),
+        ('GET', '/api/jobs/{jid}/thumbnail'), ('DELETE', '/api/jobs/{jid}'),
+        ('POST', '/api/open'),
+    }
+    assert required_routes <= routes, sorted(required_routes - routes)
+
+    # Literal frontend API calls must correspond to a backend route. Dynamic
+    # job-action URLs are covered by required_routes above.
+    literal_calls = set(re.findall(r"api\('(/api/[^']+)'", js))
+    route_paths = {path for _method, path in routes}
+    assert literal_calls <= route_paths, sorted(literal_calls - route_paths)
+    assert "await saveSettings();\n    const r = await api('/api/settings/test-key'" in js, \
+        'test-key must save the currently selected provider/key/model first'
+    assert '[object Object]' not in js
+    main_src = (ROOT / 'main.py').read_text(encoding='utf-8')
+    for needle in ('_cookie_profile_default', '_provider_default', '_whisper_default',
+                   '_cookie_source_default', '_model_not_empty', 'max_tokens=64'):
+        assert needle in main_src, f'empty-settings test-key guard lost: {needle}'
+    assert "cookie_profile: $('#cookieProfile').value || 'Default'" in js
+
+
+def check_packaged_smoke_contract():
+    desktop = (ROOT / 'desktop.py').read_text(encoding='utf-8')
+    for needle in ('def selftest():', 'endpoint smoke', '/api/config',
+                   '/api/settings', '/api/jobs', '/api/fonts',
+                   '/api/cookies/test', 'SELFTEST'):
+        assert needle in desktop, f'packaged selftest lost: {needle}'
+    spec = (ROOT / 'VideoDubTool.spec').read_text(encoding='utf-8')
+    for needle in ("'vdt_app.pipeline'", 'missing in PYZ', 'cudart64_12.dll'):
+        assert needle in spec, f'packaging guard lost: {needle}'
+
+
+CHECKS = (
+    ('provider test-key contract (6 providers)', check_provider_generate_and_test_key_contract),
+    ('provider translation integration (6 providers)', check_provider_translation_all_providers),
+    ('provider errors 400/401/402/403/404/429/500 + missing key',
+     check_provider_errors_are_vietnamese_and_secret_free),
+    ('settings migration + provider key preservation', check_settings_migration_and_secret_hints),
+    ('Douyin URL + cookie diagnostics', check_douyin_and_cookie_regressions),
+    ('voice gender + OCR + aspect + subtitle', check_voice_ocr_aspect_subtitle_regressions),
+    ('queue store pause/resume/cancel/retry/delete', check_queue_store_regressions),
+    ('queue/settings UI ids, handlers and API contract', check_ui_ids_handlers_and_api_contract),
+    ('packaged app endpoint smoke contract', check_packaged_smoke_contract),
+)
+
+
+def run_regression_checks():
+    passed = []
+    for name, fn in CHECKS:
+        fn()
+        passed.append(name)
+        print(f'PASS regression: {name}')
+    return f'{len(passed)}/{len(CHECKS)} regression groups passed'
+
+
+if __name__ == '__main__':
+    print(run_regression_checks())

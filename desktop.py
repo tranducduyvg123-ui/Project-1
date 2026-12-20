@@ -134,8 +134,66 @@ def selftest():
         P.render(d, 's.mp4', None, 's.srt', 'o.mp4')
         return f"{(d / 'o.mp4').stat().st_size} byte"
     check('catalog giọng đúng ngôn ngữ + nhạc/phụ đề/che chữ', P.run_unit_checks)
+    def endpoint_smoke():
+        """Start the real packaged server and exercise safe endpoints.
+
+        Only GETs and validation/no-op POSTs are used: selftest must never
+        spend API quota, change the user's provider/key, or start a job.
+        """
+        import json as _json
+        import urllib.error
+        import urllib.request
+        server, port = start_server()
+        base = f'http://127.0.0.1:{port}'
+        def request(path, body=None):
+            data = None if body is None else _json.dumps(body).encode('utf-8')
+            req = urllib.request.Request(
+                base + path, data=data,
+                method='GET' if body is None else 'POST',
+                headers={'Content-Type': 'application/json'})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    raw = resp.read().decode('utf-8', 'replace')
+                    return resp.status, (_json.loads(raw) if raw[:1] in '[{' else raw)
+            except urllib.error.HTTPError as exc:
+                raw = exc.read().decode('utf-8', 'replace')
+                try:
+                    return exc.code, _json.loads(raw)
+                except Exception:
+                    return exc.code, raw
+        try:
+            status, html = request('/')
+            assert status == 200 and 'Video Dub Tool' in html and 'id="testKey"' in html
+            status, config = request('/api/config')
+            assert status == 200 and config['provider'] and config['langs']
+            status, settings_body = request('/api/settings')
+            assert status == 200 and 'deepseek_model' in settings_body
+            assert 'api_key' not in settings_body and 'gemini_api_key' not in settings_body
+            status, jobs_body = request('/api/jobs')
+            assert status == 200 and isinstance(jobs_body, list)
+            status, fonts_body = request('/api/fonts')
+            assert status == 200 and fonts_body['fonts']
+            status, cookie_body = request('/api/cookies/test', {'source': 'none', 'profile': 'Default'})
+            assert status == 200 and cookie_body['category'] == 'no_douyin_cookies'
+            status, invalid = request('/api/voice-gender', {'gender': 'invalid'})
+            assert status == 422 and '[object Object]' not in _json.dumps(invalid)
+            return 'GET /,/api/config,/api/settings,/api/jobs,/api/fonts + safe POSTs'
+        finally:
+            server.should_exit = True
+    check('endpoint smoke (máy chủ đóng gói thật)', endpoint_smoke)
     def options_validation():
-        Options = importlib.import_module(_PKG + '.main').Options
+        main_mod = importlib.import_module(_PKG + '.main')
+        Options = main_mod.Options
+        # Empty unrelated Settings fields must not block test-key for any
+        # provider (the 2026-12-20 [object Object] regression).
+        repaired = main_mod.SettingsIn(provider='', whisper_model='',
+            cookie_source='', cookie_profile='', claude_model='', gemini_model='',
+            openai_model='', deepseek_model='deepseek-chat', openrouter_model='')
+        assert repaired.provider == 'anthropic'
+        assert repaired.whisper_model == 'large-v3-turbo'
+        assert repaired.cookie_source == 'none' and repaired.cookie_profile == 'Default'
+        assert repaired.deepseek_model == 'deepseek-flash'
+        assert repaired.gemini_model == 'gemini-2.5-flash'
         Options(voice_profile='cinematic', voice_rate=10)
         for bad in ({'voice_profile':'bad'}, {'voice_rate':999}, {'music_volume':2}, {'cover_mode':'bad'}):
             try: Options(**bad)

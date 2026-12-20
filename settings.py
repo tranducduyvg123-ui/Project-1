@@ -2,7 +2,10 @@
 import json, os
 from pathlib import Path
 
-from . import paths
+try:
+    from . import paths
+except ImportError:  # flat-root regression/source run
+    import paths
 
 FILE = paths.DATA_DIR / 'config.json'
 WHISPER_MODELS = ['large-v3-turbo', 'distil-large-v3', 'tiny', 'base', 'small', 'medium', 'large-v3']

@@ -7,8 +7,12 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from . import __version__, paths, settings  # noqa: F401  (paths phải nạp trước các thư viện nặng)
-from . import jobs, pipeline as P
+try:
+    from . import __version__, paths, settings  # noqa: F401
+    from . import jobs, pipeline as P
+except ImportError:  # flat-root regression/source run
+    __version__ = 'dev'
+    import paths, settings, jobs, pipeline as P
 import json
 
 app = FastAPI(title='Video Dub Tool')
@@ -295,12 +299,12 @@ def test_key():
         P.provider_generate('Trả lời ngắn gọn.', 'ok', max_tokens=64)
         return {'ok': True, 'message': f'Khóa {provider} hoạt động tốt.'}
     except Exception as e:
-        name = type(e).__name__
-        if 'Authentication' in name or 'PermissionDenied' in name:
-            return {'ok': False, 'message': f'Khóa {provider} không đúng hoặc không có quyền.'}
-        if 'NotFound' in name:
-            return {'ok': False, 'message': f'Không tìm thấy mô hình {provider}. Kiểm tra lại tên mô hình.'}
-        return {'ok': False, 'message': str(e)[:220]}
+        # provider_generate maps provider errors to safe Vietnamese messages
+        # without keys; never echo raw SDK/HTTP bodies to the UI.
+        msg = str(e).strip()[:220]
+        if not msg or '[object Object]' in msg:
+            msg = f'Không kiểm tra được khóa {provider}. Thử lại sau.'
+        return {'ok': False, 'message': msg}
 
 
 MUSIC_EXTS = ('.mp3', '.wav', '.m4a', '.ogg', '.flac')
