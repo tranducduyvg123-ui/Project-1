@@ -66,6 +66,9 @@ class Options(BaseModel):
     cover_strength: int = Field(60, ge=0, le=100)
     cover_sensitivity: int = Field(50, ge=0, le=100)
     cover_padding: int = Field(100, ge=0, le=200)
+    ocr_include_regions: list = Field(default_factory=list)
+    ocr_exclude_regions: list = Field(default_factory=list)
+    ocr_diagnostics: bool = False
     # Nhạc nền (mặc định tắt = hành vi cũ)
     music_enabled: bool = False
     music_id: Optional[str] = Field(None, pattern=r'^[a-f0-9]{16}$')
@@ -453,6 +456,7 @@ def _run_ocr_scan(scan_id):
         if not entry:
             return
         source, options, timeout = entry['source'], entry['options'], entry['timeout']
+        cancel_event = entry.setdefault('cancel_event', threading.Event())
     labels = dict(P.OCR_SCAN_STAGES)
 
     def progress(stage, percent, message):
@@ -464,7 +468,8 @@ def _run_ocr_scan(scan_id):
     try:
         result = P.ocr_scan_video(source, _ocr_scan_dir(scan_id), options,
                                   progress=progress,
-                                  timeout=timeout or None)
+                                  timeout=timeout or None,
+                                  cancel_event=cancel_event)
         with _OCR_SCANS_LOCK:
             entry = _OCR_SCANS.get(scan_id)
             if entry:
@@ -475,12 +480,14 @@ def _run_ocr_scan(scan_id):
         with _OCR_SCANS_LOCK:
             entry = _OCR_SCANS.get(scan_id)
             if entry:
-                entry.update(status='error', result=None,
+                cancelled = cancel_event.is_set()
+                entry.update(status='cancelled' if cancelled else 'error', result=None,
                              error=str(exc)[:300] or 'Quét OCR thất bại. Hãy bấm Quét lại.',
-                             message='Quét OCR chưa xong.')
+                             message='Quét OCR đã bị hủy.' if cancelled else 'Quét OCR chưa xong.')
 
 
 def _start_ocr_scan(entry):
+    entry['cancel_event'] = threading.Event()
     entry.update(status='running', stage='initializing',
                  stage_label='Initializing', percent=0,
                  message='Đang khởi tạo quét OCR…', error='', result=None)
@@ -555,6 +562,18 @@ def retry_ocr_scan(scan_id: str):
             raise HTTPException(409, 'Đang quét OCR, hãy chờ xong rồi quét lại.')
         entry['attempt'] = int(entry.get('attempt') or 1) + 1
     _start_ocr_scan(entry)
+    return _ocr_scan_snapshot(entry)
+
+
+@app.post('/api/ocr-scan/{scan_id}/cancel')
+def cancel_ocr_scan(scan_id: str):
+    with _OCR_SCANS_LOCK:
+        entry = _OCR_SCANS.get(scan_id)
+        if not entry:
+            raise HTTPException(404, 'Không tìm thấy phiên quét OCR.')
+        if entry.get('status') == 'running':
+            entry.setdefault('cancel_event', threading.Event()).set()
+            entry.update(message='Đang hủy quét OCR…')
     return _ocr_scan_snapshot(entry)
 
 

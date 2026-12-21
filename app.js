@@ -646,8 +646,12 @@ function renderOcrBoxes(boxes, actual=false) {
     const el = document.createElement('span'); el.className = 'bbox';
     el.style.left = (b.x * 100) + '%'; el.style.top = (b.y * 100) + '%';
     el.style.width = (b.w * 100) + '%'; el.style.height = (b.h * 100) + '%';
-    el.textContent = (b.warning ? '⚠ ' : '') + (actual ? 'OCR ' : 'Mẫu OCR ') + Math.round((b.score || 0) * 100) + '%';
+    const score = Number.isFinite(b.score) ? ' ' + Math.round(b.score * 100) + '%' : '';
+    el.textContent = (b.warning || b.review ? '⚠ ' : '') +
+      (actual ? 'OCR' : 'Mẫu OCR') + score +
+      (b.review ? ' · xem lại' : '');
     if (b.warning) el.title = 'Vùng che rất rộng — kiểm tra có che mặt/thân người không.';
+    else if (b.review) el.title = 'Vùng chữ chưa đủ bằng chứng theo dõi; hãy xem lại trong Before/After.';
     return el;
   }));
 }
@@ -688,7 +692,7 @@ async function previewOcrBoxes() {
 $('#ocrPreviewBtn')?.addEventListener('click', previewOcrBoxes);
 
 // ---- OCR Auto Scan & Smart Cover: one button, background scan ----
-const OCR_SCAN_STAGE_ORDER = ['initializing', 'extracting', 'detecting', 'masks', 'preview_ready'];
+const OCR_SCAN_STAGE_ORDER = ['initializing', 'extracting', 'detecting', 'validating', 'tracking', 'masks', 'generating_preview', 'preview_ready'];
 let ocrScanId = null, ocrScanTimer = null;
 function renderOcrScanState(scan) {
   const box = $('#ocrScanStatus'), msg = $('#ocrScanMsg');
@@ -716,18 +720,19 @@ function renderOcrScanResults(scan) {
   wrap.innerHTML =
     `<p class="small"><strong>Preview Ready:</strong> ${esc(scan.name || '')} · ` +
     `${r.metadata ? `${r.metadata.width}×${r.metadata.height} · ${Math.round(r.metadata.duration)} giây · ` : ''}` +
-    `${(r.boxes || []).length} vùng chữ được theo dõi trên ${r.frames_sampled || 0} khung mẫu.` +
+    `${(r.boxes || []).length} vùng chữ được theo dõi trên ${r.frames_sampled || 0} khung mẫu` +
+    `${r.diagnostics && r.diagnostics.review_boxes ? ` · ${r.diagnostics.review_boxes} vùng cần xem lại` : ''}.` +
     (warnings.length ? ` ⚠ ${esc(warnings.join(' '))}` : '') + `</p>` +
     (previews.length ? previews.map(p =>
       `<div class="ocr-beforeafter">
          <figure><img src="${esc(p.before_url)}" alt="Khung gốc tại ${p.t} giây"><figcaption>Original · ${p.t}s</figcaption></figure>
-         <figure><img src="${esc(p.after_url)}" alt="Smart Cover tại ${p.t} giây"><figcaption>Smart Cover · ${p.t}s · ${p.box_count} vùng chữ</figcaption></figure>
+         <figure><img src="${esc(p.after_url)}" alt="Smart Cover tại ${p.t} giây"><figcaption>Smart Cover · ${p.t}s · ${p.box_count} vùng chữ${p.review_count ? ` · ${p.review_count} cần xem lại` : ''}${p.preview_fallback ? ' · preview dự phòng' : ''}</figcaption></figure>
        </div>`).join('')
       : '<p class="small muted">Không thấy dòng chữ đủ tin cậy; app sẽ không che cả dải.</p>');
   const first = previews.find(p => (p.boxes || []).length);
   if (first) {
     $('#coverMode').value = 'ocr_bbox'; syncCoverCards();
-    renderOcrBoxes(first.boxes.map(b => ({...b, score: 1})), true);
+    renderOcrBoxes(first.boxes, true);
     updatePreview();
   }
 }

@@ -1,5 +1,5 @@
 """Các bước xử lý video: tải, nhận lời, dịch, lồng tiếng, render."""
-import asyncio, hashlib, json, os, random, re, subprocess, sys, time, wave
+import asyncio, hashlib, json, os, random, re, subprocess, sys, threading, time, wave
 from pathlib import Path
 
 # numpy imported lazily inside audio mixing (heavy dep; keeps module import light)
@@ -2322,6 +2322,10 @@ RENDER_DEFAULTS = {
     'cover_x': 0, 'cover_y': 82, 'cover_width': 100, 'cover_height': 15,
     'cover_opacity': 1.0, 'cover_blur': 20,
     'cover_strength': 60, 'cover_sensitivity': 50, 'cover_padding': 100,
+    # Explicit OCR eligibility overrides, normalized [x,y,w,h] regions.
+    # Empty defaults preserve the existing cover workflow exactly.
+    'ocr_include_regions': [], 'ocr_exclude_regions': [],
+    'ocr_diagnostics': False,
     'music_enabled': False, 'music_volume': 0.15, 'music_fade_in': 2.0,
     'music_fade_out': 3.0, 'music_ducking': True, 'music_file': '',
     'export_speed': 'balanced', 'export_encoder': 'auto',
@@ -2450,6 +2454,25 @@ def normalize_render_options(opts=None):
     o['cover_strength'] = _clamp(o['cover_strength'], 0, 100, 60)
     o['cover_sensitivity'] = _clamp(o['cover_sensitivity'], 0, 100, 50)
     o['cover_padding'] = _clamp(o.get('cover_padding', 100), 0, 200, 100)
+    def _ocr_regions(value):
+        regions = []
+        for item in value if isinstance(value, (list, tuple)) else []:
+            try:
+                x, y, w, h = [float(v) for v in item[:4]]
+            except Exception:
+                continue
+            x, y = max(0.0, min(1.0, x)), max(0.0, min(1.0, y))
+            w, h = max(0.0, min(1.0 - x, w)), max(0.0, min(1.0 - y, h))
+            if w > 0 and h > 0:
+                regions.append([round(x, 6), round(y, 6),
+                                round(w, 6), round(h, 6)])
+            if len(regions) >= 32:
+                break
+        return regions
+    o['ocr_include_regions'] = _ocr_regions(o.get('ocr_include_regions'))
+    o['ocr_exclude_regions'] = _ocr_regions(o.get('ocr_exclude_regions'))
+    o['ocr_diagnostics'] = bool(o.get('ocr_diagnostics')) or \
+        os.environ.get('VDT_OCR_DIAGNOSTICS') == '1'
     if o['cover_region'] == 'bottom':
         o['cover_x'], o['cover_y'], o['cover_width'], o['cover_height'] = 0, 82, 100, 18
     elif o['cover_region'] == 'top':
@@ -2691,6 +2714,64 @@ def _box_intervals(box):
     return _coalesce_intervals([(box[0], box[1])])
 
 
+def _ocr_box_metadata(box):
+    """Metadata attached to clustered boxes (index 7), if present.
+
+    Raw detections keep score/text/polygon/source at indexes 7..10; only a
+    dict at index 7 is clustered-track metadata.  Keeping this in the
+    existing tuple/list shape avoids a data-model rewrite and remains
+    JSON-cache compatible.
+    """
+    if len(box or []) > 7 and isinstance(box[7], dict):
+        return dict(box[7])
+    return {}
+
+
+def _region_overlap_fraction(box, region):
+    x0, y0 = max(float(box[2]), float(region[0])), max(float(box[3]), float(region[1]))
+    x1 = min(float(box[2]) + float(box[4]), float(region[0]) + float(region[2]))
+    y1 = min(float(box[3]) + float(box[5]), float(region[1]) + float(region[3]))
+    inter = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+    return inter / max(1e-12, float(box[4]) * float(box[5]))
+
+
+def _classify_ocr_region(box, observations=0, duration=0, options=None):
+    """Separate detection from removal eligibility.
+
+    The user selecting OCR cover is the explicit removal rule for target
+    and subtitle text.  Persistent corner overlays and weakly supported
+    mid-frame regions are flagged for preview review instead of being
+    silently treated as certain subtitles.  Explicit exclude regions win;
+    explicit include regions override heuristics.
+    """
+    o = normalize_render_options(options)
+    x, y, w, h = [float(v) for v in box[2:6]]
+    cy = y + h / 2
+    if any(_region_overlap_fraction(box, r) >= 0.5
+           for r in o['ocr_exclude_regions']):
+        return {'category': 'false_positive', 'eligible': False,
+                'review': False, 'reason': 'explicit_exclude_region'}
+    if any(_region_overlap_fraction(box, r) >= 0.5
+           for r in o['ocr_include_regions']):
+        return {'category': 'target_text', 'eligible': True,
+                'review': False, 'reason': 'explicit_include_region'}
+    span = sum(b - a for a, b in _box_intervals(box))
+    corner = (x < 0.08 or x + w > 0.92) and (y < 0.18 or y + h > 0.82)
+    persistent = observations >= 3 or (duration and span >= 0.5 * duration)
+    if corner and persistent and w <= 0.30 and h <= 0.08:
+        return {'category': 'ui_logo_watermark', 'eligible': True,
+                'review': True, 'reason': 'persistent_corner_overlay'}
+    if cy <= 0.22 or cy >= 0.62:
+        return {'category': 'subtitle_text', 'eligible': True,
+                'review': observations < 2,
+                'reason': 'caption_zone'}
+    if observations >= 2:
+        return {'category': 'target_text', 'eligible': True,
+                'review': False, 'reason': 'persistent_mid_frame'}
+    return {'category': 'uncertain', 'eligible': True,
+            'review': True, 'reason': 'weak_temporal_evidence'}
+
+
 def _sanitize_ocr_box(box, score=None, text=None, sensitivity=50, pad=True):
     """Return a text-like OCR box or None.
 
@@ -2754,7 +2835,11 @@ def _sanitize_ocr_box(box, score=None, text=None, sensitivity=50, pad=True):
     intervals = _box_intervals(box) if len(box) > 6 else _coalesce_intervals([(t0, t1)])
     if not intervals:
         intervals = ((max(0.0, t0), max(0.0, t1)),)
-    return [intervals[0][0], intervals[-1][1], x, y, w, h, intervals]
+    out = [intervals[0][0], intervals[-1][1], x, y, w, h, intervals]
+    metadata = _ocr_box_metadata(box)
+    if metadata:
+        out.append(metadata)
+    return out
 
 
 def _sanitize_ocr_boxes(segs, sensitivity=50):
@@ -2772,7 +2857,22 @@ def _box_union(a, b):
     x0, y0 = min(a[2], b[2]), min(a[3], b[3])
     x1 = max(a[2] + a[4], b[2] + b[4]); y1 = max(a[3] + a[5], b[3] + b[5])
     intervals = _coalesce_intervals(list(_box_intervals(a)) + list(_box_intervals(b)))
-    return [intervals[0][0], intervals[-1][1], x0, y0, x1 - x0, y1 - y0, intervals]
+    out = [intervals[0][0], intervals[-1][1], x0, y0, x1 - x0, y1 - y0, intervals]
+    ma, mb = _ocr_box_metadata(a), _ocr_box_metadata(b)
+    if ma or mb:
+        metadata = {**ma, **mb}
+        metadata['observations'] = int(ma.get('observations') or 0) + \
+            int(mb.get('observations') or 0)
+        metadata['score'] = max(float(ma.get('score') or 0),
+                                float(mb.get('score') or 0))
+        metadata['source_regions'] = sorted(set(
+            list(ma.get('source_regions') or []) +
+            list(mb.get('source_regions') or [])))
+        metadata['review'] = bool(ma.get('review') or mb.get('review'))
+        # A union no longer has one exact source polygon.
+        metadata.pop('polygon', None)
+        out.append(metadata)
+    return out
 
 
 def _box_iou(a, b):
@@ -2972,8 +3072,50 @@ def _make_ocr_engine(intra_threads=0):
     return RapidOCR()
 
 
+_OCR_PREVIEW_ENGINE = None
+_OCR_PREVIEW_LOCK = threading.Lock()
+
+
+def _onnx_provider_diagnostics(engine=None):
+    """Actual provider evidence, without assuming CUDA is active.
+
+    RapidOCR owns its sessions and the bundled constructor exposes no
+    provider argument in the versions this app supports, so report that
+    honestly unless a session object can be probed.  LaMa is created by
+    this module with an explicit CPU provider.
+    """
+    providers = []
+    seen = set()
+    stack = [engine] if engine is not None else []
+    while stack and len(seen) < 40:
+        obj = stack.pop()
+        if id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        get_providers = getattr(obj, 'get_providers', None)
+        if callable(get_providers):
+            try:
+                providers.extend(str(p) for p in get_providers())
+            except Exception:
+                pass
+        for value in vars(obj).values() if hasattr(obj, '__dict__') else []:
+            if hasattr(value, 'get_providers') or hasattr(value, '__dict__'):
+                stack.append(value)
+    available = []
+    try:
+        import onnxruntime as ort
+        available = [str(p) for p in ort.get_available_providers()]
+    except Exception:
+        pass
+    return {
+        'rapidocr': sorted(set(providers)) or ['package_default_unprobed'],
+        'lama': ['CPUExecutionProvider'],
+        'onnxruntime_available': available,
+    }
+
+
 def _ocr_detections_from_result(result, frame_w, frame_h, sensitivity=50,
-                                t0=0.0, t1=0.0):
+                                t0=0.0, t1=0.0, source_region='full_frame'):
     out = []
     for item in result or []:
         try:
@@ -2988,7 +3130,10 @@ def _ocr_detections_from_result(result, frame_w, frame_h, sensitivity=50,
         box = _ocr_detection_box(points, frame_w, frame_h, score, text,
                                  sensitivity=sensitivity, t0=t0, t1=t1)
         if box:
-            out.append(box + [score, str(text or '')])
+            polygon = [[round(max(0.0, min(1.0, float(p[0]) / frame_w)), 6),
+                        round(max(0.0, min(1.0, float(p[1]) / frame_h)), 6)]
+                       for p in points]
+            out.append(box + [score, str(text or ''), polygon, source_region])
     return out
 
 
@@ -3007,16 +3152,30 @@ OCR_ENGINES = {
 
 
 def _dedupe_detections(dets, iou_min=0.6):
+    """IoU/containment dedupe without merging adjacent distinct lines.
+
+    Detector-only scores are identical, so provenance breaks ties: a
+    full-frame detection wins over an upscaled-zone duplicate.  A smaller
+    box almost entirely inside a larger same-line box is also a duplicate
+    even when IoU is below the threshold.
+    """
+    def rank(det):
+        source = det[10] if len(det) > 10 else 'full_frame'
+        return (-float(det[7]), 0 if source == 'full_frame' else 1,
+                -float(det[4]) * float(det[5]))
     kept = []
-    for det in sorted(dets or [], key=lambda d: -float(d[7])):
+    for det in sorted(dets or [], key=rank):
         dup = False
         for other in kept:
             if abs(float(det[0]) - float(other[0])) > 0.01:
                 continue
             ix = max(0.0, min(det[2] + det[4], other[2] + other[4]) - max(det[2], other[2]))
             iy = max(0.0, min(det[3] + det[5], other[3] + other[5]) - max(det[3], other[3]))
-            union = det[4] * det[5] + other[4] * other[5] - ix * iy
-            if union > 0 and ix * iy / union >= iou_min:
+            inter = ix * iy
+            union = det[4] * det[5] + other[4] * other[5] - inter
+            containment = inter / max(1e-12, min(det[4] * det[5],
+                                                 other[4] * other[5]))
+            if union > 0 and (inter / union >= iou_min or containment >= 0.88):
                 dup = True; break
         if not dup:
             kept.append(det)
@@ -3064,7 +3223,11 @@ def _rapidocr_detect_frame(engine, frame, sensitivity=50, t0=0.0, t1=0.0,
                 except Exception:
                     continue
                 if box:
-                    dets.append(box + [score, str(text or '')])
+                    polygon = [[round(max(0.0, min(1.0, p[0] / fw)), 6),
+                                round(max(0.0, min(1.0, p[1] / fh)), 6)]
+                               for p in pts]
+                    dets.append(box + [score, str(text or ''), polygon,
+                                       f'{zone}_zone'])
     except Exception:
         pass  # zone pass is best-effort; full-frame result already collected
     return _dedupe_detections(dets)
@@ -3078,7 +3241,8 @@ def _ocr_confidence_stats(raw, frame_count):
             'frame_coverage': frames_hit / max(1, frame_count)}
 
 
-def _cluster_ocr_detections(raw, interval, duration, max_boxes=None, scene_cuts=()):
+def _cluster_ocr_detections(raw, interval, duration, max_boxes=None,
+                            scene_cuts=(), options=None):
     """Keep persistent text, but one exact-width box per line/time segment.
 
     Lines at the same baseline with uneven lengths must not collapse into a
@@ -3095,11 +3259,19 @@ def _cluster_ocr_detections(raw, interval, duration, max_boxes=None, scene_cuts=
         lo = int(pos)
         hi = min(lo + 1, len(vals) - 1)
         return vals[lo] + (vals[hi] - vals[lo]) * (pos - lo)
-    # Stage 1: group by baseline (y/height), regardless of line length.
+    cuts_all = sorted(float(c) for c in (scene_cuts or ())
+                      if 0 < float(c) < (duration or 1e18))
+    def scene_id(det):
+        return sum(float(det[0]) >= cut for cut in cuts_all)
+    # Stage 1: group by baseline (y/height) within one scene.  Pooling
+    # evidence across a cut made identical geometry in unrelated scenes
+    # confirm each other and could carry a stale mask over the transition.
     baselines = []
     for det in sorted(raw or [], key=lambda d: (d[0], d[3], d[2])):
         best = None
         for group in baselines:
+            if group['scene_id'] != scene_id(det):
+                continue
             rep = group['rep']
             v_overlap = min(det[3] + det[5], rep[3] + rep[5]) - max(det[3], rep[3])
             if (v_overlap >= 0.55 * min(det[5], rep[5])
@@ -3108,7 +3280,8 @@ def _cluster_ocr_detections(raw, interval, duration, max_boxes=None, scene_cuts=
                 best = group
                 break
         if best is None:
-            baselines.append({'rep': list(det[:7]), 'items': [det]})
+            baselines.append({'rep': list(det[:7]), 'items': [det],
+                              'scene_id': scene_id(det)})
         else:
             best['items'].append(det)
             items = best['items']
@@ -3179,6 +3352,35 @@ def _cluster_ocr_detections(raw, interval, duration, max_boxes=None, scene_cuts=
             box = _sanitize_ocr_box([intervals[0][0], intervals[-1][1]] + geometry + [intervals],
                                     pad=False)
             if box:
+                polygons = [d[9] for d in sub_items
+                            if len(d) > 9 and isinstance(d[9], (list, tuple))
+                            and len(d[9]) == 4]
+                polygon = None
+                if polygons:
+                    polygon = [[round(statistics.median(
+                        [float(p[i][j]) for p in polygons]), 6)
+                        for j in range(2)] for i in range(4)]
+                metadata = {
+                    'observations': len(distinct_times),
+                    'score': round(max_score, 4),
+                    # Detector-only RapidOCR has no calibrated score; do
+                    # not present the internal 0.91 gate value as one.
+                    'score_calibrated': any(
+                        len(d) > 8 and str(d[8] or '') for d in sub_items),
+                    'source_regions': sorted({
+                        str(d[10]) for d in sub_items if len(d) > 10}),
+                    'scene_id': group['scene_id'],
+                    'state': ('confirmed' if len(distinct_times) >= 2
+                              else 'tentative'),
+                }
+                if polygon:
+                    metadata['polygon'] = polygon
+                metadata.update(_classify_ocr_region(
+                    box, observations=len(distinct_times),
+                    duration=duration, options=options))
+                if metadata['state'] == 'tentative':
+                    metadata['review'] = True
+                box.append(metadata)
                 boxes.append((covered * (0.5 + max_score), box))
     boxes.sort(key=lambda item: item[0], reverse=True)
     max_boxes = max_boxes or _ocr_max_boxes(duration)
@@ -3189,12 +3391,41 @@ def _cluster_ocr_detections(raw, interval, duration, max_boxes=None, scene_cuts=
     # sampling still covers line start/end boundaries.
     pad = float(interval) * 0.5
     out = []
-    for box in merged:
-        intervals = tuple(
-            (max(0.0, a - pad), min(float(duration or b + pad), b + pad))
-            for a, b in _box_intervals(box))
+    for index, box in enumerate(merged):
+        padded = []
+        for a, b in _box_intervals(box):
+            start, end = max(0.0, a - pad), min(float(duration or b + pad), b + pad)
+            # Padding/merge coalescing must never bridge a scene cut.
+            for cut in cuts_all:
+                if a < cut <= b:
+                    end = min(end, cut)
+                if a < cut and b <= cut:
+                    end = min(end, cut)
+                if cut <= a < cut + pad:
+                    start = max(start, cut)
+            if end > start:
+                padded.append((start, end))
+        intervals = tuple(padded or _box_intervals(box))
+        metadata = _ocr_box_metadata(box)
+        metadata.setdefault('observations', 0)
+        metadata.setdefault('category', 'uncertain')
+        metadata.setdefault('eligible', True)
+        metadata.setdefault('review', metadata['observations'] < 2)
+        metadata['track_id'] = f'ocr-{index + 1}'
+        gaps = [intervals[i + 1][0] - intervals[i][1]
+                for i in range(len(intervals) - 1)]
+        if metadata['observations'] < 2:
+            metadata['state'] = 'tentative'
+        elif gaps and max(gaps) <= max(1.0, float(interval) * 2):
+            metadata['state'] = 'temporarily_missing'
+        elif intervals[-1][1] < float(duration or intervals[-1][1]) - pad:
+            metadata['state'] = 'terminated'
+        else:
+            metadata['state'] = 'confirmed'
+        if not metadata.get('eligible', True):
+            continue
         out.append([intervals[0][0], intervals[-1][1]] + list(box[2:6]) +
-                   [intervals])
+                   [intervals, metadata])
     return out
 
 
@@ -3245,20 +3476,33 @@ def ocr_preview_image(path, sensitivity=50, padding=100):
         raise RuntimeError('OCR chưa sẵn sàng trong bản cài đặt này.') from e
     with Image.open(path) as image:
         fw, fh = image.size
-    # A single frame has no persistence evidence, so keep a confidence floor.
-    detections = _rapidocr_detect_frame(
-        RapidOCR(), path, sensitivity=min(float(sensitivity), 70))
+    global _OCR_PREVIEW_ENGINE
+    with _OCR_PREVIEW_LOCK:
+        if _OCR_PREVIEW_ENGINE is None:
+            _OCR_PREVIEW_ENGINE = RapidOCR()
+        engine = _OCR_PREVIEW_ENGINE
+        # A single frame has no persistence evidence, so keep a floor.
+        detections = _rapidocr_detect_frame(
+            engine, path, sensitivity=min(float(sensitivity), 70))
     # Merge fragments of one line (same baseline/time), keep separate lines
     # at their own exact widths, then pad each line for the feather zone.
     merged = _merge_ocr_boxes(detections, max_boxes=12,
                               sensitivity=min(float(sensitivity), 70))
     kept = [_expand_ocr_line_box(b, padding) for b in merged]
     quality = ocr_cover_quality(kept)
-    return [{'x': round(d[2], 4), 'y': round(d[3], 4), 'w': round(d[4], 4),
-             'h': round(d[5], 4), 'score': 0.0,
-             'warning': bool(d[4] > 0.86 or d[4] * d[5] > 0.055),
-             'quality_warnings': quality['warnings']}
-            for d in sorted(kept, key=lambda d: (d[3], d[2]))]
+    out = []
+    for d in sorted(kept, key=lambda d: (d[3], d[2])):
+        classification = _classify_ocr_region(d, observations=1)
+        out.append({
+            'x': round(d[2], 4), 'y': round(d[3], 4),
+            'w': round(d[4], 4), 'h': round(d[5], 4),
+            'score': None, 'state': 'tentative',
+            'category': classification['category'],
+            'eligible': classification['eligible'],
+            'review': True,
+            'warning': bool(d[4] > 0.86 or d[4] * d[5] > 0.055),
+            'quality_warnings': quality['warnings']})
+    return out
 
 
 def transform_ocr_box_to_output(box, source_size, options=None):
@@ -3441,6 +3685,45 @@ def _glyph_components(cv2, np, cand, h, w):
     return seed, score * (1.0 + min(len(comps), 14) / 14.0), comps
 
 
+def _validate_inpaint_mask(mask, roi_shape, max_coverage=0.95):
+    """Binary-mask contract shared by LaMa and Telea."""
+    if mask is None or len(roi_shape) < 2:
+        return False
+    if tuple(mask.shape[:2]) != tuple(roi_shape[:2]):
+        return False
+    values = set(int(v) for v in __import__('numpy').unique(mask))
+    if not values or not values.issubset({0, 255}):
+        return False
+    coverage = float((mask > 0).mean())
+    return INPAINT_MIN_MASK_COVERAGE <= coverage <= max_coverage
+
+
+def _inpaint_backend_policy(mask_coverage, roi_shape, lama_available=False):
+    """Deterministic backend choice; residual gate may still escalate."""
+    h, w = [int(v) for v in roi_shape[:2]]
+    if lama_available and mask_coverage >= 0.15:
+        return 'lama_plate'
+    if mask_coverage > 0.40 or w * h > 1_200_000:
+        return 'telea_fill'
+    return 'telea_glyph'
+
+
+def _polygon_mask(cv2, np, box, rect, size, dilate=9):
+    """Rasterize a normalized OCR polygon inside its ROI, if present."""
+    polygon = _ocr_box_metadata(box).get('polygon')
+    if not polygon or len(polygon) != 4:
+        return None
+    x0, y0, x1, y1 = rect
+    points = np.array([[float(p[0]) * size[0] - x0,
+                        float(p[1]) * size[1] - y0] for p in polygon],
+                      dtype=np.int32)
+    mask = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    cv2.fillPoly(mask, [points], 255)
+    if dilate:
+        mask = cv2.dilate(mask, np.ones((dilate, dilate), np.uint8))
+    return mask
+
+
 def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
     """Glyph mask inside one OCR line ROI, or None.
 
@@ -3501,8 +3784,7 @@ def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
         dil = max(3, min(15, round(h * 0.25)))
         mask = cv2.dilate(seed, np.ones((dil, dil), np.uint8))
         cap = INPAINT_MAX_MASK_COVERAGE
-    coverage = float(np.mean(mask > 0))
-    if coverage < INPAINT_MIN_MASK_COVERAGE or coverage > cap:
+    if not _validate_inpaint_mask(mask, roi.shape, max_coverage=cap):
         return None
     return mask
 
@@ -3707,10 +3989,10 @@ def _inpaint_roi(cv2, np, roi, mask):
         smask = cv2.resize(mask, (small.shape[1], small.shape[0]),
                            interpolation=cv2.INTER_NEAREST)
         smask = cv2.dilate(smask, np.ones((3, 3), np.uint8))
-        fixed = cv2.resize(cv2.inpaint(small, smask, 3, cv2.INPAINT_TELEA),
+        fixed = cv2.resize(cv2.inpaint(small, smask, max(2, min(7, round(h / 12))), cv2.INPAINT_TELEA),
                            (w, h), interpolation=cv2.INTER_LINEAR)
     else:
-        fixed = cv2.inpaint(roi, mask, 3, cv2.INPAINT_TELEA)
+        fixed = cv2.inpaint(roi, mask, max(2, min(9, round(h / 10))), cv2.INPAINT_TELEA)
     return _alpha_blend_mask(cv2, np, roi, fixed, mask)  # feather outside dilated mask only
 
 
@@ -3723,10 +4005,10 @@ def _inpaint_roi_ns(cv2, np, roi, mask):
         small = cv2.resize(roi, (max(8, w // 2), max(4, h // 2)), interpolation=cv2.INTER_AREA)
         smask = cv2.dilate(cv2.resize(mask, (small.shape[1], small.shape[0]),
                            interpolation=cv2.INTER_NEAREST), np.ones((3, 3), np.uint8))
-        fixed = cv2.resize(cv2.inpaint(small, smask, 3, cv2.INPAINT_NS),
+        fixed = cv2.resize(cv2.inpaint(small, smask, max(2, min(7, round(h / 12))), cv2.INPAINT_NS),
                            (w, h), interpolation=cv2.INTER_LINEAR)
     else:
-        fixed = cv2.inpaint(roi, mask, 3, cv2.INPAINT_NS)
+        fixed = cv2.inpaint(roi, mask, max(2, min(9, round(h / 10))), cv2.INPAINT_NS)
     return _alpha_blend_mask(cv2, np, roi, fixed, mask)
 
 
@@ -3892,7 +4174,10 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
     used = 0
     state = state if state is not None else {}
     quality = state.setdefault('quality', {'checked': 0, 'failed': 0,
-                                           'blurred': 0, 'lama': 0})
+                                           'blurred': 0, 'lama': 0,
+                                           'telea_glyph': 0, 'telea_fill': 0,
+                                           'mask_coverage_total': 0.0,
+                                           'mask_count': 0})
     plates = state.get('lama_plates') or {}
     segments = state.setdefault('segments', {})
     gate = bool(state.get('gate_frame', True))
@@ -3930,10 +4215,24 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             if seg is None or seg['rect'] != (x0, y0, x1, y1):
                 # First frame of this segment: decide mask + strategy once.
                 mask = _text_glyph_mask(cv2, np, roi)
+                polygon_mask = _polygon_mask(
+                    cv2, np, box, (x0, y0, x1, y1), size)
+                if mask is not None and polygon_mask is not None:
+                    constrained = cv2.bitwise_and(mask, polygon_mask)
+                    # Polygon constrains damage only if it still contains
+                    # most glyph evidence; otherwise keep the glyph mask.
+                    if float(np.mean(constrained > 0)) >= \
+                            0.65 * float(np.mean(mask > 0)):
+                        mask = constrained
+                if mask is not None:
+                    quality['mask_coverage_total'] += float(np.mean(mask > 0))
+                    quality['mask_count'] += 1
                 if mask is None:
                     seg = {'rect': (x0, y0, x1, y1), 'mask': None,
                            'strategy': 'band'}
-                elif float(np.mean(mask > 0)) > 0.15:
+                elif _inpaint_backend_policy(
+                        float(np.mean(mask > 0)), roi.shape,
+                        lama_available=bool(plates)) in ('lama_plate', 'telea_fill'):
                     # Dense CJK line: filled glyph band reconstructs
                     # deterministically; stroke Telea drags white cores.
                     fill = _text_glyph_mask(cv2, np, roi, fill_boxes=True)
@@ -3949,6 +4248,8 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                 quality['blurred'] += 1
             else:
                 fixed = _inpaint_roi(cv2, np, roi, seg['mask'])
+                quality['telea_fill' if seg['strategy'] == 'fill'
+                        else 'telea_glyph'] += 1
             if gate:
                 quality['checked'] += 1
                 before = _glyph_residual(cv2, np, roi)
@@ -3961,6 +4262,7 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                         if fill is not None:
                             seg['mask'], seg['strategy'] = fill, 'fill'
                             fixed = _inpaint_roi(cv2, np, roi, fill)
+                            quality['telea_fill'] += 1
                     elif seg['strategy'] == 'fill':
                         seg['strategy'] = 'band'
                         fixed = _blur_roi(cv2, np, roi, seg['mask'])
@@ -4010,7 +4312,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v8'}
+               'version': 'segment-plate-v9-local-ocr'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -4293,9 +4595,10 @@ def _ocr_cache_key(job_dir, source_name, o):
     # reuse OCR instead of rescanning for minutes.
     fingerprint = _content_fingerprint(Path(job_dir) / source_name)
     relevant = {k: o.get(k) for k in (
-        'cover_sensitivity', 'cover_padding')}
+        'cover_sensitivity', 'cover_padding',
+        'ocr_include_regions', 'ocr_exclude_regions')}
     return hashlib.sha256(json.dumps(
-        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v8-wide-line'},
+        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v9-local-ocr'},
         sort_keys=True).encode('utf-8')).hexdigest()
 
 
@@ -4348,7 +4651,7 @@ def _ocr_segments(job_dir, source_name, o, log=None, deadline=None):
             raw = _detect_ocr_raw(frames, interval, dur, o, log=log, deadline=deadline)
             cuts = cuts_future.result()
         return _cluster_ocr_detections(raw, interval, dur, max_boxes=_ocr_max_boxes(dur),
-                                       scene_cuts=cuts)
+                                       scene_cuts=cuts, options=o)
     except Exception:
         return []
     finally:
@@ -4363,7 +4666,10 @@ OCR_SCAN_STAGES = (
     ('initializing', 'Initializing'),
     ('extracting', 'Extracting Frames'),
     ('detecting', 'Detecting Text'),
+    ('validating', 'Validating Regions'),
+    ('tracking', 'Tracking Text'),
     ('masks', 'Generating Masks'),
+    ('generating_preview', 'Generating Preview'),
     ('preview_ready', 'Preview Ready'),
 )
 
@@ -4428,7 +4734,8 @@ def _ocr_worker_count():
     return 2 if (os.cpu_count() or 1) >= 8 else 1
 
 
-def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=None):
+def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=None,
+                    cancel_event=None):
     """Local detector-only RapidOCR; no frame leaves the machine.
 
     Frames are independent, so many-core machines run two engines with
@@ -4447,6 +4754,8 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
     raw_by_index = {}
     zone_hits = {'top': 0, 'bottom': 0}
     for i in range(probe):
+        if cancel_event is not None and cancel_event.is_set():
+            raise OcrScanTimeout('Quét OCR đã bị hủy.')
         if deadline is not None and time.monotonic() > deadline:
             break
         t0 = i * interval
@@ -4475,6 +4784,8 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
         log(f'OCR: chữ gốc nằm ở vùng {zones[0]}, bỏ lượt quét vùng còn lại để tăng tốc.')
 
     def detect(i):
+        if cancel_event is not None and cancel_event.is_set():
+            raise OcrScanTimeout('Quét OCR đã bị hủy.')
         if deadline is not None and time.monotonic() > deadline:
             return i, []  # hard cap: keep partial detections, stop scanning
         t0 = i * interval
@@ -4524,11 +4835,27 @@ def _active_ocr_boxes(boxes, t, tolerance=0.0):
 
 
 def _serialize_ocr_boxes(boxes):
-    return [{'x': round(float(b[2]), 4), 'y': round(float(b[3]), 4),
-             'w': round(float(b[4]), 4), 'h': round(float(b[5]), 4),
-             'intervals': [[round(a, 3), round(z, 3)]
-                           for a, z in _box_intervals(b)]}
-            for b in (boxes or [])]
+    out = []
+    for b in boxes or []:
+        metadata = _ocr_box_metadata(b)
+        item = {'x': round(float(b[2]), 4), 'y': round(float(b[3]), 4),
+                'w': round(float(b[4]), 4), 'h': round(float(b[5]), 4),
+                'intervals': [[round(a, 3), round(z, 3)]
+                              for a, z in _box_intervals(b)],
+                'track_id': metadata.get('track_id'),
+                'state': metadata.get('state', 'confirmed'),
+                'category': metadata.get('category', 'uncertain'),
+                'eligible': bool(metadata.get('eligible', True)),
+                'review': bool(metadata.get('review')),
+                'observations': int(metadata.get('observations') or 0),
+                'source_regions': list(metadata.get('source_regions') or []),
+                'scene_id': metadata.get('scene_id'),
+                'polygon': metadata.get('polygon'),
+                # None means detector-only: no calibrated confidence.
+                'score': (round(float(metadata['score']), 4)
+                          if metadata.get('score_calibrated') else None)}
+        out.append(item)
+    return out
 
 
 def _validate_ocr_scan_boxes(boxes):
@@ -4581,13 +4908,19 @@ def _scan_preview_thumbnails(frame, boxes, o, out_before, out_after):
                 raise RuntimeError('unreadable frame')
             expanded = [_expand_ocr_line_box(b, o.get('cover_padding', 100))
                         for b in boxes]
-            fixed, used = inpaint_frame_boxes(image, expanded, size, o, {})
+            state = {}
+            fixed, used = inpaint_frame_boxes(image, expanded, size, o, state)
             if not used:
                 raise RuntimeError('no glyph mask')
             scale = 480 / size[0]
             thumb = cv2.resize(fixed, (480, max(2, round(size[1] * scale))))
             if cv2.imwrite(str(out_after), thumb):
-                return
+                q = state.get('quality') or {}
+                return {'backend': 'telea', 'preview_fallback': False,
+                        'backend_counts': {k: int(q.get(k) or 0) for k in
+                                           ('telea_glyph', 'telea_fill', 'blurred')},
+                        'mask_coverage': round(q.get('mask_coverage_total', 0) /
+                                               max(1, q.get('mask_count', 0)), 4)}
             raise RuntimeError('preview write failed')
         except Exception:
             pass
@@ -4604,9 +4937,12 @@ def _scan_preview_thumbnails(frame, boxes, o, out_before, out_after):
     if after.returncode or not Path(out_after).is_file():
         # Preview must not fake the result: surface the failure.
         raise RuntimeError('Không tạo được thumbnail Smart Cover từ khung đã quét.')
+    return {'backend': 'none', 'preview_fallback': bool(boxes),
+            'backend_counts': {}, 'mask_coverage': 0.0}
 
 
-def ocr_scan_video(source, work_dir, options=None, progress=None, timeout=None):
+def ocr_scan_video(source, work_dir, options=None, progress=None, timeout=None,
+                   cancel_event=None):
     """Full Auto Scan: ingest -> extract -> detect -> masks -> preview.
 
     progress(stage_id, percent, message) is called per stage; percent is
@@ -4620,6 +4956,8 @@ def ocr_scan_video(source, work_dir, options=None, progress=None, timeout=None):
     def emit(stage, pct, message):
         if progress:
             progress(stage, max(0, min(100, round(pct))), message)
+    scan_started = time.monotonic()
+    timings = {}
     emit('initializing', 2, 'Đang đọc thông tin video…')
     meta = probe_video_metadata(source)
     dur = max(0.1, float(meta['duration']))
@@ -4627,8 +4965,10 @@ def ocr_scan_video(source, work_dir, options=None, progress=None, timeout=None):
         timeout = max(180.0, min(1800.0, dur * 2 + 180))
     deadline = time.monotonic() + max(30.0, min(3600.0, float(timeout)))
     _scan_deadline_check(deadline)
-    # Adaptive sampling: at most ~240 frames, at least ~1 fps for shorts.
-    interval = max(0.5, dur / 240)
+    # Same sampling as render (preview must predict render), capped at
+    # ~360 frames so a long scan stays bounded; never sparser than render
+    # for the 1-5 minute target range.
+    interval = max(_ocr_sample_interval(dur), dur / 360)
     frames_dir = work / 'frames'
     shutil.rmtree(frames_dir, ignore_errors=True); frames_dir.mkdir()
     emit('extracting', 8, 'Đang trích khung hình mẫu…')
@@ -4646,23 +4986,32 @@ def ocr_scan_video(source, work_dir, options=None, progress=None, timeout=None):
     frames = sorted(glob.glob(str(frames_dir / '*.jpg')))
     if not frames:
         raise RuntimeError('Video không có khung hình để quét OCR.')
+    timings['extracting'] = round(time.monotonic() - scan_started, 3)
+    detect_started = time.monotonic()
     emit('detecting', 15, f'Đang dò chữ trên {len(frames)} khung mẫu…')
     raw = _detect_ocr_raw(
         frames, interval, dur, o,
         progress=lambda frac: emit('detecting', 15 + frac * 55,
                                    'Đang dò chữ gốc (OCR trên máy)…'),
-        deadline=deadline)
+        deadline=deadline, cancel_event=cancel_event)
     _scan_deadline_check(deadline)
-    emit('masks', 75, 'Đang theo dõi dòng chữ và tạo vùng che…')
+    if cancel_event is not None and cancel_event.is_set():
+        raise OcrScanTimeout('Quét OCR đã bị hủy.')
+    timings['detecting'] = round(time.monotonic() - detect_started, 3)
+    emit('validating', 72, 'Đang phân loại vùng chữ và kiểm tra điều kiện che…')
+    track_started = time.monotonic()
+    emit('tracking', 75, 'Đang theo dõi dòng chữ theo cảnh…')
     cuts = _scene_cut_times(work, str(source),
                             timeout=max(10.0, deadline - time.monotonic()))
     boxes = _cluster_ocr_detections(raw, interval, dur, max_boxes=_ocr_max_boxes(dur),
-                                    scene_cuts=cuts)
+                                    scene_cuts=cuts, options=o)
     validation = _validate_ocr_scan_boxes(boxes)
     if not validation['ok']:
         boxes = _limit_ocr_boxes(
             [b for b in boxes if b[4] <= OCR_MAX_WIDTH and b[5] <= 0.13], _ocr_max_boxes(dur))
         validation = _validate_ocr_scan_boxes(boxes)
+    timings['tracking'] = round(time.monotonic() - track_started, 3)
+    emit('masks', 78, 'Đang tạo vùng che chính xác theo dòng chữ…')
     candidates = []
     for i, frame in enumerate(frames):
         t = min(dur, i * interval + interval / 2)
@@ -4677,14 +5026,40 @@ def ocr_scan_video(source, work_dir, options=None, progress=None, timeout=None):
         _scan_deadline_check(deadline)
         active = _active_ocr_boxes(boxes, cand['t'], tolerance=interval / 2)
         before_name, after_name = f'preview-{n}-before.jpg', f'preview-{n}-after.jpg'
-        _scan_preview_thumbnails(cand['frame'], active, o,
-                                 previews_dir / before_name,
-                                 previews_dir / after_name)
+        preview_info = _scan_preview_thumbnails(
+            cand['frame'], active, o, previews_dir / before_name,
+            previews_dir / after_name)
         previews.append({'t': cand['t'], 'before': before_name,
                          'after': after_name, 'box_count': len(active),
+                         'review_count': sum(1 for b in active
+                                             if _ocr_box_metadata(b).get('review')),
+                         **preview_info,
                          'boxes': _serialize_ocr_boxes(active)})
-        emit('masks', 82 + (n + 1) * 4, 'Đang tạo ảnh xem trước Before/After…')
+        emit('generating_preview', 82 + (n + 1) * 4,
+             'Đang tạo ảnh xem trước Before/After…')
     stats = _ocr_confidence_stats(raw, len(frames))
+    categories, states = {}, {}
+    for box in boxes:
+        metadata = _ocr_box_metadata(box)
+        categories[metadata.get('category', 'uncertain')] = categories.get(
+            metadata.get('category', 'uncertain'), 0) + 1
+        states[metadata.get('state', 'confirmed')] = states.get(
+            metadata.get('state', 'confirmed'), 0) + 1
+    timings['total'] = round(time.monotonic() - scan_started, 3)
+    diagnostics = {
+        'providers': _onnx_provider_diagnostics(),
+        'timings_seconds': timings,
+        'raw_detections': len(raw),
+        'tracked_boxes': len(boxes),
+        'categories': categories,
+        'track_states': states,
+        'review_boxes': sum(1 for b in boxes
+                            if _ocr_box_metadata(b).get('review')),
+        'source_regions': sorted({str(d[10]) for d in raw if len(d) > 10}),
+        'preview_backends': sorted({p.get('backend', 'none') for p in previews}),
+        'preview_fallbacks': sum(1 for p in previews if p.get('preview_fallback')),
+        'external_api': False,
+    }
     result = {
         'metadata': meta,
         'stages': [{'id': sid, 'label': label} for sid, label in OCR_SCAN_STAGES],
@@ -4695,6 +5070,7 @@ def ocr_scan_video(source, work_dir, options=None, progress=None, timeout=None):
         'scene_cuts': len(cuts),
         'boxes': _serialize_ocr_boxes(boxes),
         'validation': validation,
+        'diagnostics': diagnostics,
         'previews': previews,
         'options': {k: o[k] for k in ('cover_sensitivity', 'cover_padding',
                                        'cover_strength')},
@@ -4711,7 +5087,8 @@ def _ocr_scan_unit_check():
     """Auto Scan regressions: stage order, representative picks, no broad
     blur validation, temporal active boxes, deadline timeout."""
     assert [s for s, _ in OCR_SCAN_STAGES] == [
-        'initializing', 'extracting', 'detecting', 'masks', 'preview_ready']
+        'initializing', 'extracting', 'detecting', 'validating',
+        'tracking', 'masks', 'generating_preview', 'preview_ready']
     cands = [{'index': i, 't': float(i * 10), 'box_count': 1 if i % 3 else 0,
               'area': 0.02} for i in range(13)]
     picks = _select_representative_frames(cands, 4)

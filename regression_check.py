@@ -395,7 +395,7 @@ def check_voice_ocr_aspect_subtitle_regressions():
     assert P.INPAINT_MAX_MASK_COVERAGE <= 0.62
     pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
     for needle in ('inpaint_ocr_source', '_text_glyph_mask', 'INPAINT_TELEA',
-                   'segment-plate-v8', "('inpaint', 'none', cleaned)"):
+                   'segment-plate-v9-local-ocr', "('inpaint', 'none', cleaned)"):
         assert needle in pipe_src, needle
     assert 'opencv-python-headless' in (ROOT / 'requirements.txt').read_text(encoding='utf-8')
     # Speed: detector-only OCR (no cls/rec), parallel engines, learned
@@ -849,7 +849,7 @@ def check_segment_sync_regressions():
     src = (ROOT / 'pipeline.py').read_text('utf-8')
     for needle in ('word_timestamps=True', 'context_before', 'max_chars',
                    'Hard no-overlap guard', 'Strided order',
-                   'residual quality gate runs only on sampled frames', 'segment-plate-v8'):
+                   'residual quality gate runs only on sampled frames', 'segment-plate-v9-local-ocr'):
         assert needle in src, needle
     assert 'state.clear()' not in src
 
@@ -969,7 +969,7 @@ def check_core_reset_acceptance():
     assert "('detailed', 'ocr_bbox'" not in pipe_src
     assert "('simple', 'ocr_bbox'" not in pipe_src
     assert "tag='ocrsimple'" not in pipe_src and "tag='ocr', use_enable" not in pipe_src
-    assert 'segment-plate-v8' in pipe_src and 'partial_until' in pipe_src
+    assert 'segment-plate-v9-local-ocr' in pipe_src and 'partial_until' in pipe_src
     # Defaults agree: OCR inpaint everywhere, reset preset included.
     assert "'cover_mode': 'ocr_bbox'" in pipe_src
     assert "= 'ocr_bbox'" in main_src
@@ -1037,6 +1037,89 @@ def check_core_reset_acceptance():
 
 
 
+def check_local_ocr_optimization_spec():
+    """Spec gates: geometry, eligibility, tracking, mask, diagnostics.
+
+    Labeled synthetic detections (not a claim about real-world accuracy):
+    two subtitle lines, a duplicate/contained detection, a face-like
+    false positive, a persistent corner overlay, brief text, and the same
+    geometry across a scene cut.
+    """
+    def det(t, x, y, w, h, score=0.91, source='full_frame'):
+        polygon = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
+        return [t, t + 1, x, y, w, h, ((t, t + 1),), score, '',
+                polygon, source]
+    raw = []
+    for t in range(3):
+        raw += [det(t, .2, .82, .6, .05),
+                det(t, .205, .821, .59, .049, source='bottom_zone'),
+                det(t, .2, .74, .6, .05),
+                det(t, .35, .35, .3, .2, score=.72),
+                det(t, .02, .02, .16, .04)]
+    raw.append(det(1, .3, .45, .4, .05))  # brief mid-frame text
+    deduped = P._dedupe_detections(raw)
+    assert len(deduped) == len(raw) - 3, deduped
+    assert all(d[10] == 'full_frame' for d in deduped
+               if abs(d[3] - .82) < .01)
+    boxes = P._cluster_ocr_detections(
+        deduped, interval=1, duration=4, scene_cuts=(2.5,))
+    serialized = P._serialize_ocr_boxes(boxes)
+    assert serialized and all(b['track_id'] for b in serialized)
+    assert all(b['polygon'] and len(b['polygon']) == 4 for b in serialized)
+    assert all(b['score'] is None for b in serialized), serialized
+    categories = {b['category'] for b in serialized}
+    assert 'subtitle_text' in categories, serialized
+    assert 'ui_logo_watermark' in categories, serialized
+    assert any(b['review'] for b in serialized), serialized
+    # No interval may bridge the scene cut (stale-track guard).
+    for box in boxes:
+        for start, end in P._box_intervals(box):
+            assert not (start < 2.5 < end), box
+    # Explicit exclude wins; explicit include overrides heuristics.
+    excluded = P._cluster_ocr_detections(
+        deduped, 1, 4, scene_cuts=(2.5,),
+        options={'ocr_exclude_regions': [[.15, .78, .7, .12]]})
+    assert all(not (.78 <= b[3] <= .90) for b in excluded), excluded
+    included = P._classify_ocr_region(
+        [0, 1, .02, .02, .16, .04, ((0, 1),)], observations=5,
+        duration=10, options={'ocr_include_regions': [[0, 0, .25, .1]]})
+    assert included['category'] == 'target_text' and included['eligible']
+    # Detection normalization preserves polygon/provenance and rejects
+    # invalid geometry safely.
+    parsed = P._ocr_detections_from_result(
+        [[[100, 600], [700, 600], [700, 640], [100, 640]]],
+        960, 720, sensitivity=50, t0=0, t1=1, source_region='bottom_zone')
+    assert parsed and parsed[0][9][0] == [round(100 / 960, 6), round(600 / 720, 6)]
+    assert parsed[0][10] == 'bottom_zone'
+    assert P._ocr_detections_from_result(
+        [([[0, 0], [10, 0], [10, 10]], '', .91)], 960, 720) == []
+    # Backend policy is deterministic and mask validation is strict.
+    assert P._inpaint_backend_policy(.05, (50, 600)) == 'telea_glyph'
+    assert P._inpaint_backend_policy(.5, (50, 600)) == 'telea_fill'
+    assert P._inpaint_backend_policy(.5, (50, 600), True) == 'lama_plate'
+    try:
+        import numpy as np
+        mask = np.zeros((20, 100), np.uint8); mask[5:15, 10:90] = 255
+        assert P._validate_inpaint_mask(mask, (20, 100))
+        assert not P._validate_inpaint_mask(mask, (21, 100))
+        gray = mask.copy(); gray[0, 0] = 128
+        assert not P._validate_inpaint_mask(gray, (20, 100))
+    except ImportError:
+        pass
+    diagnostics = P._onnx_provider_diagnostics()
+    assert diagnostics['lama'] == ['CPUExecutionProvider']
+    assert 'rapidocr' in diagnostics
+    # Scan stages/diagnostics/cancel are wired without external OCR APIs.
+    pipe_src = (ROOT / 'pipeline.py').read_text('utf-8')
+    main_src = (ROOT / 'main.py').read_text('utf-8')
+    assert "'validating', 'Validating Regions'" in pipe_src
+    assert "'tracking', 'Tracking Text'" in pipe_src
+    assert "'diagnostics': diagnostics" in pipe_src
+    assert "/api/ocr-scan/{scan_id}/cancel" in main_src
+    assert 'ocr_include_regions' in main_src
+    assert 'AI Vision' not in pipe_src and 'ai_vision' not in pipe_src
+
+
 CHECKS = (
     ('provider test-key contract (6 providers)', check_provider_generate_and_test_key_contract),
     ('provider translation integration (6 providers)', check_provider_translation_all_providers),
@@ -1054,6 +1137,8 @@ CHECKS = (
     ('segment sync: word timestamps, pauses, names, OCR tail', check_segment_sync_regressions),
     ('final acceptance: prosody/batch/translation/SRT gates', check_final_acceptance_regressions),
     ('core reset: no blur band, subtitle px, sanity, cache rules', check_core_reset_acceptance),
+    ('local OCR spec: geometry/classification/tracking/mask/diagnostics',
+     check_local_ocr_optimization_spec),
 )
 
 
@@ -1100,7 +1185,7 @@ def _cover95_guards():
     import pathlib as _pl
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
-        assert 'segment-plate-v8' in pipe and 'partial_until' in pipe
+        assert 'segment-plate-v9-local-ocr' in pipe and 'partial_until' in pipe
         assert "('detailed', 'ocr_bbox'" not in pipe
         assert "('simple', 'ocr_bbox'" not in pipe
 _cover95_guards()
