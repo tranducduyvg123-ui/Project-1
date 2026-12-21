@@ -1203,86 +1203,324 @@ def provider_generate(system, payload, max_tokens=4096):
 
 
 
+def _clean_translation_text(value):
+    text = str(value or '').strip()
+    text = re.sub(r'^```(?:json)?\s*|\s*```$', '', text, flags=re.I).strip()
+    text = re.sub(r'^(?:[-*•]\s*)', '', text).strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in '"“”':
+        text = text[1:-1].strip()
+    return re.sub(r'\s+', ' ', text).strip()
+
+
+def _parse_translation_output(raw, batch_len, first_index=0):
+    """Best-effort parser for provider output; never all-or-nothing.
+
+    DeepSeek/OpenAI-compatible models may wrap JSON in fences/prose, return
+    an object instead of an array, use 1-based/global indexes, rename the
+    text field, or fall back to numbered/plain lines.  Recover every usable
+    line and let the caller repair only the missing/bad sentences.
+    """
+    if batch_len <= 0:
+        return {}
+    text = str(raw or '')
+    text = re.sub(r'<think>.*?</think>', ' ', text, flags=re.I | re.S)
+    text = re.sub(r'```(?:json)?', ' ', text, flags=re.I).replace('```', ' ')
+
+    def extract_items(value):
+        if isinstance(value, list):
+            return value
+        if isinstance(value, dict):
+            for key in ('lines', 'translations', 'results', 'data', 'items', 'output'):
+                if isinstance(value.get(key), list):
+                    return value[key]
+            # {"0": "...", "1": "..."} shape.
+            if value and all(re.fullmatch(r'\d+', str(k)) for k in value):
+                return [{'i': k, 't': v} for k, v in value.items()]
+            if any(k in value for k in ('t', 'text', 'translation', 'translated')):
+                return [value]
+        return []
+
+    parsed = None
+    spans = []
+    for opener, closer in (('[', ']'), ('{', '}')):
+        a, b = text.find(opener), text.rfind(closer)
+        if 0 <= a < b:
+            spans.append(text[a:b + 1])
+    for span in spans:
+        for candidate in (span, re.sub(r',\s*([}\]])', r'\1', span)):
+            try:
+                parsed = json.loads(candidate)
+                break
+            except Exception:
+                continue
+        if parsed is not None:
+            break
+
+    items = extract_items(parsed)
+    raw_items = []
+    for pos, item in enumerate(items):
+        if isinstance(item, str):
+            raw_items.append((None, pos, item))
+            continue
+        if not isinstance(item, dict):
+            continue
+        idx = next((item[k] for k in ('i', 'index', 'id', 'line', 'n') if k in item), None)
+        val = next((item[k] for k in ('t', 'text', 'translation', 'translated',
+                                      'translated_text', 'content', 'result')
+                    if k in item), '')
+        if isinstance(val, dict):
+            val = next((val[k] for k in ('t', 'text', 'translation') if k in val), '')
+        raw_items.append((idx, pos, val))
+
+    numeric = []
+    for idx, _pos, _val in raw_items:
+        try:
+            numeric.append(int(idx))
+        except Exception:
+            numeric.append(None)
+    present = [x for x in numeric if x is not None]
+    offset = 0
+    if present and min(present) == 1 and max(present) <= batch_len:
+        offset = 1
+    elif present and first_index and min(present) >= first_index and max(present) < first_index + batch_len:
+        offset = first_index
+
+    out = {}
+    for (idx, pos, val), num in zip(raw_items, numeric):
+        local = (num - offset) if num is not None else pos
+        if not (0 <= local < batch_len):
+            local = pos
+        cleaned = _clean_translation_text(val)
+        if cleaned and local not in out:
+            out[local] = cleaned
+    if out:
+        return out
+
+    # Numbered lines: "1. ...", "[1] ...", "1: ...", "1 - ...".
+    numbered = {}
+    for line in text.splitlines():
+        m = re.match(r'\s*(?:[-*•]\s*)?\[?(\d{1,3})\]?\s*[.):\-–]\s*(.+)$', line)
+        if m:
+            numbered[int(m.group(1))] = _clean_translation_text(m.group(2))
+    if numbered:
+        keys = sorted(numbered)
+        base = 1 if min(keys) == 1 else (first_index if first_index and min(keys) >= first_index else 0)
+        return {k - base: v for k, v in numbered.items()
+                if 0 <= k - base < batch_len and v}
+
+    lines = [_clean_translation_text(x) for x in text.splitlines()]
+    lines = [x for x in lines if x and not re.fullmatch(r'(?i)(json|translations?|kết quả dịch)[:.]?', x)]
+    if len(lines) == batch_len:
+        return dict(enumerate(lines))
+    if batch_len == 1 and lines:
+        return {0: ' '.join(lines)}
+    return {}
+
+
+def _translation_issue_score(source, translated):
+    """0=good; higher=worse. Length/number issues are repairable, not fatal."""
+    text = _clean_translation_text(translated)
+    if not text or sum(ch.isalpha() for ch in text) < 2:
+        return 99.0
+    src = str(source.get('text') or '')
+    seconds = max(0.2, float(source.get('end', 0)) - float(source.get('start', 0)))
+    limit = max(12, min(72, int(seconds * 13)))
+    score = 0.0
+    if len(text) > limit * 1.35 + 10:
+        score += min(3.0, 1.0 + (len(text) - limit) / max(20.0, limit))
+    def numbers(value):
+        vals = []
+        for n in re.findall(r'\d+(?:[.,]\d+)?', str(value)):
+            vals.append(n.replace(',', '.').lstrip('0') or '0')
+        return vals
+    have = numbers(text)
+    for n in numbers(src):
+        if n not in have:
+            score += 2.0
+    # Original CJK surviving into a non-CJK dub is a real failure; ordinary
+    # length/number drift is not worth discarding the whole batch for.
+    if re.search(r'[\u3400-\u9fff]', src) and re.search(r'[\u3400-\u9fff]', text):
+        score += 5.0
+    if text.casefold() == src.strip().casefold() and len(text) > 3:
+        score += 2.0
+    return score
+
+
 def translate(segs, target_code, log, progress=None):
     segs = normalize_segments(segs)
+    if not segs:
+        return []
     system = (
         f"Bạn là biên dịch phụ đề video. Dịch từng câu sang {LANG_NAMES[target_code]}. "
         "Đầu vào JSON gồm context_before, lines, context_after. Chỉ dịch lines; ngữ cảnh chỉ để hiểu "
         "người nói, quan hệ, đại từ, tên riêng và mạch hội thoại, tuyệt đối không gộp câu ngữ cảnh vào bản dịch. "
-        "Mỗi line có i, sec, max_chars, t. Trả về đúng một mảng JSON cùng số phần tử {i, t}. "
+        "Mỗi line có i, sec, max_chars, t. Trả về đúng một mảng JSON cùng số phần tử {i, t}, i giữ nguyên như đầu vào. "
         "Dịch tự nhiên đúng giọng người nói, giữ một cách viết duy nhất cho mỗi tên riêng trong toàn video, "
-        "giữ đúng số/tuổi/đơn vị, không tự thêm thông tin. Bản dịch phải vừa max_chars và đọc kịp trong sec; "
-        "câu gốc là mảnh hội thoại thì giữ là mảnh, không bịa thành câu đầy đủ. "
+        "giữ đúng số/tuổi/đơn vị, không tự thêm thông tin. max_chars chỉ là mục tiêu mềm để đọc kịp trong sec: "
+        "ưu tiên đủ ý và đúng số, không bỏ ý/số chỉ để ép độ dài. "
+        "Câu gốc là mảnh hội thoại thì giữ là mảnh, không bịa thành câu đầy đủ. "
         "Chỉ trả về JSON, không giải thích, không dùng markdown."
     )
-    # Smaller batches have much lower tail latency than one 40-sentence
-    # request; run at most 3 concurrently (bounded for rate limits/RAM) and
-    # reassemble in original order. A 74s/40-sentence job becomes 2 parallel
-    # requests instead of one long sequential wait.
-    # Shared name glossary so parallel batches spell names identically.
     _names = sorted({m for s0 in segs for m in re.findall(r'[A-Z][a-z]{2,}(?: [A-Z][a-z]{2,})+', str(s0.get('text') or ''))})
     if _names:
         system += ' Tên riêng phải giữ nguyên một cách viết: ' + ', '.join(_names[:40]) + '.'
     if target_code == 'ro':
         system += ' Dùng dấu Romania ș/ț (comma-below), xưng hô tu/dumneavoastră đúng quan hệ người nói.'
-    batch_size = int(_env_float('VDT_TRANSLATE_BATCH', 14, 5, 24)) if '_env_float' in globals() else 14
+
+    batch_size = int(_env_float('VDT_TRANSLATE_BATCH', 10, 5, 24)) if '_env_float' in globals() else 10
     batches = [segs[k:k + batch_size] for k in range(0, len(segs), batch_size)]
+    batch_deadline = _env_float('VDT_TRANSLATE_BATCH_DEADLINE', 75, 20, 240) if '_env_float' in globals() else 75
+
+    # Progress must move as soon as sentences are usable, not only when a
+    # whole batch passes a strict gate (the screenshot sat at 0% through
+    # repeated whole-batch retries).
+    import threading
+    _lock = threading.Lock()
+    _finished = [0]
+    _partial = {}
+    def report_progress(batch_index=None, usable=0, final=False):
+        if not progress:
+            return
+        with _lock:
+            if final:
+                _finished[0] += usable
+                _partial.pop(batch_index, None)
+            elif batch_index is not None:
+                _partial[batch_index] = max(_partial.get(batch_index, 0), usable)
+            estimate = _finished[0] + sum(v * 0.85 for v in _partial.values())
+            frac = min(1.0, estimate / max(1, len(segs)))
+            if _finished[0] < len(segs):
+                frac = min(frac, 0.99)
+            progress(frac, int(round(estimate)), len(segs), 'câu đã dịch')
+    report_progress()
+
     def work(batch_index, batch):
         first = batch_index * batch_size
-        payload = json.dumps({
-            'context_before': [x['text'] for x in segs[max(0, first - 3):first]],
-            'lines': [{'i': i, 'sec': round(s['end'] - s['start'], 1),
-                       'max_chars': max(12, min(72, int((s['end'] - s['start']) * 13))),
-                       't': s['text']} for i, s in enumerate(batch)],
-            'context_after': [x['text'] for x in segs[first + len(batch):first + len(batch) + 3]],
-        }, ensure_ascii=False)
-        def _valid(cand):
-            if set(cand) != set(range(len(batch))):
-                return False
-            for i, s0 in enumerate(batch):
-                t = cand[i]
-                limit = max(12, min(72, int((s0['end'] - s0['start']) * 13)))
-                if not t or len(t) > limit * 1.35 + 10:
-                    return False
-                src_nums = re.findall(r'\d+(?:[.,]\d+)?', str(s0.get('text') or ''))
-                if src_nums and not all(n in t or n.replace('.', ',') in t for n in src_nums):
-                    return False
-            return True
+        started = time.monotonic()
+        best = {}
+        best_score = {}
+
+        def payload_for(indexes):
+            return json.dumps({
+                'context_before': [x['text'] for x in segs[max(0, first - 3):first]],
+                'lines': [{'i': i, 'sec': round(batch[i]['end'] - batch[i]['start'], 1),
+                           'max_chars': max(12, min(72, int((batch[i]['end'] - batch[i]['start']) * 13))),
+                           't': batch[i]['text']} for i in indexes],
+                'context_after': [x['text'] for x in segs[first + len(batch):first + len(batch) + 3]],
+            }, ensure_ascii=False)
+
+        def call(indexes, plain=False):
+            if plain:
+                lines = '\n'.join(f"{n + 1}. {batch[i]['text']}" for n, i in enumerate(indexes))
+                prompt = (f"Dịch từng dòng sau sang {LANG_NAMES[target_code]}, giữ đúng số thứ tự, "
+                          f"mỗi dòng một bản dịch, giữ đúng số/tuổi, không giải thích:\n{lines}")
+                raw = provider_generate('Bạn là biên dịch phụ đề. Chỉ trả các dòng đã dịch.', prompt,
+                                        max_tokens=max(500, len(indexes) * 100))
+                parsed = _parse_translation_output(raw, len(indexes))
+                return {indexes[k]: v for k, v in parsed.items() if k < len(indexes)}
+            raw = provider_generate(system, payload_for(indexes),
+                                    max_tokens=max(900, len(indexes) * 110))
+            # Indexes in the payload are local to this batch; parser also
+            # repairs 1-based/global numbering.
+            parsed = _parse_translation_output(raw, len(batch), first)
+            if set(parsed) & set(indexes):
+                return {i: parsed[i] for i in indexes if i in parsed}
+            # Some models renumber a repair subset from 0/1.
+            subset = _parse_translation_output(raw, len(indexes))
+            return {indexes[k]: v for k, v in subset.items() if k < len(indexes)}
+
+        def merge(candidate):
+            for i, text in (candidate or {}).items():
+                if i not in range(len(batch)):
+                    continue
+                score = _translation_issue_score(batch[i], text)
+                if i not in best or score < best_score[i]:
+                    best[i] = _clean_translation_text(text)
+                    best_score[i] = score
+            usable = sum(1 for i in best if best_score.get(i, 99) < 5)
+            report_progress(batch_index, usable)
+
+        def needs_repair():
+            unusable = [i for i in range(len(batch))
+                        if i not in best or best_score.get(i, 99) >= 5]
+            questionable = sorted(
+                (i for i in range(len(batch)) if 2 <= best_score.get(i, 99) < 5),
+                key=lambda i: -best_score[i])
+            # Cap questionable repairs: if a provider systematically spells
+            # numbers out or writes long lines, accept the best usable text
+            # instead of re-translating the whole batch repeatedly.
+            return unusable + questionable[:max(2, len(batch) // 2)]
+
+        def within_deadline():
+            return time.monotonic() - started < batch_deadline
+
+        # Attempt 1: whole batch. Transient provider errors get exactly one
+        # short retry; auth/balance/model errors surface immediately.
         last_err = None
-        for attempt in range(4):
+        for attempt in range(2):
             try:
-                txt = provider_generate(system, payload)
+                merge(call(list(range(len(batch)))))
+                break
             except Exception as exc:
                 last_err = exc
                 msg = str(exc)
-                if any(k in msg for k in ('429', '500', '502', '503', '504', 'quá tải', 'giới hạn')) and attempt < 3:
-                    import time as _t; _t.sleep(min(20, 2 ** attempt * 2))
+                transient = any(k in msg for k in ('429', '500', '502', '503', '504',
+                                                   'quá tải', 'giới hạn', 'Không kết nối'))
+                if transient and attempt == 0 and within_deadline():
+                    time.sleep(3)
                     continue
                 raise
+
+        # Attempt 2: repair only missing/questionable sentences, never the
+        # whole batch again. If parsing recovered almost nothing, use the
+        # simpler numbered-line format DeepSeek-like models follow better.
+        repair = needs_repair()
+        if repair and within_deadline():
             try:
-                arr = json.loads(txt[txt.index('['):txt.rindex(']') + 1])
-                cand = {int(x['i']): str(x['t']).strip() for x in arr}
-                if _valid(cand):
-                    return batch_index, [{**s, 'text': cand[i]} for i, s in enumerate(batch)]
-            except Exception:
-                pass
-            if log:
-                log(f'Kết quả dịch lô {batch_index + 1} chưa đạt (định dạng/độ dài/số), thử lại ({attempt + 1}/4)')
-        raise RuntimeError(f'Không dịch được lô {batch_index + 1}: kết quả sai định dạng/quá dài nhiều lần.' + (f' ({last_err})' if last_err else ''))
+                merge(call(repair, plain=len(best) < max(1, len(batch) // 2)))
+            except Exception as exc:
+                last_err = exc
+
+        # Final fallback: one plain call per still-unusable sentence, capped
+        # so a pathological provider cannot stall the job indefinitely.
+        unusable = [i for i in range(len(batch))
+                    if i not in best or best_score.get(i, 99) >= 5]
+        for i in unusable[:8]:
+            if not within_deadline():
+                break
+            try:
+                merge(call([i], plain=True))
+            except Exception as exc:
+                last_err = exc
+                break
+
+        fallback = 0
+        translated = []
+        for i, seg in enumerate(batch):
+            text = best.get(i, '')
+            if not text or best_score.get(i, 99) >= 5:
+                # Stability over perfection: keep the job moving with the
+                # source line rather than failing/retrying the whole video.
+                text = str(seg.get('text') or '').strip()
+                fallback += 1
+            translated.append({**seg, 'text': text})
+        if log and (fallback or needs_repair()):
+            log(f'Dịch lô {batch_index + 1}: dùng {len(batch) - fallback}/{len(batch)} câu đã dịch'
+                + (f', {fallback} câu giữ nguyên văn do nhà cung cấp không trả bản dịch dùng được' if fallback else '')
+                + (f' ({last_err})' if fallback and last_err else ''))
+        report_progress(batch_index, len(batch), final=True)
+        return batch_index, translated
+
     if len(batches) <= 1:
-        return _canonicalize_names(normalize_segments(work(0, batches[0])[1], resplit=False)) if batches else []
+        return _canonicalize_names(normalize_segments(work(0, batches[0])[1], resplit=False))
     from concurrent.futures import ThreadPoolExecutor, as_completed
     workers = int(_env_float('VDT_TRANSLATE_WORKERS', 3, 1, 4)) if '_env_float' in globals() else 3
     results = [None] * len(batches)
-    done = 0
     with ThreadPoolExecutor(max_workers=min(workers, len(batches))) as pool:
         futures = [pool.submit(work, i, batch) for i, batch in enumerate(batches)]
         for fut in as_completed(futures):
             idx, translated = fut.result()
             results[idx] = translated
-            done += len(translated)
-            if progress:
-                progress(done / max(1, len(segs)), done, len(segs), 'câu đã dịch')
     return _canonicalize_names(normalize_segments([seg for batch in results for seg in batch], resplit=False))
 
 

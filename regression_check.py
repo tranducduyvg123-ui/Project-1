@@ -900,6 +900,46 @@ def check_final_acceptance_regressions():
         P.provider_generate = orig
     assert [x['text'] for x in out] == ['Ce vrei?', 'Are 6 ani.'], out
     assert calls['n'] == 2, calls
+    # DeepSeek-like output: fenced object, 1-based indexes, renamed fields,
+    # one missing + one overlong line. Repair only bad lines, accept the
+    # best usable text, and move progress before the batch is perfect.
+    calls = {'n': 0, 'repair': None}
+    def deepseek_like(system, payload, max_tokens=4096):
+        calls['n'] += 1
+        if calls['n'] == 1:
+            return ('```json\n{"translations":['
+                    '{"index":1,"translation":"Are șase ani."},'
+                    '{"index":2,"translation":"Ce vrei?"},'
+                    '{"index":3,"translation":"' + 'foarte ' * 30 + '"},'
+                    '{"index":4,"translation":"Bine."},'
+                    '{"index":5,"translation":"Da."}]}\n```')
+        calls['repair'] = [x['i'] for x in json.loads(payload)['lines']]
+        return '[{"i":2,"t":"Are 8 ani, foarte bine."},{"i":5,"t":"Are 11 ani."}]'
+    P.provider_generate = deepseek_like
+    progress_seen = []
+    try:
+        out = P.translate(
+            [{'start': i * 2, 'end': i * 2 + 1.5,
+              'text': f'她{i + 6}岁，你要什么{i}'} for i in range(6)],
+            'ro', lambda m: None,
+            progress=lambda f, c, t, label: progress_seen.append(f))
+    finally:
+        P.provider_generate = orig
+    assert calls['n'] == 2 and 2 in calls['repair'] and 5 in calls['repair'], calls
+    assert out[2]['text'] == 'Are 8 ani, foarte bine.' and out[5]['text'] == 'Are 11 ani.', out
+    assert any(0 < f < 1 for f in progress_seen) and progress_seen[-1] == 1, progress_seen
+    # Garbage provider: bounded calls (batch + plain repair + capped
+    # per-sentence fallback), source-text fallback, never a retry loop.
+    calls = {'n': 0}
+    P.provider_generate = lambda *a, **k: (calls.__setitem__('n', calls['n'] + 1), '???')[1]
+    try:
+        out = P.translate(
+            [{'start': i * 2, 'end': i * 2 + 1.5, 'text': f'Câu gốc {i}'}
+             for i in range(6)], 'ro', lambda m: None)
+    finally:
+        P.provider_generate = orig
+    assert calls['n'] <= 8, calls
+    assert [x['text'] for x in out] == [f'Câu gốc {i}' for i in range(6)], out
     # Batch snapshot + backend lock + dub checkpoint keying are wired.
     main_src = (ROOT / 'main.py').read_text('utf-8')
     jobs_src = (ROOT / 'jobs.py').read_text('utf-8')
