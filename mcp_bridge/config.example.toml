@@ -1,0 +1,17 @@
+# Codex local STDIO example (~/.codex/config.toml). Adjust paths; no secrets here.
+[mcp_servers.muse-bridge]
+command = "python"
+args = ["-m", "mcp_bridge.server", "--root", "/path/to/Project-1"]
+cwd = "/path/to/Project-1"
+startup_timeout_sec = 10
+tool_timeout_sec = 30
+enabled_tools = [
+  "muse.get_project_structure",
+  "muse.read_source_file",
+  "muse.get_module_dependencies",
+  "muse.get_git_status",
+  "muse.get_git_diff",
+  "muse.get_architecture_report",
+  "muse.get_test_results",
+]
+default_tools_approval_mode = "auto"
