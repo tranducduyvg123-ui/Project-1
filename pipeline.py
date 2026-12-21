@@ -2223,16 +2223,16 @@ def _sanitize_font(value):
 # Mặc định theo frame mẫu: trắng, đậm, hẹp, nghiêng; viền đen dày ôm sát
 # từng glyph (BorderStyle=1) tạo nền đen bo tròn tự nhiên, không phải hộp chữ nhật.
 RENDER_DEFAULTS = {
-    'sub_font': 'Arial Narrow', 'sub_size': 36, 'sub_color': '#FFFFFF',
-    'sub_outline_color': '#000000', 'sub_outline': 5, 'sub_bold': True,
+    'sub_font': 'Arial Narrow', 'sub_size': 15, 'sub_color': '#FFFFFF',
+    'sub_outline_color': '#000000', 'sub_outline': 2, 'sub_bold': True,
     'sub_italic': True, 'sub_underline': False, 'sub_weight': 900,
     'sub_shadow': 0, 'sub_shadow_color': '#000000',
     'sub_letter_spacing': 0, 'sub_line_spacing': 1.05, 'sub_scale_x': 82,
     'sub_box': False, 'sub_box_opacity': 1.0,
-    'sub_position': 'bottom', 'sub_margin_v': 48,
+    'sub_position': 'bottom', 'sub_margin_v': 18,
     'cover_mode': 'none', 'cover_region': 'bottom',
     'cover_x': 0, 'cover_y': 82, 'cover_width': 100, 'cover_height': 15,
-    'cover_opacity': 0.85, 'cover_blur': 20,
+    'cover_opacity': 1.0, 'cover_blur': 20,
     'cover_strength': 60, 'cover_sensitivity': 50, 'cover_padding': 100,
     'music_enabled': False, 'music_volume': 0.15, 'music_fade_in': 2.0,
     'music_fade_out': 3.0, 'music_ducking': True, 'music_file': '',
@@ -2326,10 +2326,10 @@ def aspect_fit_warning(source_size, options=None):
 def normalize_render_options(opts=None):
     o = {**RENDER_DEFAULTS, **(opts or {})}
     o['sub_font'] = _sanitize_font(o.get('sub_font'))
-    o['sub_size'] = _clamp(o['sub_size'], 10, 48, 36)
+    o['sub_size'] = _clamp(o['sub_size'], 8, 24, 15)
     o['sub_color'] = _hex_color(o['sub_color'], '#FFFFFF')
     o['sub_outline_color'] = _hex_color(o['sub_outline_color'], '#000000')
-    o['sub_outline'] = _clamp(o['sub_outline'], 0, 6, 4)
+    o['sub_outline'] = _clamp(o['sub_outline'], 0, 4, 2)
     o['sub_bold'] = bool(o['sub_bold']); o['sub_box'] = bool(o['sub_box'])
     o['sub_italic'] = bool(o.get('sub_italic'))
     o['sub_underline'] = bool(o.get('sub_underline'))
@@ -2348,7 +2348,7 @@ def normalize_render_options(opts=None):
     o['sub_scale_x'] = _clamp(o.get('sub_scale_x', 82), 50, 120, 82)
     o['sub_box_opacity'] = _clamp(o['sub_box_opacity'], 0.0, 1.0, 1.0)
     o['sub_position'] = o['sub_position'] if o['sub_position'] in ('bottom', 'top') else 'bottom'
-    o['sub_margin_v'] = _clamp(o['sub_margin_v'], 0, 200, 48)
+    o['sub_margin_v'] = _clamp(o['sub_margin_v'], 0, 80, 18)
     # Migrate removed modes: black/noise -> manual blur; keep OCR premium.
     if o['cover_mode'] in ('black','noise_inpaint','noise'): o['cover_mode']='blur'
     o['cover_mode'] = o['cover_mode'] if o['cover_mode'] in ('none', 'blur', 'ocr_bbox') else 'none'
@@ -2357,7 +2357,7 @@ def normalize_render_options(opts=None):
     o['cover_y'] = _clamp(o['cover_y'], 0, 96, 82.0)
     o['cover_width'] = _clamp(o.get('cover_width', 100), 4, 100, 100.0)
     o['cover_height'] = _clamp(o['cover_height'], 4, 60, 15.0)
-    o['cover_opacity'] = _clamp(o['cover_opacity'], 0.0, 1.0, 0.85)
+    o['cover_opacity'] = _clamp(o['cover_opacity'], 0.0, 1.0, 1.0)
     o['cover_blur'] = _clamp(o['cover_blur'], 1, 50, 20)
     o['cover_strength'] = _clamp(o['cover_strength'], 0, 100, 60)
     o['cover_sensitivity'] = _clamp(o['cover_sensitivity'], 0, 100, 50)
@@ -2405,10 +2405,14 @@ def subtitle_style(opts=None, output_size=None):
     height = int(output_size[1]) if output_size else 288
     # Scale theo cạnh ngắn để cùng preset không phình chữ ở video ngang 16:9
     # nhưng vẫn đủ lớn ở 9:16/1:1 như frame mẫu.
-    scale = max(0.5, (width * height) ** 0.5 / 768.0)  # 768x768 and 576x1024 both scale 1.0
+    # sub_size is in points on a 288px geometric-mean reference canvas,
+    # the same unit the UI preview uses: 15 -> 40px at 768x768, 75px at
+    # 1080x1920. (Previously render divided by 768 while preview divided
+    # by 288, so size 15 previewed ~2.7x larger than it rendered.)
+    scale = max(0.5, (width * height) ** 0.5 / 288.0)
     font_size = max(10, round(o['sub_size'] * scale))
     margin_x = max(8, round(width * 0.04))
-    margin_v = max(0, round(o['sub_margin_v'] * height / 768.0))
+    margin_v = max(0, round(o['sub_margin_v'] * height / 288.0))
     outline = max(0, round(o['sub_outline'] * scale))
     shadow = max(0, round(o['sub_shadow'] * scale))
     spacing = round(o['sub_letter_spacing'] * scale, 1)
@@ -2478,10 +2482,10 @@ def ass_from_srt(srt_path, ass_path, opts=None, output_size=None):
     o = normalize_render_options(opts)
     width = int(output_size[0]) if output_size else 384
     height = int(output_size[1]) if output_size else 288
-    scale = max(0.5, (width * height) ** 0.5 / 768.0)
+    scale = max(0.5, (width * height) ** 0.5 / 288.0)
     font_size = max(10, round(o['sub_size'] * scale))
     margin_x = max(8, round(width * 0.04))
-    margin_v = max(0, round(o['sub_margin_v'] * height / 768.0))
+    margin_v = max(0, round(o['sub_margin_v'] * height / 288.0))
     style = subtitle_style(o, (width, height))
     # force_style dùng khóa PlayResX=..; file ASS dùng hàng Style theo Format.
     kv = dict(part.split('=', 1) for part in style.split(',') if '=' in part)
@@ -2732,8 +2736,8 @@ def _expand_ocr_line_box(box, padding=100):
         scale = 1.0
     out = list(box)
     x, y, w, h = [float(v) for v in out[2:6]]
-    pad_x = (0.006 + 0.35 * h) * scale
-    pad_y = (0.003 + 0.18 * h) * scale
+    pad_x = (0.008 + 0.50 * h) * scale
+    pad_y = (0.005 + 0.30 * h) * scale
     x0, y0 = max(0.0, x - pad_x), max(0.0, y - pad_y)
     x1, y1 = min(1.0, x + w + pad_x), min(1.0, y + h + pad_y)
     # Quality guard: padding must never recreate a face/torso band.
@@ -3227,7 +3231,7 @@ def _blurred_cover_chain(src, dst, boxes, o, size, tag='c', use_enable=True, ocr
         return f'[{src}]null[{dst}]'
     sw, sh = _even_at_least(size[0]), _even_at_least(size[1])
     strength = (o['cover_strength'] if ocr else o.get('cover_blur', 20) * 2) / 100
-    shrink = max(4, round(6 + strength * 26))
+    shrink = max(8, round(10 + strength * 30))
     small_w = min(sw, _even_at_least(sw / shrink, 8))
     small_h = min(sh, _even_at_least(sh / shrink, 8))
     parts = [f'[{src}]split[cmain{tag}][csrc{tag}]',
@@ -3251,7 +3255,7 @@ def _blurred_cover_chain(src, dst, boxes, o, size, tag='c', use_enable=True, ocr
         base = (f'[{blurred[i]}]crop=w={cw}:h={ch}:x={cx}:y={cy},'
                 f'scale={w}:{h}:flags=bilinear,format=rgba'
                 + ('' if ocr else f",colorchannelmixer=aa={o.get('cover_opacity', 1):.3f}"))
-        feather = max(2, min(12, w // 4, h // 4))
+        feather = max(2, min(6, w // 6, h // 6))
         if w - 2 * feather >= 2 and h - 2 * feather >= 2:
             # Feathered alpha without geq: inset the opaque alpha, pad a
             # transparent border, blur the mask (SIMD boxblur, patch-size).
@@ -3654,14 +3658,20 @@ def _boundary_score(cv2, np, roi, mask):
 def _blur_roi(cv2, np, roi, mask=None):
     """Last-resort exact-box blur: text must not survive a failed mask."""
     k = max(15, min(71, (roi.shape[0] * 3 // 4) | 1))
-    small = cv2.resize(roi, (max(4, roi.shape[1] // 12), max(4, roi.shape[0] // 6)), interpolation=cv2.INTER_AREA)
+    small = cv2.resize(roi, (max(4, roi.shape[1] // 16), max(4, roi.shape[0] // 8)), interpolation=cv2.INTER_AREA)
     blurred = cv2.resize(small, (roi.shape[1], roi.shape[0]), interpolation=cv2.INTER_LINEAR)
     blurred = cv2.GaussianBlur(blurred, (k, k), 0)
     if mask is None:
+        # ROI already includes margins around the line, so keep the opaque
+        # area nearly full-ROI: a wide feather left glyph edges readable
+        # through the semi-transparent rim (screenshot band + residual).
         mask = np.zeros(roi.shape[:2], np.uint8)
-        feather = max(2, min(12, roi.shape[1] // 4, roi.shape[0] // 4))
-        mask[feather:-feather or None, feather:-feather or None] = 255
-        mask = cv2.GaussianBlur(mask, (0, 0), feather / 2)
+        feather = 3
+        mask[feather:-feather, feather:-feather] = 255
+    else:
+        # Dilate the filled glyph band so outline fragments just outside
+        # the mask are blurred too, not left as readable remnants.
+        mask = cv2.dilate(mask, np.ones((9, 9), np.uint8))
     return _alpha_blend_mask(cv2, np, roi, blurred, mask)
 
 
@@ -5002,7 +5012,7 @@ def run_unit_checks():
     assert aspect_bar_fraction((540,960),{'aspect_ratio':'1:1','aspect_mode':'fit'}) > 0.35
     assert 'Nền mờ' in aspect_fit_warning((540,960),{'aspect_ratio':'1:1','aspect_mode':'fit'})
     assert normalize_render_options({})['aspect_mode']=='blur_pad'
-    st=subtitle_style({'sub_size':16},(960,960)); assert 'PlayResX=960' in st and 'FontSize=20' in st and 'MarginL=38' in st and 'MarginR=38' in st and 'WrapStyle=0' in st
+    st=subtitle_style({'sub_size':15},(768,768)); assert 'PlayResX=768' in st and 'FontSize=40' in st and 'MarginV=48' in st and 'MarginL=31' in st and 'MarginR=31' in st and 'WrapStyle=0' in st
     for mode,needle in (('fit','pad=1080:1920'),('fill','crop=1080:1920'),('blur_pad','boxblur')):
         af,asz=aspect_filter('v0','v1',(1920,1080),{'aspect_ratio':'9:16','aspect_mode':mode,'aspect_offset_x':25})
         assert asz==(1080,1920) and needle in af and 'setsar=1' in af
@@ -5012,8 +5022,8 @@ def run_unit_checks():
             _default_sub['sub_outline'], _default_sub['sub_bold'], _default_sub['sub_italic'],
             _default_sub['sub_weight'], _default_sub['sub_scale_x'], _default_sub['sub_box'],
             _default_sub['sub_position'], _default_sub['sub_margin_v']) == \
-        ('Arial Narrow', 36, '#FFFFFF', 5, True, True, 900, 82, False, 'bottom', 48)
-    for _size, _font, _outline in (((1080, 1920), 68, 9), ((1920, 1080), 68, 9), ((1080, 1080), 51, 7)):
+        ('Arial Narrow', 15, '#FFFFFF', 2, True, True, 900, 82, False, 'bottom', 18)
+    for _size, _font, _outline in (((1080, 1920), 75, 10), ((1920, 1080), 75, 10), ((1080, 1080), 56, 8), ((768, 768), 40, 5)):
         _dst = subtitle_style({}, _size)
         for _needle in ('FontName=Arial Narrow', f'FontSize={_font}', 'PrimaryColour=&H00FFFFFF&',
                         'OutlineColour=&H00000000&', 'Bold=-1', 'Italic=-1', 'ScaleX=82',
@@ -5029,7 +5039,7 @@ def run_unit_checks():
                          encoding='utf-8')
         assert ass_from_srt(_srt2, _ass2, {}, (1920, 1080))
         _ro = _ass2.read_text(encoding='utf-8')
-        assert 'Arial Narrow,68' in _ro and ',82,100,' in _ro and 'TE SIMȚI ÎMPINS' in _ro
+        assert 'Arial Narrow,75' in _ro and ',82,100,' in _ro and 'TE SIMȚI ÎMPINS' in _ro
     _douyin_url_unit_check()
     _compat_api_unit_check()
     _cookie_unit_check()
@@ -5070,7 +5080,7 @@ def run_unit_checks():
     # Perf regression: no per-pixel geq, no full-res blurred branch split;
     # patches crop from the low-res branch and feather via an alpha mask.
     assert 'geq=' not in ocr_chain and 'alphamerge' in ocr_chain and 'alphaextract' in ocr_chain
-    assert 'scale=40:22' in ocr_chain and 'scale=1280:720' not in ocr_chain
+    assert 'scale=32:18' in ocr_chain and 'scale=1280:720' not in ocr_chain
     # Uneven-length lines at one baseline: each time segment keeps its own
     # exact width -- long line fully covered, short line not over-covered,
     # and fragments merge only within the same time/baseline.

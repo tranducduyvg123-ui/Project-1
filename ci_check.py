@@ -50,7 +50,7 @@ for needle in ('.logpanel{max-height:132px','.techlog{max-height:104px','.dash{g
     assert needle in css, f'queue compact CSS lost: {needle}'
 for needle in ('data-color-target="subColor"','data-preset="reset"','safe-bottom'):
     assert needle in html, f'Style polish HTML lost: {needle}'
-for needle in ('previewH/6.8','data-color-target','preset reset'):
+for needle in ('Math.sqrt(previewW*previewH)/288','data-color-target','preset reset'):
     assert needle in js or needle=='preset reset', f'Style polish JS lost: {needle}'
 assert "b.dataset.preset==='reset'" in js, 'Style reset preset lost'
 for needle in ('.tabs{display:grid;grid-template-columns:repeat(4','.safezone{inset:8% 6% 18%','#subPreviewText{position:absolute','.swatches button{width:22px'):

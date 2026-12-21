@@ -33,10 +33,10 @@ class Options(BaseModel):
     voice_volume: Optional[int] = Field(None, ge=-50, le=50)
     # Style phụ đề mặc định: Arial Narrow trắng đậm nghiêng, viền đen dày ôm chữ
     sub_font: str = Field('Arial Narrow', max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9 .&'_-]{0,63}$")
-    sub_size: int = Field(36, ge=10, le=48)
+    sub_size: int = Field(15, ge=8, le=24)
     sub_color: str = Field('#FFFFFF', pattern=r'^#[0-9A-Fa-f]{6}$')
     sub_outline_color: str = Field('#000000', pattern=r'^#[0-9A-Fa-f]{6}$')
-    sub_outline: int = Field(5, ge=0, le=6)
+    sub_outline: int = Field(2, ge=0, le=4)
     sub_bold: bool = True
     sub_italic: bool = True
     sub_underline: bool = False
@@ -49,7 +49,7 @@ class Options(BaseModel):
     sub_box: bool = False
     sub_box_opacity: float = Field(1.0, ge=0, le=1)
     sub_position: Literal['bottom', 'top'] = 'bottom'
-    sub_margin_v: int = Field(48, ge=0, le=200)
+    sub_margin_v: int = Field(18, ge=0, le=80)
     # Che chữ/nội dung gốc
     cover_mode: Literal['none', 'blur', 'ocr_bbox'] = 'none'
     @field_validator('cover_mode', mode='before')
@@ -61,7 +61,7 @@ class Options(BaseModel):
     cover_y: float = Field(82, ge=0, le=96)
     cover_width: float = Field(100, ge=4, le=100)
     cover_height: float = Field(15, ge=4, le=60)
-    cover_opacity: float = Field(0.85, ge=0, le=1)
+    cover_opacity: float = Field(1.0, ge=0, le=1)
     cover_blur: int = Field(20, ge=1, le=50)
     cover_strength: int = Field(60, ge=0, le=100)
     cover_sensitivity: int = Field(50, ge=0, le=100)

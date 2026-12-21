@@ -83,8 +83,8 @@ function options() {
 document.querySelectorAll('input[name=gender]').forEach(r=>r.addEventListener('change',()=>api('/api/voice-gender',post({gender:r.value})).catch(e=>toast(e.message,true))));
 // Persist the whole UI setup so a restart does not forget style/cover/aspect.
 const UI_OPTION_IDS=['dub','subs','bg','voiceProfile','voiceRate','voicePitch','voiceVolume','subFont','subSize','subColor','subOutlineColor','subOutline','subBold','subItalic','subUnderline','subWeight','subShadow','subShadowColor','subLetterSpacing','subLineSpacing','subScaleX','subBox','subBoxOpacity','subPosition','subMarginV','coverMode','coverRegion','coverX','coverY','coverWidth','coverHeight','coverOpacity','coverBlur','coverStrength','coverSensitivity','coverPadding','musicEnabled','musicVolume','musicFadeIn','musicFadeOut','musicDucking','exportSpeed','aspectRatio','aspectMode','aspectOffsetX','aspectOffsetY'];
-function saveUiOptions(){try{const o={};UI_OPTION_IDS.forEach(id=>{const e=document.getElementById(id);if(e)o[id]=e.type==='checkbox'?e.checked:e.value;});o._langs=[...document.querySelectorAll('#langs input:checked')].map(i=>i.value);localStorage.setItem('vdt-ui-options-v1',JSON.stringify(o));}catch{}}
-function restoreUiOptions(){try{const o=JSON.parse(localStorage.getItem('vdt-ui-options-v1')||'null');if(!o)return;UI_OPTION_IDS.forEach(id=>{const e=document.getElementById(id);if(e&&id in o){if(e.type==='checkbox')e.checked=!!o[id];else e.value=o[id];e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));}});if(Array.isArray(o._langs)&&o._langs.length)document.querySelectorAll('#langs input').forEach(i=>i.checked=o._langs.includes(i.value));}catch{}}
+function saveUiOptions(){try{const o={};UI_OPTION_IDS.forEach(id=>{const e=document.getElementById(id);if(e)o[id]=e.type==='checkbox'?e.checked:e.value;});o._langs=[...document.querySelectorAll('#langs input:checked')].map(i=>i.value);localStorage.setItem('vdt-ui-options-v2',JSON.stringify(o));}catch{}}
+function restoreUiOptions(){try{let o=JSON.parse(localStorage.getItem('vdt-ui-options-v2')||'null');if(!o){o=JSON.parse(localStorage.getItem('vdt-ui-options-v1')||'null');if(o){/* v1 used a 768px render scale vs 288px preview; convert saved values */if(Number(o.subSize)>24)o.subSize=String(Math.round(Number(o.subSize)/2.4));if(Number(o.subOutline)>2)o.subOutline='2';if(Number(o.subMarginV)>30)o.subMarginV=String(Math.round(Number(o.subMarginV)/2.67));if(o.coverOpacity==='85')o.coverOpacity='100';}}if(!o)return;UI_OPTION_IDS.forEach(id=>{const e=document.getElementById(id);if(e&&id in o){if(e.type==='checkbox')e.checked=!!o[id];else e.value=o[id];e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));}});if(Array.isArray(o._langs)&&o._langs.length)document.querySelectorAll('#langs input').forEach(i=>i.checked=o._langs.includes(i.value));}catch{}}
 document.addEventListener('change',saveUiOptions);document.addEventListener('input',saveUiOptions);
 $('#bg').addEventListener('input', () => { $('#bgOut').textContent = $('#bg').value + '%'; });
 $('#musicEnabled').addEventListener('change', () => { $('#musicFields').hidden = !$('#musicEnabled').checked; });
@@ -618,8 +618,8 @@ function updatePreview() {
   const sr=(previewItem?.width && previewItem?.height) ? previewItem.width/previewItem.height : 16/9, tr=o.aspect_ratio==='original' ? sr : (ratios[o.aspect_ratio]||sr);
   box.style.aspectRatio=String(tr); box.style.width=`min(100%, calc(44vh * ${tr}))`; box.style.marginInline='auto';
   const previewW=box.clientWidth||384, previewH=box.clientHeight||previewW/tr;
-  txt.style.fontSize=Math.max(10,Math.min(o.sub_size*previewW/288,previewH/6.8,34))+'px';
-  const safeMargin=Math.max(6,Math.min(o.sub_margin_v*previewH/540,previewH*.16));
+  txt.style.fontSize=(o.sub_size*Math.sqrt(previewW*previewH)/288)+'px';
+  const safeMargin=o.sub_margin_v*previewH/288;
   txt.style.top=o.sub_position==='top'?safeMargin+'px':'auto';
   txt.style.bottom=o.sub_position==='top'?'auto':safeMargin+'px';
   const scene=$('#aspectScene'), bg=$('#aspectBg');
@@ -804,13 +804,13 @@ function syncCoverCards(){syncCoverSections();}
 document.addEventListener('click',e=>{const b=e.target.closest('[data-cover]');if(b){$('#coverMode').value=b.dataset.cover;syncCoverCards();updatePreview();}});
 $('#coverMode').addEventListener('change',syncCoverCards); syncCoverCards();
 $('#sampleText').addEventListener('input',()=>{$('#subPreviewText').textContent=$('#sampleText').value||' ';});
-const PRESETS={reference:{sampleText:'TE SIMȚI ÎMPINS DE LA SPATE DE GRIJI?',subFont:'Arial Narrow',subSize:24,subColor:'#ffffff',subPosition:'bottom',subOutlineColor:'#000000',subOutline:5,subMarginV:18,subBold:true,subItalic:true,subUnderline:false,subWeight:900,subShadow:0,subShadowColor:'#000000',subLetterSpacing:0,subLineSpacing:1.05,subScaleX:82,subBox:false,subBoxOpacity:100},
-old:{subFont:'Arial',subSize:16,subColor:'#ffffff',subOutline:2,subBold:false,subItalic:false,subWeight:400,subScaleX:100,subBox:false,coverMode:'none'},
-yellow:{subSize:26,subColor:'#ffe600',subOutline:3,subBold:true,subItalic:false,subScaleX:100,subBox:false,coverMode:'none'},
-box:{subSize:24,subColor:'#ffffff',subOutline:0,subBold:true,subItalic:false,subScaleX:100,subBox:true,subBoxOpacity:100,coverMode:'none'},
-blur:{subSize:24,subBold:true,coverMode:'blur',coverRegion:'bottom',coverX:0,coverY:82,coverWidth:100,coverHeight:18},
-ocr:{subSize:24,subBold:true,coverMode:'ocr_bbox',coverSensitivity:70},
-reset:{sampleText:'TE SIMȚI ÎMPINS DE LA SPATE DE GRIJI?',subFont:'Arial Narrow',subSize:24,subColor:'#ffffff',subPosition:'bottom',subOutlineColor:'#000000',subOutline:5,subMarginV:18,subBold:true,subItalic:true,subUnderline:false,subWeight:900,subShadow:0,subShadowColor:'#000000',subLetterSpacing:0,subLineSpacing:1.05,subScaleX:82,subBox:false,subBoxOpacity:100,coverMode:'blur',coverRegion:'bottom',coverStrength:60,coverSensitivity:70,coverPadding:100,coverX:0,coverY:82,coverWidth:100,coverHeight:18,coverBlur:20,coverOpacity:100,aspectRatio:'original',aspectMode:'blur_pad',aspectOffsetX:0,aspectOffsetY:0,safeZoneToggle:false}};
+const PRESETS={reference:{sampleText:'TE SIMȚI ÎMPINS DE LA SPATE DE GRIJI?',subFont:'Arial Narrow',subSize:15,subColor:'#ffffff',subPosition:'bottom',subOutlineColor:'#000000',subOutline:2,subMarginV:18,subBold:true,subItalic:true,subUnderline:false,subWeight:900,subShadow:0,subShadowColor:'#000000',subLetterSpacing:0,subLineSpacing:1.05,subScaleX:82,subBox:false,subBoxOpacity:100},
+old:{subFont:'Arial',subSize:9,subColor:'#ffffff',subOutline:1,subBold:false,subItalic:false,subWeight:400,subScaleX:100,subBox:false,coverMode:'none'},
+yellow:{subSize:16,subColor:'#ffe600',subOutline:1,subBold:true,subItalic:false,subScaleX:100,subBox:false,coverMode:'none'},
+box:{subSize:15,subColor:'#ffffff',subOutline:0,subBold:true,subItalic:false,subScaleX:100,subBox:true,subBoxOpacity:100,coverMode:'none'},
+blur:{subSize:15,subBold:true,coverMode:'blur',coverRegion:'bottom',coverX:0,coverY:82,coverWidth:100,coverHeight:18},
+ocr:{subSize:15,subBold:true,coverMode:'ocr_bbox',coverSensitivity:70},
+reset:{sampleText:'TE SIMȚI ÎMPINS DE LA SPATE DE GRIJI?',subFont:'Arial Narrow',subSize:15,subColor:'#ffffff',subPosition:'bottom',subOutlineColor:'#000000',subOutline:2,subMarginV:18,subBold:true,subItalic:true,subUnderline:false,subWeight:900,subShadow:0,subShadowColor:'#000000',subLetterSpacing:0,subLineSpacing:1.05,subScaleX:82,subBox:false,subBoxOpacity:100,coverMode:'blur',coverRegion:'bottom',coverStrength:60,coverSensitivity:70,coverPadding:100,coverX:0,coverY:82,coverWidth:100,coverHeight:18,coverBlur:20,coverOpacity:100,aspectRatio:'original',aspectMode:'blur_pad',aspectOffsetX:0,aspectOffsetY:0,safeZoneToggle:false}};
 document.addEventListener('click',e=>{const sw=e.target.closest('[data-color-target]');if(sw){const el=$('#'+sw.dataset.colorTarget);if(el){el.value=sw.dataset.colorValue;updatePreview();}return;}
  const b=e.target.closest('[data-preset]');if(!b)return;const pr=PRESETS[b.dataset.preset];
  Object.entries(pr).forEach(([k,v])=>{const el=$('#'+k);if(!el)return;if(el.type==='checkbox')el.checked=v;else el.value=v;});
