@@ -1075,7 +1075,7 @@ def _gemini_generate(system, payload, max_tokens=4096):
            + urllib.parse.quote(model, safe='') + ':generateContent')
     body = json.dumps({'systemInstruction': {'parts': [{'text': system}]},
                        'contents': [{'role': 'user', 'parts': [{'text': payload}]}],
-                       'generationConfig': {'maxOutputTokens': max_tokens, 'temperature': 0.2,
+                       'generationConfig': {'maxOutputTokens': max_tokens, 'temperature': 0.1,
                                             'responseMimeType': 'application/json'}}).encode('utf-8')
     req = urllib.request.Request(url, data=body, method='POST',
                                  headers={'Content-Type': 'application/json', 'x-goog-api-key': key})
@@ -1157,7 +1157,7 @@ def _compat_generate(provider, system, payload, max_tokens=4096):
     model = _RETIRED_MODELS.get(provider, {}).get(model, model)
     if not model or len(model) > 120 or any(ch.isspace() for ch in model):
         raise RuntimeError(f'Tên mô hình {label} chưa đúng.')
-    body = json.dumps({'model': model, 'temperature': 0.2, 'max_tokens': max_tokens,
+    body = json.dumps({'model': model, 'temperature': 0.1, 'max_tokens': max_tokens,
                        'messages': [{'role': 'system', 'content': system},
                                     {'role': 'user', 'content': payload}]}).encode('utf-8')
     req = urllib.request.Request(base + '/chat/completions', data=body, method='POST',
@@ -1187,7 +1187,7 @@ def provider_generate(system, payload, max_tokens=4096):
     model = os.environ.get('CLAUDE_MODEL', 'claude-sonnet-5-5')
     try:
         msg = anthropic.Anthropic().messages.create(
-            model=model, temperature=0.2, max_tokens=max_tokens,
+            model=model, temperature=0.1, max_tokens=max_tokens,
             system=system, messages=[{'role': 'user', 'content': payload}])
     except Exception as e:
         code = getattr(e, 'status_code', None) or getattr(getattr(e, 'response', None), 'status_code', None)
@@ -1321,73 +1321,308 @@ def _parse_translation_output(raw, batch_len, first_index=0):
     return {}
 
 
-def _translation_issue_score(source, translated):
-    """0=good; higher=worse. Length/number issues are repairable, not fatal."""
+# ---------- Translation fidelity guards ----------
+# A fluent subtitle can still be a major mistranslation: 6岁 -> "8 ani",
+# a dropped "không/nu", an invented name/number, or context from the next
+# line leaking into this one.  These deterministic checks do not try to
+# judge style; they catch facts that must survive translation and feed the
+# exact issue back into a targeted repair call.  They are per-line, so one
+# bad sentence never rejects/retranslates the whole batch (build #48 lesson).
+_CN_DIGITS = {'零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '兩': 2,
+              '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8,
+              '九': 9}
+_CN_UNITS = {'十': 10, '百': 100, '千': 1000, '万': 10000, '萬': 10000,
+             '亿': 100000000, '億': 100000000}
+_WORD_NUMBERS = {
+    # Romanian (target in the current production workflow)
+    'zero': 0, 'unu': 1, 'una': 1, 'doi': 2, 'două': 2, 'doua': 2,
+    'trei': 3, 'patru': 4, 'cinci': 5, 'șase': 6, 'sase': 6,
+    'șapte': 7, 'sapte': 7, 'opt': 8, 'nouă': 9, 'noua': 9, 'zece': 10,
+    'unsprezece': 11, 'doisprezece': 12, 'treisprezece': 13,
+    'paisprezece': 14, 'cincisprezece': 15, 'șaisprezece': 16,
+    'saisprezece': 16, 'șaptesprezece': 17, 'saptesprezece': 17,
+    'optsprezece': 18, 'nouăsprezece': 19, 'nouasprezece': 19,
+    'douăzeci': 20, 'douazeci': 20, 'treizeci': 30, 'patruzeci': 40,
+    'cincizeci': 50, 'șaizeci': 60, 'saizeci': 60, 'șaptezeci': 70,
+    'saptezeci': 70, 'optzeci': 80, 'nouăzeci': 90, 'nouazeci': 90,
+    'sută': 100, 'suta': 100, 'mie': 1000, 'mii': 1000,
+    'milion': 1000000, 'milioane': 1000000,
+    # Vietnamese
+    'không': 0, 'một': 1, 'mốt': 1, 'hai': 2, 'ba': 3, 'bốn': 4,
+    'năm': 5, 'lăm': 5, 'sáu': 6, 'bảy': 7, 'tám': 8, 'chín': 9,
+    'mười': 10, 'mươi': 10, 'trăm': 100, 'nghìn': 1000, 'ngàn': 1000,
+    'triệu': 1000000, 'tỷ': 1000000000,
+    # English
+    'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5, 'six': 6,
+    'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10, 'eleven': 11,
+    'twelve': 12, 'thirteen': 13, 'fourteen': 14, 'fifteen': 15,
+    'sixteen': 16, 'seventeen': 17, 'eighteen': 18, 'nineteen': 19,
+    'twenty': 20, 'thirty': 30, 'forty': 40, 'fifty': 50, 'sixty': 60,
+    'seventy': 70, 'eighty': 80, 'ninety': 90, 'hundred': 100,
+    'thousand': 1000, 'million': 1000000, 'billion': 1000000000,
+}
+_HALF_WORDS = {'jumătate', 'jumatate', 'nửa', 'half'}
+
+
+def _cn_number_value(text):
+    """Value of a Chinese numeral run, incl. 十/百/万/亿 and 点 decimals."""
+    text = str(text or '')
+    if '点' in text or '點' in text:
+        whole, _, frac = text.replace('點', '点').partition('点')
+        digits = ''.join(str(_CN_DIGITS.get(ch, '')) for ch in frac)
+        if not digits:
+            return None
+        return (_cn_number_value(whole) or 0) + int(digits) / (10 ** len(digits))
+    total = section = number = 0
+    seen = False
+    for ch in text:
+        if ch in _CN_DIGITS:
+            number = _CN_DIGITS[ch]; seen = True
+        elif ch in _CN_UNITS:
+            unit = _CN_UNITS[ch]; seen = True
+            if unit >= 10000:
+                section = (section + number) * unit
+                total += section; section = 0
+            else:
+                section += (number or 1) * unit
+            number = 0
+        else:
+            return None
+    return float(total + section + number) if seen else None
+
+
+def _number_values(text):
+    """Multiset of numeric values: digits, Chinese numerals, number words.
+
+    Comparing values (not merely "some number exists") is what catches
+    六岁 -> "Are 8 ani" and invented numbers.  Spelled-out Romanian /
+    Vietnamese / English numbers count the same as digits.
+    """
+    from collections import Counter
+    src = str(text or '')
+    values = []
+    # Chinese percent: 百分之六点五 = 6.5 (the % itself is checked apart).
+    consumed = []
+    for m in re.finditer(r'百分之([零〇一二两兩三四五六七八九十百千万萬亿億点點]+)', src):
+        value = _cn_number_value(m.group(1))
+        if value is not None:
+            values.append(round(value, 4)); consumed.append(m.span())
+    # Chinese numerals only where they carry a fact: a unit/measure/age/
+    # money/time follows, an ordinal 第 precedes, or the run itself has a
+    # place unit/decimal.  一下/一起/一个/一点 are grammar, not numbers.
+    for m in re.finditer(r'[零〇一二两兩三四五六七八九十百千万萬亿億点點]+', src):
+        if any(a <= m.start() < b for a, b in consumed):
+            continue
+        run, after = m.group(0), src[m.end():m.end() + 1]
+        before = src[m.start() - 1:m.start()]
+        if run == '一' and after in '个個下起点儿些样樣边邊':
+            continue
+        factual = (before == '第' or after in '岁歲年个月個月日号號天小时時分钟分鐘秒元块塊钱錢'
+                   '人次倍公里米厘米斤公斤克升毫升%％' or
+                   any(ch in run for ch in '十百千万萬亿億点點') or
+                   (len(run) >= 2 and after in '，。！？!?；;：:、 '))
+        if not factual:
+            continue
+        value = _cn_number_value(run)
+        if value is None:
+            continue
+        if after == '半' or src[m.end() + 1:m.end() + 2] == '半':
+            value += 0.5  # 六岁半 / 三个半小时: 半 belongs to the value
+        values.append(round(value, 4))
+    # Arabic digits, Romanian/Vietnamese decimal comma and thousand dots.
+    for raw in re.findall(r'\d+(?:[.,]\d+)*', src):
+        try:
+            if re.fullmatch(r'\d{1,3}(?:[.,]\d{3})+', raw):
+                value = float(re.sub(r'[.,]', '', raw))
+            else:
+                value = float(raw.replace(',', '.'))
+        except ValueError:
+            continue
+        values.append(round(value, 4))
+    # Number words with simple compounds (douăzeci și unu, hai mươi mốt,
+    # twenty-one, două sute).  Connectors only join number words.
+    tokens = re.findall(r"[^\W\d_]+(?:-[^\W\d_]+)?", src.casefold(), flags=re.UNICODE)
+    flat = []
+    for tok in tokens:
+        flat.extend(tok.split('-'))
+    total = current = 0.0
+    in_number = False
+    half = False
+    def flush():
+        nonlocal total, current, in_number
+        if in_number:
+            values.append(round(total + current, 4))
+        total = current = 0.0; in_number = False
+    for tok in flat:
+        if tok in _HALF_WORDS:
+            half = True; flush(); continue
+        if tok in ('și', 'si', 'và', 'and') and in_number:
+            continue
+        if tok not in _WORD_NUMBERS:
+            flush(); continue
+        value = _WORD_NUMBERS[tok]
+        if tok in ('mươi',) and 0 < current < 10:
+            current *= 10  # hai mươi = 20, not 2 + 10
+        elif value >= 100:
+            current = max(current, 1) * value
+            if value >= 1000:
+                total += current; current = 0
+        else:
+            current += value
+        in_number = True
+    flush()
+    if half:
+        integers = [i for i, v in enumerate(values) if float(v).is_integer()]
+        if integers:
+            values[integers[-1]] = round(values[integers[-1]] + 0.5, 4)
+        else:
+            values.append(0.5)
+    return Counter(values)
+
+
+def _must_keep_terms(text):
+    """Latin proper names / brands / codes that must survive verbatim."""
+    src = str(text or '')
+    terms = []
+    patterns = (
+        r'\b[A-ZĂÂÎȘȚ][a-zăâîșț]+(?: [A-ZĂÂÎȘȚ][a-zăâîșț]+)+\b',  # Qiu Shui
+        r'\b[A-Z][a-z]+[A-Z][A-Za-z]*\b',                            # iPhone-like
+        r'\b[A-Z]{2,}(?:[- ][A-Z0-9]{1,})*\b',                       # acronyms
+        r'\b[A-Za-z]+[- ][A-Z0-9]+\b',                               # model codes
+        r'\b[A-Za-z]+\d+(?:[-.][A-Za-z0-9]+)*\b',                    # RTX3050, X2
+    )
+    for pattern in patterns:
+        for term in re.findall(pattern, src):
+            term = term.strip()
+            if len(term) >= 3 and term.casefold() not in {t.casefold() for t in terms}:
+                terms.append(term)
+    return terms
+
+
+def _translation_glossary(segs):
+    """One spelling per name/brand for the whole video, all batches.
+
+    Multi-word/CamelCase/acronym/code terms always qualify; a single
+    capitalised word qualifies when it recurs or appears mid-sentence, so
+    sentence-initial grammar words do not become fake glossary entries.
+    """
+    from collections import Counter
+    counts = Counter()
+    mid_sentence = Counter()
+    strong = set()
+    for seg in segs or []:
+        text = str(seg.get('text') or '')
+        for term in _must_keep_terms(text):
+            counts[term] += 1; strong.add(term)
+        kept_spans = [m.span() for term in _must_keep_terms(text)
+                      for m in re.finditer(re.escape(term), text)]
+        for m in re.finditer(r'\b[A-ZĂÂÎȘȚ][a-zăâîșț]{2,}\b', text):
+            before = text[:m.start()].rstrip()
+            if any(a <= m.start() < b for a, b in kept_spans):
+                continue  # already counted as part of a multi-word name
+            counts[m.group(0)] += 1
+            if before and before[-1] not in '.!?。！？':
+                mid_sentence[m.group(0)] += 1
+    terms = [t for t, n in counts.items()
+             if t in strong or (n >= 2 and mid_sentence[t] >= 1)]
+    return sorted(terms, key=lambda t: (-counts[t], t))[:60]
+
+
+def _negation_present(text):
+    src = str(text or '')
+    # Chinese: 不过/不但/不管/不错 are not negation of the main clause.
+    zh = re.sub(r'不过|不但|不管|不错|不仅', '', src)
+    if re.search(r'[不没沒别別无無未勿莫非]', zh):
+        return True
+    low = ' ' + src.casefold() + ' '
+    return bool(re.search(
+        r"\b(nu|nici|fără|fara|niciodată|niciodata|nimeni|nimic|n-am|n-ai|"
+        r"n-are|n-a|nu-i|không|chẳng|chưa|đừng|chớ|not|no|never|without|"
+        r"n't|don't|doesn't|didn't|can't|cannot|won't)\b", low))
+
+
+def _translation_issues(source, translated, target_code='ro'):
+    """(hard, soft) issue labels for one translated line.
+
+    Hard = a fact changed (number/name/negation/question) or the line is
+    unusable; it always earns a targeted repair.  Soft = length/style
+    drift; repaired only within a cap so a provider quirk cannot stall
+    the job.  Neither ever rejects the whole batch.
+    """
     text = _clean_translation_text(translated)
-    if not text or sum(ch.isalpha() for ch in text) < 2:
-        return 99.0
     src = str(source.get('text') or '')
+    hard, soft = [], []
+    if not text or (sum(ch.isalpha() for ch in text) < 2
+                    and not any(ch.isdigit() for ch in text)):
+        return ['empty'], []
     seconds = max(0.2, float(source.get('end', 0)) - float(source.get('start', 0)))
     limit = max(24, min(90, int(seconds * 15)))
-    score = 0.0
     if len(text) > limit * 1.35 + 10:
-        score += min(3.0, 1.0 + (len(text) - limit) / max(20.0, limit))
-    def numbers(value):
-        vals = []
-        for n in re.findall(r'\d+(?:[.,]\d+)?', str(value)):
-            vals.append(n.replace(',', '.').lstrip('0') or '0')
-        return vals
-    have = numbers(text)
-    for n in numbers(src):
-        if n not in have:
-            score += 2.0
-    # Original CJK surviving into a non-CJK dub is a real failure; ordinary
-    # length/number drift is not worth discarding the whole batch for.
+        soft.append('too_long_for_slot')
+    # Numbers: exact value multiset, both directions (changed, dropped
+    # and invented numbers are all major mistranslations).
+    want, have = _number_values(src), _number_values(text)
+    if want != have:
+        # A lone spelled "một/one" is often just an article; do not burn a
+        # repair on it when the source carried no number at all.
+        extra = have - want
+        if not (not want and sum(extra.values()) == 1 and list(extra) == [1.0]):
+            hard.append('number_changed')
+    if re.search(r'百分|%|％', src) and not re.search(
+            r'(?i)%|\b(procent|percent|phần trăm)\b', text):
+        hard.append('percent_dropped')
+    for term in _must_keep_terms(src):
+        if term.casefold() not in text.casefold():
+            hard.append('name_or_brand_changed')
+            break
+    if _negation_present(src) != _negation_present(text):
+        hard.append('negation_changed')
+    if ('?' in src or '？' in src or '吗' in src or '嗎' in src) and '?' not in text:
+        hard.append('question_changed')
+    elif re.search(r'为什么|怎么|什么|谁|哪里|多少|几岁|是不是|有没有|能不能|要不要', src) \
+            and '?' not in text:
+        soft.append('question_mark_missing')
+    if '?' in text and not re.search(r'[?？吗嗎]|为什么|怎么|什么|谁|哪里|多少|几岁|是不是|有没有|能不能|要不要', src):
+        soft.append('question_added')
+    if ('!' in src or '！' in src) and '!' not in text:
+        soft.append('exclamation_dropped')
     if re.search(r'[\u3400-\u9fff]', src) and re.search(r'[\u3400-\u9fff]', text):
-        score += 5.0
+        hard.append('source_text_left')
     if text.casefold() == src.strip().casefold() and len(text) > 3:
-        score += 2.0
-    # Sanity: provider artifacts, placeholder text and degenerate
-    # repetition are nonsense subtitles even when length/numbers pass.
+        soft.append('untranslated')
     if re.search(r'(?i)\b(json|translation|translated text|here is|as an ai)\b|[{}\[\]]', text):
-        score += 4.0
+        hard.append('provider_artifact')
     words = [w.casefold() for w in re.findall(r'[^\W\d_]+', text, flags=re.UNICODE)]
     if len(words) >= 6:
         from collections import Counter
         most = Counter(words).most_common(1)[0][1]
-        if most / len(words) > 0.45:
-            score += 4.0
         bigrams = list(zip(words, words[1:]))
-        if bigrams and Counter(bigrams).most_common(1)[0][1] >= 3:
-            score += 3.0
-    # Extreme expansion vs source load usually means hallucinated content
-    # (CJK units already weight syllables); extreme shrink drops meaning.
+        if most / len(words) > 0.45 or \
+                (bigrams and Counter(bigrams).most_common(1)[0][1] >= 3):
+            hard.append('repetition')
     src_units, dst_units = _text_units(src), _text_units(text)
     if src_units >= 12 and dst_units > src_units * 2.6:
-        score += 2.0
+        soft.append('possible_added_content')
     if src_units >= 20 and dst_units < src_units * 0.35:
-        score += 2.0
-    # Sanity signals (repairable only, never fatal): dropped negation,
-    # question/exclamation, percent/Chinese numerals, Latin brand names.
-    low = text.casefold()
-    if re.search(r'[\u4e0d\u6ca1\u522b\u7121\u65e0]', src) and not re.search(
-            r'\b(nu|nici|fără|fara|n-am|n-ai|n-are|n-a|nu-i)\b', low):
-        score += 2.0
-    if ('?' in src or '\uff1f' in src) and '?' not in text:
-        score += 1.0
-    if ('!' in src or '\uff01' in src) and '!' not in text:
-        score += 1.0
-    if re.search(r'\u767e\u5206|%|\uff05|[\u4e00\u4e8c\u4e24\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341\u767e\u5343\u4e07\u4ebf]+', src) and not (
-            numbers(text) or re.search(
-                r'(?i)\b(unu|doi|două|trei|patru|cinci|șase|șapte|opt|nouă|zece|'
-                r'sută|mie|mii|milion|procent|sfert|jumătate)\b', text)):
-        score += 2.0
-    for brand in re.findall(r'[A-Za-z][A-Za-z0-9]*(?:[- ][A-Z][A-Za-z0-9]*)+|'
-                            r'[A-Z][a-z]+[A-Z][A-Za-z]*|'
-                            r'(?<![A-Za-z])[A-Z][a-z]{2,}(?![A-Za-z])', src):
-        if brand.casefold() not in low:
-            score += 2.0
-            break
+        soft.append('possible_dropped_content')
+    return hard, soft
+
+
+def _translation_issue_score(source, translated):
+    """0=good; higher=worse.  Hard fact errors outweigh style drift."""
+    hard, soft = _translation_issues(source, translated)
+    if 'empty' in hard:
+        return 99.0
+    score = 0.0
+    for issue in hard:
+        score += 4.0 if issue in ('provider_artifact', 'repetition',
+                                  'source_text_left') else 3.0
+    score += 1.0 * len(soft)
+    if 'too_long_for_slot' in soft:
+        text = _clean_translation_text(translated)
+        seconds = max(0.2, float(source.get('end', 0)) - float(source.get('start', 0)))
+        limit = max(24, min(90, int(seconds * 15)))
+        score += min(2.0, (len(text) - limit) / max(20.0, limit))
     return score
 
 
@@ -1395,28 +1630,36 @@ def translate(segs, target_code, log, progress=None):
     segs = normalize_segments(segs)
     if not segs:
         return []
+    glossary = _translation_glossary(segs)
     system = (
         f"Bạn là biên dịch phụ đề video. Dịch từng câu sang {LANG_NAMES[target_code]}. "
-        "Đầu vào JSON gồm context_before, lines, context_after. Chỉ dịch lines; ngữ cảnh chỉ để hiểu "
-        "người nói, quan hệ, đại từ, tên riêng và mạch hội thoại, tuyệt đối không gộp câu ngữ cảnh vào bản dịch. "
-        "Mỗi line có i, sec, max_chars, t. Trả về đúng một mảng JSON cùng số phần tử {i, t}, i giữ nguyên như đầu vào. "
-        "Dịch tự nhiên đúng giọng người nói, giữ một cách viết duy nhất cho mỗi tên riêng trong toàn video, "
-        "giữ đúng số/tuổi/đơn vị, không tự thêm thông tin. max_chars chỉ là mục tiêu mềm để đọc kịp trong sec: "
+        "Đầu vào JSON gồm glossary, context_before, lines, context_after. Chỉ dịch lines; ngữ cảnh chỉ để hiểu "
+        "người nói, quan hệ, đại từ, tên riêng và mạch hội thoại, tuyệt đối không gộp câu ngữ cảnh, "
+        "không lấy thông tin/số/tên từ ngữ cảnh đưa vào line nếu line gốc không có. "
+        "Mỗi line có i, sec, max_chars, t và có thể có numbers, must_keep, fix, previous. "
+        "Trả về đúng một mảng JSON cùng số phần tử {i, t}, i giữ nguyên như đầu vào; không gộp, tách, "
+        "đảo thứ tự hay chuyển ý giữa các line, vì mỗi line khóa với một khoảng thời gian phụ đề/giọng đọc. "
+        "TRUNG THỰC TUYỆT ĐỐI: chỉ dịch điều line gốc nói. Không bịa/thêm tên, số, tuổi, tiền, ngày, "
+        "quan hệ, nguyên nhân, phủ định hay kết luận không có trong line gốc; không bỏ phủ định, câu hỏi, "
+        "số/đơn vị, tên riêng, người nói/người được nói tới, mức độ chắc chắn (muốn/phải/có thể/đã/sẽ). "
+        "numbers là các giá trị số bắt buộc giữ đúng; must_keep và glossary phải giữ nguyên cách viết. "
+        "Nếu có fix/previous, đó là bản dịch trước bị lỗi: dịch lại line gốc và sửa đúng các lỗi trong fix, "
+        "không chép lại previous. "
+        "Dịch tự nhiên đúng giọng người nói. max_chars chỉ là mục tiêu mềm để đọc kịp trong sec: "
         "ưu tiên đủ ý và đúng số, không bỏ ý/số chỉ để ép độ dài. "
-        "Câu gốc từ nhận dạng giọng nói, có thể sai đồng âm hoặc bị cắt mảnh: hãy khôi phục ý đúng "
-        "theo ngữ cảnh, bổ sung tối thiểu khi ngữ cảnh rõ, không dịch máy móc câu vô nghĩa. "
-        "Giữ phủ định, câu hỏi/cảm thán, đại từ và giống ngữ pháp đúng người được nói tới. "
-        "Từ lóng/thành ngữ dịch theo nghĩa, không phiên âm pinyin; tên thương hiệu/sản phẩm Latin giữ nguyên. "
+        "Câu gốc từ nhận dạng giọng nói có thể sai đồng âm hoặc bị cắt mảnh: chỉ sửa khi ngữ cảnh làm rõ "
+        "một cách không mơ hồ và không đổi sự kiện; nếu vẫn mơ hồ, chọn cách diễn đạt trung tính, ít cụ thể "
+        "nhất mà vẫn đúng phần chắc chắn, tuyệt đối không đoán tên/số/phủ định/quan hệ. "
+        "Giữ phủ định và phạm vi phủ định, câu hỏi/cảm thán, đại từ/giống ngữ pháp đúng người được nói tới. "
+        "Từ lóng/thành ngữ dịch theo nghĩa, không phiên âm pinyin; tên người tiếng Trung phiên âm nhất quán "
+        "một cách viết trong toàn video, không dịch nghĩa tên; tên thương hiệu/sản phẩm Latin giữ nguyên. "
         "Số và phần trăm tiếng Trung đổi sang định dạng đích (10.000, 6,5, %). "
         "Dịch theo ý và thành ngữ tự nhiên của ngôn ngữ đích, không dịch từng chữ; "
         "đại từ/xưng hô phải nhất quán với ngữ cảnh, không đổi người nói. "
         "Chỉ trả về JSON, không giải thích, không dùng markdown."
     )
-    _names = sorted({m for s0 in segs for m in re.findall(
-        r'[A-Z][a-z]{2,}(?: [A-Z][a-z]{2,})+|[A-Z][a-z]+[A-Z][A-Za-z]*|'
-        r'[A-Za-z]+-[A-Z0-9]+', str(s0.get('text') or ''))})
-    if _names:
-        system += ' Tên riêng phải giữ nguyên một cách viết: ' + ', '.join(_names[:40]) + '.'
+    if glossary:
+        system += ' Glossary bắt buộc giữ nguyên cách viết: ' + ', '.join(glossary) + '.'
     if target_code == 'ro':
         system += ' Dùng dấu Romania ș/ț (comma-below), xưng hô tu/dumneavoastră đúng quan hệ người nói.'
 
@@ -1453,19 +1696,38 @@ def translate(segs, target_code, log, progress=None):
         best = {}
         best_score = {}
 
+        def line_constraints(i):
+            hard, soft = ([], [])
+            if i in best:
+                hard, soft = issues_for(i)  # incl. duplicate_of_other_line
+            return {
+                'numbers': sorted(_number_values(batch[i]['text']).elements()),
+                'must_keep': _must_keep_terms(batch[i]['text']),
+                **({'fix': hard + soft, 'previous': best[i]} if i in best and (hard or soft) else {}),
+            }
+
         def payload_for(indexes):
             # Context = neighbours of the requested lines (repair subsets
             # need their own neighbours, not just batch edges).
             lo = first + min(indexes); hi = first + max(indexes)
             requested = {first + i for i in indexes}
+            context = [segs[k]['text'] for k in range(max(0, lo - 8), lo)
+                       if k not in requested]
+            context_after = [segs[k]['text']
+                             for k in range(hi + 1, min(len(segs), hi + 9))
+                             if k not in requested]
+            relevant = [term for term in glossary
+                        if any(term.casefold() in str(t).casefold()
+                               for t in context + context_after +
+                               [batch[i]['text'] for i in indexes])]
             return json.dumps({
-                'context_before': [segs[k]['text'] for k in range(max(0, lo - 6), lo)
-                                   if k not in requested],
+                'glossary': relevant,
+                'context_before': context,
                 'lines': [{'i': i, 'sec': round(batch[i]['end'] - batch[i]['start'], 1),
                            'max_chars': max(24, min(90, int((batch[i]['end'] - batch[i]['start']) * 15))),
-                           't': batch[i]['text']} for i in indexes],
-                'context_after': [segs[k]['text'] for k in range(hi + 1, min(len(segs), hi + 7))
-                                  if k not in requested],
+                           't': batch[i]['text'], **line_constraints(i)}
+                          for i in indexes],
+                'context_after': context_after,
             }, ensure_ascii=False)
 
         def call(indexes, plain=False):
@@ -1474,9 +1736,18 @@ def translate(segs, target_code, log, progress=None):
                 lo = first + min(indexes); hi = first + max(indexes)
                 ctx = [segs[k]['text'] for k in range(max(0, lo - 4), lo)] + \
                       [segs[k]['text'] for k in range(hi + 1, min(len(segs), hi + 5))]
-                prompt = (f"Ngữ cảnh (chỉ để hiểu, không dịch): {' | '.join(ctx)}\n"
-                          f"Dịch từng dòng sau sang {LANG_NAMES[target_code]} theo ý tự nhiên, "
-                          f"giữ đúng số thứ tự, phủ định, đại từ và số/tuổi, "
+                constraints = '; '.join(
+                    f"{n + 1}: numbers={line_constraints(i)['numbers']}, "
+                    f"must_keep={line_constraints(i)['must_keep']}, "
+                    f"fix={line_constraints(i).get('fix', [])}, "
+                    f"previous={line_constraints(i).get('previous', '')!r}"
+                    for n, i in enumerate(indexes))
+                prompt = (f"Ngữ cảnh (chỉ để hiểu, không dịch, không lấy số/tên từ ngữ cảnh): {' | '.join(ctx)}\n"
+                          f"Glossary giữ nguyên cách viết: {', '.join(glossary)}\n"
+                          f"Ràng buộc từng dòng: {constraints}\n"
+                          f"Dịch từng dòng sau sang {LANG_NAMES[target_code]} theo ý tự nhiên và trung thực tuyệt đối: "
+                          f"không bịa/thêm/bỏ tên, số, phủ định, câu hỏi hay thông tin; giữ đúng số thứ tự, đại từ và số/tuổi; "
+                          f"nếu có fix/previous thì sửa lỗi đó, không chép previous; "
                           f"mỗi dòng một bản dịch, không giải thích:\n{lines}")
                 raw = provider_generate('Bạn là biên dịch phụ đề. Chỉ trả các dòng đã dịch.', prompt,
                                         max_tokens=max(500, len(indexes) * 100))
@@ -1493,27 +1764,60 @@ def translate(segs, target_code, log, progress=None):
             subset = _parse_translation_output(raw, len(indexes))
             return {indexes[k]: v for k, v in subset.items() if k < len(indexes)}
 
+        def issues_for(i):
+            if i not in best:
+                return ['empty'], []
+            hard, soft = _translation_issues(batch[i], best[i], target_code)
+            # Identical output for two different source lines usually means
+            # a shifted/duplicated translation, not dialogue repetition.
+            mine = _clean_translation_text(best[i]).casefold()
+            for j, other in best.items():
+                if j != i and _clean_translation_text(other).casefold() == mine \
+                        and batch[j]['text'].strip().casefold() != batch[i]['text'].strip().casefold():
+                    hard = hard + ['duplicate_of_other_line']
+                    break
+            return hard, soft
+
         def merge(candidate):
             for i, text in (candidate or {}).items():
                 if i not in range(len(batch)):
                     continue
                 score = _translation_issue_score(batch[i], text)
-                if i not in best or score < best_score[i]:
-                    best[i] = _clean_translation_text(text)
-                    best_score[i] = score
+                # A candidate duplicating another line's output for a
+                # different source is penalised at merge time too, so a
+                # later repair cannot replace a good line with a copy.
+                cleaned = _clean_translation_text(text)
+                if any(j != i and _clean_translation_text(other).casefold() == cleaned.casefold()
+                       and batch[j]['text'].strip().casefold() != batch[i]['text'].strip().casefold()
+                       for j, other in best.items()):
+                    score += 3.0
+                if i not in best:
+                    best[i] = cleaned; best_score[i] = score
+                else:
+                    # Equal score but fewer hard issues still wins: e.g. a
+                    # repair that breaks a duplicated line scores the same
+                    # as the (duplicate-penalised) incumbent it replaces.
+                    old_hard, old_soft = issues_for(i)
+                    new_hard, new_soft = _translation_issues(batch[i], cleaned, target_code)
+                    if score > _translation_issue_score(batch[i], cleaned):
+                        new_hard = new_hard + ['duplicate_of_other_line']
+                    if score < best_score[i] or (
+                            score == best_score[i]
+                            and (len(new_hard), len(new_soft)) < (len(old_hard), len(old_soft))):
+                        best[i] = cleaned; best_score[i] = score
             usable = sum(1 for i in best if best_score.get(i, 99) < 5)
             report_progress(batch_index, usable)
 
         def needs_repair():
-            unusable = [i for i in range(len(batch))
-                        if i not in best or best_score.get(i, 99) >= 5]
-            questionable = sorted(
-                (i for i in range(len(batch)) if 2 <= best_score.get(i, 99) < 5),
-                key=lambda i: -best_score[i])
-            # Cap questionable repairs: if a provider systematically spells
-            # numbers out or writes long lines, accept the best usable text
-            # instead of re-translating the whole batch repeatedly.
-            return unusable + questionable[:max(2, len(batch) // 2)]
+            # Hard fact errors always repair (with the issue fed back);
+            # soft style drift is capped so a provider quirk cannot stall
+            # the job or retranslate the whole batch repeatedly.
+            hard = [i for i in range(len(batch)) if issues_for(i)[0]]
+            soft = sorted(
+                (i for i in range(len(batch))
+                 if not issues_for(i)[0] and len(issues_for(i)[1]) >= 2),
+                key=lambda i: -best_score.get(i, 0))
+            return hard + soft[:max(2, len(batch) // 2)]
 
         def within_deadline():
             return time.monotonic() - started < batch_deadline
@@ -1545,10 +1849,11 @@ def translate(segs, target_code, log, progress=None):
             except Exception as exc:
                 last_err = exc
 
-        # Final fallback: one plain call per still-unusable sentence, capped
-        # so a pathological provider cannot stall the job indefinitely.
+        # Final fallback: one plain call per line still carrying a hard
+        # fact error (or unusable), capped so a pathological provider
+        # cannot stall the job indefinitely.
         unusable = [i for i in range(len(batch))
-                    if i not in best or best_score.get(i, 99) >= 5]
+                    if issues_for(i)[0] or best_score.get(i, 99) >= 5]
         for i in unusable[:8]:
             if not within_deadline():
                 break
@@ -1568,9 +1873,13 @@ def translate(segs, target_code, log, progress=None):
                 text = str(seg.get('text') or '').strip()
                 fallback += 1
             translated.append({**seg, 'text': text})
-        if log and (fallback or needs_repair()):
+        unresolved = [i for i in range(len(batch)) if issues_for(i)[0]]
+        if log and (fallback or unresolved):
             log(f'Dịch lô {batch_index + 1}: dùng {len(batch) - fallback}/{len(batch)} câu đã dịch'
                 + (f', {fallback} câu giữ nguyên văn do nhà cung cấp không trả bản dịch dùng được' if fallback else '')
+                + (f', {len(unresolved)} câu còn lỗi trung thực sau sửa '
+                   f'({sorted({x for i in unresolved for x in issues_for(i)[0]})}); '
+                   'không lưu cache dịch cho bản này' if unresolved else '')
                 + (f' ({last_err})' if fallback and last_err else ''))
         report_progress(batch_index, len(batch), final=True)
         return batch_index, translated

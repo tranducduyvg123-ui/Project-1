@@ -954,7 +954,8 @@ def check_final_acceptance_regressions():
                     '{"index":5,"translation":"Da."},'
                     '{"index":6,"translation":""}]}\n```')
         calls['repair'] = [x['i'] for x in json.loads(payload)['lines']]
-        return '[{"i":2,"t":"Are 8 ani, foarte bine."},{"i":5,"t":"Are 11 ani."}]'
+        return json.dumps([{'i': i, 't': f'Are {i + 6} ani, ce vrei {i}?'}
+                           for i in calls['repair']], ensure_ascii=False)
     P.provider_generate = deepseek_like
     progress_seen = []
     try:
@@ -966,7 +967,7 @@ def check_final_acceptance_regressions():
     finally:
         P.provider_generate = orig
     assert calls['n'] == 2 and 2 in calls['repair'] and 5 in calls['repair'], calls
-    assert out[2]['text'] == 'Are 8 ani, foarte bine.' and out[5]['text'] == 'Are 11 ani.', out
+    assert out[2]['text'] == 'Are 8 ani, ce vrei 2?' and out[5]['text'] == 'Are 11 ani, ce vrei 5?', out
     assert any(0 < f < 1 for f in progress_seen) and progress_seen[-1] == 1, progress_seen
     # Garbage provider: bounded calls (batch + plain repair + capped
     # per-sentence fallback), source-text fallback, never a retry loop.
@@ -1191,6 +1192,112 @@ def check_local_ocr_optimization_spec():
     assert P.normalize_render_options({'cover_mode': 'smart_cover'})['cover_mode'] == 'ocr_bbox'
 
 
+def check_translation_fidelity_regressions():
+    """No hallucination/major mistranslation gates (Luis, 2026-12-21).
+
+    Fluent-but-wrong lines must be caught per sentence and repaired with
+    the exact issue fed back: changed/dropped/invented numbers (incl.
+    Chinese numerals and spelled-out Romanian), dropped/added negation,
+    changed names/brands, dropped question, duplicated lines.
+    """
+    def seg(text):
+        return {'start': 0, 'end': 2, 'text': text}
+    # Exact numeric values, not merely "some number exists".
+    assert P._number_values('她今年六岁半了') == P._number_values('Are șase ani și jumătate.')
+    assert P._number_values('百分之六点五') == P._number_values('6,5%')
+    assert P._number_values('他有十万块') == P._number_values('Are 100.000 de yuani.')
+    assert P._number_values('hai mươi mốt') == P._number_values('douăzeci și unu')
+    for src, bad in (
+            ('她今年六岁半了', 'Are 8 ani.'),
+            ('她今年六岁半了', 'Are șapte ani.'),
+            ('她今年六岁半了', 'Este mică.'),
+            ('她很小', 'Are 6 ani.'),  # invented number
+            ('百分之六点五', '7,5%.'),
+            ('他有十万块', 'Are 10.000 de yuani.')):
+        hard, _soft = P._translation_issues(seg(src), bad)
+        assert 'number_changed' in hard, (src, bad, hard)
+    assert not P._translation_issues(seg('她今年六岁半了'),
+                                     'Are șase ani și jumătate.')[0]
+    # Negation both directions, name/brand, question.
+    assert 'negation_changed' in P._translation_issues(seg('你不要去'), 'Du-te acolo.')[0]
+    assert 'negation_changed' in P._translation_issues(seg('你去吧'), 'Nu te duce.')[0]
+    assert not P._translation_issues(seg('你不要去'), 'Nu te duce acolo.')[0]
+    assert 'name_or_brand_changed' in P._translation_issues(
+        seg('Qiu Shui 有三个人'), 'Sunt trei oameni.')[0]
+    assert 'question_changed' in P._translation_issues(seg('你好吗'), 'Salut.')[0]
+    # Glossary: one spelling per name across the whole video/batches.
+    glossary = P._translation_glossary([
+        {'text': 'Qiu Shui vine. Xiaohong pleacă.'},
+        {'text': 'Qiu Shui rămâne cu iPhone 15.'},
+        {'text': 'Vorbește cu Xiaohong acum.'}])
+    assert glossary == ['Qiu Shui', 'Xiaohong', 'iPhone 15'], glossary
+    # End-to-end repair: first pass changes age, drops negation and the
+    # name; repair payload must carry numbers/must_keep/fix/previous and
+    # the glossary, and timings must stay locked to the source lines.
+    calls = []
+    orig = P.provider_generate
+    def fake(system, payload, max_tokens=4096):
+        calls.append((system, payload))
+        if len(calls) == 1:
+            assert 'TRUNG THỰC TUYỆT ĐỐI' in system and 'Không bịa' in system
+            return json.dumps([
+                {'i': 0, 't': 'Are 8 ani.'},
+                {'i': 1, 't': 'Du-te acolo.'},
+                {'i': 2, 't': 'Sunt trei oameni.'},
+                {'i': 3, 't': 'Bine.'}], ensure_ascii=False)
+        data = json.loads(payload)
+        lines = {x['i']: x for x in data['lines']}
+        assert lines[0]['numbers'] == [6.5] and lines[0]['fix'] == ['number_changed']
+        assert lines[0]['previous'] == 'Are 8 ani.'
+        assert lines[1]['fix'] == ['negation_changed']
+        assert lines[2]['must_keep'] == ['Qiu Shui']
+        assert lines[2]['fix'] == ['name_or_brand_changed']
+        assert data['glossary'] == ['Qiu Shui'], data
+        return json.dumps([
+            {'i': 0, 't': 'Are șase ani și jumătate.'},
+            {'i': 1, 't': 'Nu te duce acolo.'},
+            {'i': 2, 't': 'Qiu Shui are trei oameni.'}], ensure_ascii=False)
+    P.provider_generate = fake
+    try:
+        out = P.translate([
+            {'start': 0, 'end': 2, 'text': '她今年六岁半了'},
+            {'start': 2, 'end': 4, 'text': '你不要去那里'},
+            {'start': 4, 'end': 6, 'text': 'Qiu Shui 有三个人'},
+            {'start': 6, 'end': 8, 'text': '好'}], 'ro', lambda _m: None)
+    finally:
+        P.provider_generate = orig
+    assert len(calls) == 2, calls
+    assert [x['text'] for x in out] == [
+        'Are șase ani și jumătate.', 'Nu te duce acolo.',
+        'Qiu Shui are trei oameni.', 'Bine.'], out
+    assert [x['start'] for x in out] == [0, 2, 4, 6], out  # sync locked
+    # Duplicated output for different source lines is repaired, not kept.
+    calls = {'n': 0}
+    def dup_fake(system, payload, max_tokens=4096):
+        calls['n'] += 1
+        if calls['n'] == 1:
+            return '[{"i":0,"t":"Vine acasă."},{"i":1,"t":"Vine acasă."}]'
+        data = json.loads(payload)
+        assert any('duplicate_of_other_line' in x.get('fix', [])
+                   for x in data['lines']), data
+        return json.dumps([{'i': x['i'], 't': 'Pleacă acum.'}
+                           for x in data['lines']], ensure_ascii=False)
+    P.provider_generate = dup_fake
+    try:
+        out = P.translate([{'start': 0, 'end': 2, 'text': '他回家了'},
+                           {'start': 2, 'end': 4, 'text': '她现在离开'}],
+                          'ro', lambda _m: None)
+    finally:
+        P.provider_generate = orig
+    assert out[0]['text'] != out[1]['text'], out
+    # Unresolved fidelity errors are never cached as a good translation,
+    # and the cache key moved so pre-fidelity translations are not reused.
+    jobs_src = (ROOT / 'jobs.py').read_text('utf-8')
+    assert 'fidelity-glossary-v4' in jobs_src
+    assert '_translation_issues(_a, _b.get' in jobs_src
+    assert 'không lưu cache dịch' in jobs_src
+
+
 CHECKS = (
     ('provider test-key contract (6 providers)', check_provider_generate_and_test_key_contract),
     ('provider translation integration (6 providers)', check_provider_translation_all_providers),
@@ -1210,6 +1317,8 @@ CHECKS = (
     ('core reset: no blur band, subtitle px, sanity, cache rules', check_core_reset_acceptance),
     ('local OCR spec: geometry/classification/tracking/mask/diagnostics',
      check_local_ocr_optimization_spec),
+    ('translation fidelity: numbers/names/negation/glossary/repair',
+     check_translation_fidelity_regressions),
 )
 
 

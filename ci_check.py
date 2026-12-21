@@ -149,3 +149,17 @@ def _cover95_guards():
         assert '_inpaint_roi_ns' in pipe and 'INPAINT_NS' in pipe
         assert 'segment-plate-v10-bilingual-adaptive' in pipe and "('detailed', 'ocr_bbox'" not in pipe
 _cover95_guards()
+
+# translation-fidelity guards: no hallucinated/changed facts in subtitles
+def _translation_fidelity_guards():
+    import pathlib as _pl
+    pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
+    jobs = _pl.Path('jobs.py').read_text('utf-8') if _pl.Path('jobs.py').exists() else ''
+    if pipe:
+        for needle in ('_translation_issues', '_number_values', '_translation_glossary',
+                       'number_changed', 'negation_changed', 'must_keep',
+                       'TRUNG THỰC TUYỆT ĐỐI'):
+            assert needle in pipe, f'translation fidelity guard lost: {needle}'
+    if jobs:
+        assert 'fidelity-glossary-v4' in jobs
+_translation_fidelity_guards()

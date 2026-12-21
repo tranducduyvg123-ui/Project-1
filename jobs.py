@@ -429,7 +429,7 @@ def process(jid):
                 model_key = '|'.join(os.environ.get(k, '') for k in (
                     'TRANSLATE_PROVIDER', 'CLAUDE_MODEL', 'GEMINI_MODEL', 'OPENAI_MODEL',
                     'DEEPSEEK_MODEL', 'OPENROUTER_MODEL', 'CUSTOM_MODEL', 'CUSTOM_BASE_URL'))
-                trkey = _digest({'segs': segs, 'lang': lang, 'models': model_key, 'sync': 'context-names-v3-sanity'})
+                trkey = _digest({'segs': segs, 'lang': lang, 'models': model_key, 'sync': 'fidelity-glossary-v4'})
                 translation_cache = DATA / 'cache' / 'translation' / f'{trkey}.json'
                 tr = _cache_load(translation_cache, trkey) or _cache_load(d / f'translation-cache-{lang}.json', trkey)
                 if tr:
@@ -441,8 +441,10 @@ def process(jid):
                     _fallback_lines = sum(1 for _a, _b in zip(segs, tr)
                                           if _a.get('text') == _b.get('text')
                                           and re.search(r'[\u3400-\u9fff]', str(_b.get('text') or '')))
-                    if _fallback_lines:
-                        log(f'{_fallback_lines} câu dịch chưa đạt nên không lưu cache dịch; thử lại sẽ dịch lại các câu này.')
+                    _unresolved = sum(1 for _a, _b in zip(segs, tr)
+                                      if P._translation_issues(_a, _b.get('text'), lang)[0])
+                    if _fallback_lines or _unresolved:
+                        log(f'{max(_fallback_lines, _unresolved)} câu dịch chưa đạt trung thực nên không lưu cache dịch; thử lại sẽ dịch lại các câu này.')
                     else:
                         _cache_save(translation_cache, trkey, tr); _cache_save(d / f'translation-cache-{lang}.json', trkey, tr)
             finish('translate',lang)
