@@ -33,14 +33,14 @@ class Options(BaseModel):
     voice_volume: int = Field(0, ge=-50, le=50)
     # Style phụ đề mặc định: Arial Narrow trắng đậm nghiêng, viền đen dày ôm chữ
     sub_font: str = Field('Arial Narrow', max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9 .&'_-]{0,63}$")
-    sub_size: int = Field(20, ge=10, le=48)
+    sub_size: int = Field(24, ge=10, le=48)
     sub_color: str = Field('#FFFFFF', pattern=r'^#[0-9A-Fa-f]{6}$')
     sub_outline_color: str = Field('#000000', pattern=r'^#[0-9A-Fa-f]{6}$')
-    sub_outline: int = Field(4, ge=0, le=6)
+    sub_outline: int = Field(5, ge=0, le=6)
     sub_bold: bool = True
     sub_italic: bool = True
     sub_underline: bool = False
-    sub_weight: int = Field(800, ge=100, le=900)
+    sub_weight: int = Field(900, ge=100, le=900)
     sub_shadow: int = Field(0, ge=0, le=8)
     sub_shadow_color: str = Field('#000000', pattern=r'^#[0-9A-Fa-f]{6}$')
     sub_letter_spacing: float = Field(0, ge=-2, le=10)
@@ -78,6 +78,8 @@ class Options(BaseModel):
     aspect_mode: Literal['fit', 'fill', 'blur_pad'] = 'fit'
     aspect_offset_x: int = Field(0, ge=-50, le=50)
     aspect_offset_y: int = Field(0, ge=-50, le=50)
+    batch_id: Optional[str] = Field(None, pattern=r'^[a-f0-9]{8,32}$')
+    locked_voices: dict = Field(default_factory=dict)
 
 
 def check(o: Options):
@@ -96,7 +98,15 @@ def check(o: Options):
         raise HTTPException(400, f'Chưa nhập khóa API {_prov} nên chưa dịch được. Mở Cài đặt để nhập khóa.')
     if _prov == 'custom' and not settings.get()['custom_base_url']:
         raise HTTPException(400, 'Chưa nhập Base URL cho nhà cung cấp Custom trong Cài đặt.')
-    return o.model_dump()
+    data = o.model_dump()
+    # One immutable settings snapshot for the whole batch: resolve the exact
+    # voice per language/gender/profile once; every job in the batch reuses
+    # it even if the UI/settings change while the queue is running.
+    data['batch_id'] = data.get('batch_id') or uuid.uuid4().hex[:16]
+    data['locked_voices'] = {
+        lang: P._voice_candidates(lang, data['gender'], profile=data['voice_profile'])[0]
+        for lang in data['langs']}
+    return data
 
 
 @app.on_event('startup')

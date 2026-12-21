@@ -38,7 +38,7 @@ TTS_PAUSE = 0.05       # bounded parallelism already paces requests
 # Translate TTS, nhẹ, không cần khóa) hỗ trợ mọi ngôn ngữ trong VOICES.
 VOICE_PROFILES = {
  'natural': {'rate':0,'pitch':0,'volume':0}, 'warm': {'rate':-5,'pitch':-5,'volume':5},
- 'energetic': {'rate':12,'pitch':8,'volume':10}, 'calm': {'rate':-12,'pitch':-8,'volume':0},
+ 'energetic': {'rate':7,'pitch':5,'volume':8}, 'calm': {'rate':-12,'pitch':-8,'volume':0},
  'cinematic': {'rate':-8,'pitch':-12,'volume':8}, 'news': {'rate':5,'pitch':-3,'volume':8},
  'youthful': {'rate':8,'pitch':15,'volume':5}, 'mature': {'rate':-6,'pitch':-15,'volume':8}}
 # Giọng Edge bổ sung theo phong cách khi ngôn ngữ có nhiều giọng (hiện tiếng Anh);
@@ -75,6 +75,58 @@ def voice_tuning(profile='natural', rate=None, pitch=None, volume=None):
     for k,v in [('rate',rate),('pitch',pitch),('volume',volume)]:
         if v is not None: base[k]=max(-50,min(50,int(v)))
     return base
+def prosody_plan(text, profile='natural', index=0, total=1, tuning=None):
+    """Deterministic sentence-level prosody (Edge has no custom SSML input).
+
+    Edge Communicate accepts only rate/pitch/volume, so emotion is shaped
+    per sentence instead of one robotic preset for the whole batch:
+    questions lift, exclamations punch, ellipses slow, short lines land,
+    long lines move.  A stable hash adds small non-uniform variation --
+    same batch/settings/text always renders identically.
+    """
+    text = re.sub(r'\s+', ' ', str(text or '')).strip()
+    base = voice_tuning(profile, **{k: (tuning or {}).get(k) for k in ('rate','pitch','volume') if (tuning or {}).get(k) is not None}) if tuning else voice_tuning(profile)
+    # voice_tuning overrides only non-None; rebuild safely:
+    base = dict(VOICE_PROFILES.get(profile, VOICE_PROFILES['natural']))
+    for k in ('rate','pitch','volume'):
+        if tuning and tuning.get(k) is not None:
+            base[k] = max(-50, min(50, int(tuning[k])))
+    energy = {'energetic':1.0,'youthful':0.8,'news':0.45,'natural':0.55,'warm':0.4,'calm':0.3,'cinematic':0.6,'mature':0.4}.get(profile,0.55)
+    digest = int(hashlib.sha256(f'{profile}|{index}|{text}'.encode()).hexdigest()[:8],16)
+    vary_rate = ((digest % 7) - 3) * energy
+    vary_pitch = (((digest >> 3) % 9) - 4) * energy
+    rate, pitch, volume = base['rate'] + vary_rate, base['pitch'] + vary_pitch, base['volume']
+    pause_ms = 180
+    if text.endswith('?'):
+        pitch += 7 * energy + 2; rate -= 2; pause_ms = 320
+    elif text.endswith('!'):
+        pitch += 6 * energy + 2; rate += 3 * energy; volume += 4; pause_ms = 300
+    elif text.endswith(('...','…')):
+        pitch -= 4; rate -= 8; pause_ms = 520
+    elif text.endswith(('.', '。')):
+        pitch -= 2; pause_ms = 260
+    if len(text) <= 42:
+        rate -= 3 * energy; pitch += 3 * energy  # short punch line lands
+    elif len(text) >= 130:
+        rate += 3; pitch -= 1
+    if index == 0:
+        pitch += 2 * energy  # opening hook
+    if total > 1 and index == total - 1:
+        rate -= 3; pitch -= 2; pause_ms = 420  # closing cadence
+    rate = base['rate'] + max(-10, min(10, rate - base['rate']))
+    pitch = base['pitch'] + max(-12, min(12, pitch - base['pitch']))
+    tuning_out = {'rate': int(round(max(-50,min(50,rate)))),
+                  'pitch': int(round(max(-50,min(50,pitch)))),
+                  'volume': int(round(max(-50,min(50,volume))))}
+    # Clause pauses only where they help and do not explode TTS calls.
+    clauses = [text]
+    if len(text) >= 85:
+        parts = [c.strip() for c in re.split(r'(?<=[;:—–])\s+|(?<=\.\.\.)\s+', text) if c.strip()]
+        if 1 < len(parts) <= 4 and all(len(c) >= 18 for c in parts):
+            clauses = parts
+    return {'tuning': tuning_out, 'pause_ms': pause_ms, 'clauses': clauses,
+            'clause_pause_ms': 240 if profile in ('energetic','cinematic') else 180}
+
 GTTS_LANGS = {'vi','en','es','pt','de','fr','ja','ko','id','th','ro'}
 LANG_NAMES = {
     'vi': 'tiếng Việt', 'en': 'English', 'es': 'Español', 'pt': 'Português', 'de': 'Deutsch',
@@ -1397,7 +1449,7 @@ def duration(path):
 
 
 
-def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=lambda *args: None, voice_profile='natural', voice_rate=None, voice_pitch=None, voice_volume=None):
+def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=lambda *args: None, voice_profile='natural', voice_rate=None, voice_pitch=None, voice_volume=None, locked_voice=None):
     """Tạo wav lồng tiếng; TTS song song có giới hạn, trộn theo thứ tự gốc."""
     work = Path(work)
     total = duration(source)
@@ -1409,7 +1461,7 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
     bg_future = bg_pool.submit(decode, source)
     tuning = voice_tuning(voice_profile, voice_rate, voice_pitch, voice_volume)
     gender = 'male' if gender == 'male' else 'female'
-    candidates = _voice_candidates(lang, gender, profile=voice_profile)
+    candidates = [locked_voice] if locked_voice and _voice_gender(lang, locked_voice) == gender else _voice_candidates(lang, gender, profile=voice_profile)
     log(f"Giọng đã chọn: {'nam' if gender == 'male' else 'nữ'} ({lang}); giọng Edge chính: {candidates[0]}. Dự phòng chỉ dùng giọng cùng giới.")
     tts_state = _tts_job_state()
     shared = os.environ.get('VDT_TTS_CACHE')
@@ -1419,10 +1471,11 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
     for i, seg in enumerate(segs):
         text = re.sub(r'\s+', ' ', str(seg['text'] or '')).strip()
         if not re.search(r'[^\W_]', text, re.UNICODE):
-            items.append((i, seg, text, None, '', False))
+            items.append((i, seg, text, None, '', False, None))
             continue
+        plan = prosody_plan(text, voice_profile, i, len(segs), tuning)
         digest = hashlib.sha256(
-            f"tts-v4-same-gender|{lang}|{gender}|{voice_profile}|{tuning}|{text}".encode('utf-8')
+            f"tts-v5-prosody|{lang}|{gender}|{candidates[0]}|{voice_profile}|{plan}|{text}".encode('utf-8')
         ).hexdigest()[:20]
         # No sentence index in the name: identical text/voice is reusable
         # across jobs through the shared cache.
@@ -1437,16 +1490,34 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
                 was_cached = False; saved_voice = ''
             if saved_voice.startswith('gtts-'):
                 tts_state['prefer_gtts'] = True
-        items.append((i, seg, text, clip, saved_voice, was_cached))
+        items.append((i, seg, text, clip, saved_voice, was_cached, plan))
 
     def synth_item(item):
-        i, seg, text, clip, saved_voice, was_cached = item
+        i, seg, text, clip, saved_voice, was_cached, plan = item
         if clip is None:
             return i, None, None, was_cached
-        used = synth(text, candidates[0], clip, voices=candidates, log=log,
-                     label=f'Lồng tiếng câu {i + 1}/{len(segs)}', lang=lang,
-                     prefer_gtts=tts_state, tuning=tuning,
-                     cached_voice=saved_voice or None, gender=gender)
+        if was_cached and saved_voice:
+            used = saved_voice
+        elif plan and len(plan['clauses']) > 1:
+            parts, used = [], candidates[0]
+            for ci, clause in enumerate(plan['clauses']):
+                part = clip.with_name(f'{clip.stem}.clause{ci}.mp3')
+                used = synth(clause, candidates[0], part, voices=candidates, log=log,
+                             label=f'Lồng tiếng câu {i + 1} đoạn {ci + 1}', lang=lang,
+                             prefer_gtts=tts_state, tuning=plan['tuning'],
+                             gender=gender)
+                parts.append(part)
+                if ci < len(plan['clauses']) - 1:
+                    silence = clip.with_name(f"silence-{plan['clause_pause_ms']}.mp3")
+                    if not _valid_audio(silence):
+                        run(['ffmpeg','-y','-v','error','-f','lavfi','-i','anullsrc=r=44100:cl=mono','-t',str(plan['clause_pause_ms']/1000),'-codec:a','libmp3lame','-q:a','4',str(silence)])
+                    parts.append(silence)
+            _concat_mp3(parts, clip)
+        else:
+            used = synth(text, candidates[0], clip, voices=candidates, log=log,
+                         label=f'Lồng tiếng câu {i + 1}/{len(segs)}', lang=lang,
+                         prefer_gtts=tts_state, tuning=(plan or {}).get('tuning', tuning),
+                         cached_voice=saved_voice or None, gender=gender)
         if not (was_cached and saved_voice):
             try:
                 clip.with_name(clip.name + '.voice').write_text(used, encoding='utf-8')
@@ -1607,9 +1678,9 @@ def _sanitize_font(value):
 # Mặc định theo frame mẫu: trắng, đậm, hẹp, nghiêng; viền đen dày ôm sát
 # từng glyph (BorderStyle=1) tạo nền đen bo tròn tự nhiên, không phải hộp chữ nhật.
 RENDER_DEFAULTS = {
-    'sub_font': 'Arial Narrow', 'sub_size': 20, 'sub_color': '#FFFFFF',
-    'sub_outline_color': '#000000', 'sub_outline': 4, 'sub_bold': True,
-    'sub_italic': True, 'sub_underline': False, 'sub_weight': 800,
+    'sub_font': 'Arial Narrow', 'sub_size': 24, 'sub_color': '#FFFFFF',
+    'sub_outline_color': '#000000', 'sub_outline': 5, 'sub_bold': True,
+    'sub_italic': True, 'sub_underline': False, 'sub_weight': 900,
     'sub_shadow': 0, 'sub_shadow_color': '#000000',
     'sub_letter_spacing': 0, 'sub_line_spacing': 1.05, 'sub_scale_x': 82,
     'sub_box': False, 'sub_box_opacity': 1.0,
@@ -1710,14 +1781,14 @@ def aspect_fit_warning(source_size, options=None):
 def normalize_render_options(opts=None):
     o = {**RENDER_DEFAULTS, **(opts or {})}
     o['sub_font'] = _sanitize_font(o.get('sub_font'))
-    o['sub_size'] = _clamp(o['sub_size'], 10, 48, 20)
+    o['sub_size'] = _clamp(o['sub_size'], 10, 48, 24)
     o['sub_color'] = _hex_color(o['sub_color'], '#FFFFFF')
     o['sub_outline_color'] = _hex_color(o['sub_outline_color'], '#000000')
     o['sub_outline'] = _clamp(o['sub_outline'], 0, 6, 4)
     o['sub_bold'] = bool(o['sub_bold']); o['sub_box'] = bool(o['sub_box'])
     o['sub_italic'] = bool(o.get('sub_italic'))
     o['sub_underline'] = bool(o.get('sub_underline'))
-    o['sub_weight'] = int(round(_clamp(o.get('sub_weight', 800), 100, 900, 800) / 100.0)) * 100
+    o['sub_weight'] = int(round(_clamp(o.get('sub_weight', 900), 100, 900, 900) / 100.0)) * 100
     # Nếu caller chỉ gửi weight, weight thắng mặc định Bold=True của preset mới.
     if opts and 'sub_weight' in opts and 'sub_bold' not in opts:
         o['sub_bold'] = o['sub_weight'] >= 600
@@ -2992,7 +3063,9 @@ def _boundary_score(cv2, np, roi, mask):
 def _blur_roi(cv2, np, roi, mask=None):
     """Last-resort exact-box blur: text must not survive a failed mask."""
     k = max(15, min(71, (roi.shape[0] * 3 // 4) | 1))
-    blurred = cv2.GaussianBlur(roi, (k, k), 0)
+    small = cv2.resize(roi, (max(4, roi.shape[1] // 12), max(4, roi.shape[0] // 6)), interpolation=cv2.INTER_AREA)
+    blurred = cv2.resize(small, (roi.shape[1], roi.shape[0]), interpolation=cv2.INTER_LINEAR)
+    blurred = cv2.GaussianBlur(blurred, (k, k), 0)
     if mask is None:
         mask = np.full(roi.shape[:2], 255, np.uint8)
         feather = max(2, min(12, roi.shape[1] // 4, roi.shape[0] // 4))
@@ -3152,7 +3225,7 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                             _boundary_score(cv2, np, fixed, mask) and
                             _glyph_residual(cv2, np, retry) <= max(after, 0.018)):
                         fixed = retry
-            if after > 0.018 and after > 0.35 * max(before, 1e-9):
+            if after > 0.012 and after > 0.25 * max(before, 1e-9):
                 fill = _text_glyph_mask(cv2, np, roi, fill_boxes=True)
                 # Multi-approach, deterministic best-of: filled Telea,
                 # filled Navier-Stokes, keep whichever leaves less glyph
@@ -3165,7 +3238,7 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     score = _glyph_residual(cv2, np, retry)
                     if score < after:
                         fixed, after = retry, score
-                if after > 0.018 and after > 0.35 * max(before, 1e-9):
+                if after > 0.012 and after > 0.25 * max(before, 1e-9):
                     fixed = _blur_roi(cv2, np, roi, fill)
                     quality['blurred'] += 1
                     quality['failed'] += 1
@@ -3214,7 +3287,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'boxes': [[round(float(v), 4) for v in b[:6]] +
                          [[[round(a, 3), round(z, 3)]
                            for a, z in _box_intervals(b)]] for b in boxes],
-               'padding': o.get('cover_padding'), 'version': 'lama-glyph-v2'}
+               'padding': o.get('cover_padding'), 'version': 'lama-glyph-v3-batch'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -3317,10 +3390,10 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
             if time.monotonic() - started > budget:
                 raise TimeoutError('inpaint budget')
             t = done / fps
-            active = _active_ocr_boxes(boxes, t, tolerance=0.05)
+            active = _active_ocr_boxes(boxes, t, tolerance=0.12)
             if active:
                 frame = np.frombuffer(raw, np.uint8).reshape(h, w, 3).copy()
-                state['gate_frame'] = (done % max(1, int(fps)) == 0)
+                state['gate_frame'] = (done % max(1, int(fps / 2)) == 0)
                 frame, used = inpaint_frame_boxes(frame, active, (w, h), o, state, t=t)
                 inpainted += used
                 raw = frame.tobytes()
@@ -3365,7 +3438,7 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
     quality = state.get('quality') or {}
     checked = int(quality.get('checked') or 0)
     failed = int(quality.get('failed') or 0)
-    if checked >= 4 and failed > 0.25 * checked:
+    if checked >= 4 and failed > 0.15 * checked:
         tmp.unlink(missing_ok=True)
         if log:
             log(f'Kiểm tra chất lượng che text: {failed}/{checked} khung mẫu '
@@ -3486,7 +3559,7 @@ def _ocr_cache_key(job_dir, source_name, o):
     relevant = {k: o.get(k) for k in (
         'cover_sensitivity', 'cover_padding')}
     return hashlib.sha256(json.dumps(
-        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v4-lama-tracking'},
+        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v5-batch'},
         sort_keys=True).encode('utf-8')).hexdigest()
 
 
@@ -4254,7 +4327,7 @@ def run_unit_checks():
                 cand=_voice_candidates(lang,gender,profile=profile)
                 assert cand and all(v.startswith(VOICE_LOCALES[lang]+'-') for v in cand), (lang,gender,profile,cand)
                 assert all(_voice_gender(lang, v) == gender for v in cand), (lang,gender,profile,cand)
-    assert voice_tuning('energetic',999,-999,None)=={'rate':50,'pitch':-50,'volume':10}
+    assert voice_tuning('energetic',999,-999,None)=={'rate':50,'pitch':-50,'volume':8}
     o=normalize_render_options({'music_enabled':True,'music_volume':9,'music_fade_in':99,'music_fade_out':-1,'music_file':'evil.mp3;rm','sub_font':'Bad,FontSize=99','sub_color':'red','cover_mode':'bad','cover_y':999})
     assert o['music_volume']==1 and o['music_fade_in']==15 and o['music_fade_out']==0 and o['music_file']==''
     assert o['sub_font']=='Arial' and o['sub_color']=='#FFFFFF' and o['cover_mode']=='none' and o['cover_y']==82
@@ -4320,12 +4393,12 @@ def run_unit_checks():
             _default_sub['sub_outline'], _default_sub['sub_bold'], _default_sub['sub_italic'],
             _default_sub['sub_weight'], _default_sub['sub_scale_x'], _default_sub['sub_box'],
             _default_sub['sub_position'], _default_sub['sub_margin_v']) == \
-        ('Arial Narrow', 20, '#FFFFFF', 4, True, True, 800, 82, False, 'bottom', 18)
+        ('Arial Narrow', 24, '#FFFFFF', 5, True, True, 900, 82, False, 'bottom', 18)
     for _size in ((1080, 1920), (1920, 1080), (1080, 1080)):
         _dst = subtitle_style({}, _size)
-        for _needle in ('FontName=Arial Narrow', 'FontSize=75', 'PrimaryColour=&H00FFFFFF&',
+        for _needle in ('FontName=Arial Narrow', 'FontSize=90', 'PrimaryColour=&H00FFFFFF&',
                         'OutlineColour=&H00000000&', 'Bold=-1', 'Italic=-1', 'ScaleX=82',
-                        'BorderStyle=1', 'Outline=15', 'Shadow=0', 'Alignment=2'):
+                        'BorderStyle=1', 'Outline=19', 'Shadow=0', 'Alignment=2'):
             assert _needle in _dst, (_size, _needle, _dst)
     assert 'MarginV=120' in subtitle_style({}, (1080, 1920))
     assert 'MarginV=68' in subtitle_style({}, (1920, 1080))
@@ -4337,7 +4410,7 @@ def run_unit_checks():
                          encoding='utf-8')
         assert ass_from_srt(_srt2, _ass2, {}, (1920, 1080))
         _ro = _ass2.read_text(encoding='utf-8')
-        assert 'Arial Narrow,75' in _ro and ',82,100,' in _ro and 'TE SIMȚI ÎMPINS' in _ro
+        assert 'Arial Narrow,90' in _ro and ',82,100,' in _ro and 'TE SIMȚI ÎMPINS' in _ro
     _douyin_url_unit_check()
     _compat_api_unit_check()
     _cookie_unit_check()

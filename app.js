@@ -248,10 +248,11 @@ $('#go').addEventListener('click', async () => {
       window._musicId = mr.music_id;
       $('#musicName').textContent = `Đã tải nhạc: ${mr.name} (${fmtSize(mr.size)}).`;
     }
+    const snapshot = structuredClone(options()); snapshot.batch_id = [...crypto.getRandomValues(new Uint8Array(8))].map(b=>b.toString(16).padStart(2,'0')).join('');
     let n = 0;
-    if (urls.length) n += (await api('/api/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ urls, options: options() }) })).ids.length;
+    if (urls.length) n += (await api('/api/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ urls, options: structuredClone(snapshot) }) })).ids.length;
     if (files.length) {
-      const fd = new FormData(); files.forEach(f => fd.append('files', f)); fd.append('options', JSON.stringify(options()));
+      const fd = new FormData(); files.forEach(f => fd.append('files', f)); fd.append('options', JSON.stringify(structuredClone(snapshot)));
       n += (await api('/api/upload', { method: 'POST', body: fd })).ids.length;
     }
     $('#links').value = ''; linkState.clear(); selectedFiles.forEach(x=>URL.revokeObjectURL(x.url)); selectedFiles=[]; renderFiles();
@@ -797,13 +798,13 @@ function syncCoverCards(){syncCoverSections();}
 document.addEventListener('click',e=>{const b=e.target.closest('[data-cover]');if(b){$('#coverMode').value=b.dataset.cover;syncCoverCards();updatePreview();}});
 $('#coverMode').addEventListener('change',syncCoverCards); syncCoverCards();
 $('#sampleText').addEventListener('input',()=>{$('#subPreviewText').textContent=$('#sampleText').value||' ';});
-const PRESETS={reference:{sampleText:'TE SIMȚI ÎMPINS DE LA SPATE DE GRIJI?',subFont:'Arial Narrow',subSize:20,subColor:'#ffffff',subPosition:'bottom',subOutlineColor:'#000000',subOutline:4,subMarginV:18,subBold:true,subItalic:true,subUnderline:false,subWeight:800,subShadow:0,subShadowColor:'#000000',subLetterSpacing:0,subLineSpacing:1.05,subScaleX:82,subBox:false,subBoxOpacity:100},
+const PRESETS={reference:{sampleText:'TE SIMȚI ÎMPINS DE LA SPATE DE GRIJI?',subFont:'Arial Narrow',subSize:24,subColor:'#ffffff',subPosition:'bottom',subOutlineColor:'#000000',subOutline:5,subMarginV:18,subBold:true,subItalic:true,subUnderline:false,subWeight:900,subShadow:0,subShadowColor:'#000000',subLetterSpacing:0,subLineSpacing:1.05,subScaleX:82,subBox:false,subBoxOpacity:100},
 old:{subFont:'Arial',subSize:16,subColor:'#ffffff',subOutline:2,subBold:false,subItalic:false,subWeight:400,subScaleX:100,subBox:false,coverMode:'none'},
 yellow:{subSize:26,subColor:'#ffe600',subOutline:3,subBold:true,subItalic:false,subScaleX:100,subBox:false,coverMode:'none'},
 box:{subSize:24,subColor:'#ffffff',subOutline:0,subBold:true,subItalic:false,subScaleX:100,subBox:true,subBoxOpacity:100,coverMode:'none'},
 blur:{subSize:24,subBold:true,coverMode:'blur',coverRegion:'bottom',coverX:0,coverY:82,coverWidth:100,coverHeight:18},
 ocr:{subSize:24,subBold:true,coverMode:'ocr_bbox',coverSensitivity:70},
-reset:{sampleText:'TE SIMȚI ÎMPINS DE LA SPATE DE GRIJI?',subFont:'Arial Narrow',subSize:20,subColor:'#ffffff',subPosition:'bottom',subOutlineColor:'#000000',subOutline:4,subMarginV:18,subBold:true,subItalic:true,subUnderline:false,subWeight:800,subShadow:0,subShadowColor:'#000000',subLetterSpacing:0,subLineSpacing:1.05,subScaleX:82,subBox:false,subBoxOpacity:100,coverMode:'blur',coverRegion:'bottom',coverStrength:60,coverSensitivity:70,coverPadding:100,coverX:0,coverY:82,coverWidth:100,coverHeight:18,coverBlur:20,coverOpacity:100,aspectRatio:'original',aspectMode:'blur_pad',aspectOffsetX:0,aspectOffsetY:0,safeZoneToggle:false}};
+reset:{sampleText:'TE SIMȚI ÎMPINS DE LA SPATE DE GRIJI?',subFont:'Arial Narrow',subSize:24,subColor:'#ffffff',subPosition:'bottom',subOutlineColor:'#000000',subOutline:5,subMarginV:18,subBold:true,subItalic:true,subUnderline:false,subWeight:900,subShadow:0,subShadowColor:'#000000',subLetterSpacing:0,subLineSpacing:1.05,subScaleX:82,subBox:false,subBoxOpacity:100,coverMode:'blur',coverRegion:'bottom',coverStrength:60,coverSensitivity:70,coverPadding:100,coverX:0,coverY:82,coverWidth:100,coverHeight:18,coverBlur:20,coverOpacity:100,aspectRatio:'original',aspectMode:'blur_pad',aspectOffsetX:0,aspectOffsetY:0,safeZoneToggle:false}};
 document.addEventListener('click',e=>{const sw=e.target.closest('[data-color-target]');if(sw){const el=$('#'+sw.dataset.colorTarget);if(el){el.value=sw.dataset.colorValue;updatePreview();}return;}
  const b=e.target.closest('[data-preset]');if(!b)return;const pr=PRESETS[b.dataset.preset];
  Object.entries(pr).forEach(([k,v])=>{const el=$('#'+k);if(!el)return;if(el.type==='checkbox')el.checked=v;else el.value=v;});
@@ -845,7 +846,7 @@ document.addEventListener('click',e=>{const b=e.target.closest('[data-qfilter]')
 $('#retryFailed').addEventListener('click',async()=>{for(const jb of lastJobs.filter(x=>x.status==='error'))await api(`/api/jobs/${jb.id}/retry`,{method:'POST'}).catch(()=>{});lastKey='';poll();});
 $('#safeZoneToggle').addEventListener('change',e=>{$('#safeZone').hidden=!e.target.checked;});
 
-const VOICE_PRESETS={natural:[0,0,0],warm:[-5,-5,5],energetic:[12,8,10],calm:[-12,-8,0],cinematic:[-8,-12,8],news:[5,-3,8],youthful:[8,15,5],mature:[-6,-15,8]};
+const VOICE_PRESETS={natural:[0,0,0],warm:[-5,-5,5],energetic:[7,5,8],calm:[-12,-8,0],cinematic:[-8,-12,8],news:[5,-3,8],youthful:[8,15,5],mature:[-6,-15,8]};
 function syncVoiceOut(){$('#voiceRateOut').textContent=$('#voiceRate').value+'%';$('#voicePitchOut').textContent=$('#voicePitch').value+' Hz';$('#voiceVolumeOut').textContent=$('#voiceVolume').value+'%';}
 $('#voiceProfile').addEventListener('change',()=>{const v=VOICE_PRESETS[$('#voiceProfile').value];[$('#voiceRate'),$('#voicePitch'),$('#voiceVolume')].forEach((el,i)=>el.value=v[i]);syncVoiceOut();});
 ['voiceRate','voicePitch','voiceVolume'].forEach(id=>$('#'+id).addEventListener('input',syncVoiceOut));syncVoiceOut();

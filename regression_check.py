@@ -395,7 +395,7 @@ def check_voice_ocr_aspect_subtitle_regressions():
     assert P.INPAINT_MAX_MASK_COVERAGE <= 0.62
     pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
     for needle in ('inpaint_ocr_source', '_text_glyph_mask', 'INPAINT_TELEA',
-                   'lama-glyph-v2', "('inpaint', 'none', cleaned)"):
+                   'lama-glyph-v3-batch', "('inpaint', 'none', cleaned)"):
         assert needle in pipe_src, needle
     assert 'opencv-python-headless' in (ROOT / 'requirements.txt').read_text(encoding='utf-8')
     # Speed: detector-only OCR (no cls/rec), parallel engines, learned
@@ -437,7 +437,7 @@ def check_voice_ocr_aspect_subtitle_regressions():
         assert needle in style, needle
     default_sub = P.normalize_render_options({})
     assert default_sub['sub_font'] == 'Arial Narrow' and default_sub['sub_italic']
-    assert default_sub['sub_weight'] == 800 and default_sub['sub_scale_x'] == 82
+    assert default_sub['sub_size'] == 24 and default_sub['sub_weight'] == 900 and default_sub['sub_outline'] == 5 and default_sub['sub_scale_x'] == 82
     assert 'BorderStyle=1' in P.subtitle_style({}, (1920, 1080))
     assert 'data-preset="reference"' in html and 'TE SIMȚI ÎMPINS' in html
     assert 'sub_scale_x' in js and 'scaleX(${o.sub_scale_x / 100})' in js
@@ -464,6 +464,28 @@ def check_queue_store_regressions():
     assert job['status'] == 'queued' and job['progress'] == 0 and job['error'] is None
     store.delete(jid)
     assert store.get(jid) is None
+    # Batch snapshot: mutating caller options after create must not leak
+    # into queued jobs; same batch/settings hash across the batch.
+    opts = {'langs': ['ro'], 'gender': 'male', 'batch_id': 'abcd1234abcd1234',
+            'locked_voices': {'ro': 'ro-RO-EmilNeural'}, 'sub_size': 24}
+    ids = [store.create(f'https://example.test/{i}', f'https://example.test/{i}', opts) for i in range(3)]
+    opts['gender'] = 'female'; opts['locked_voices']['ro'] = 'ro-RO-AlinaNeural'; opts['sub_size'] = 12
+    batch = [store.get(i) for i in ids]
+    assert {j['batch_id'] for j in batch} == {'abcd1234abcd1234'}
+    assert len({j['settings_hash'] for j in batch}) == 1
+    assert all(j['options']['gender'] == 'male' and j['options']['sub_size'] == 24 for j in batch)
+    assert all(j['options']['locked_voices']['ro'] == 'ro-RO-EmilNeural' for j in batch)
+    for i in ids: store.delete(i)
+    js = (ROOT / 'app.js').read_text(encoding='utf-8')
+    assert js.count('structuredClone(snapshot)') == 2 and 'options: options()' not in js
+    # Prosody: energetic is not one uniform rate/pitch; punctuation shapes it.
+    plans = [P.prosody_plan(t, 'energetic', i, 5, {'rate':7,'pitch':5,'volume':8}) for i,t in enumerate([
+        'Ai auzit ce s-a întâmplat?', 'Nu se poate!', 'Și apoi...', 'A plecat.', 'O propoziție foarte lungă despre familie; despre casă și despre tot ce a pierdut în acea zi grea de iarnă.'])]
+    assert len({(x['tuning']['rate'], x['tuning']['pitch']) for x in plans}) >= 4
+    assert plans[0]['tuning']['pitch'] > plans[3]['tuning']['pitch']
+    assert plans[2]['pause_ms'] > plans[3]['pause_ms']
+    assert len(plans[4]['clauses']) == 2
+    assert P.prosody_plan('Nu se poate!', 'energetic', 1, 5, {'rate':7,'pitch':5,'volume':8}) == plans[1]
 
 
 def _routes_from_main():

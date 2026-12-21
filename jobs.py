@@ -43,7 +43,7 @@ class Store:
     def create(self, source, url, options, filename=None):
         jid = uuid.uuid4().hex[:10]
         job = {'id': jid, 'created': time.time(), 'source': source, 'url': url, 'file': filename,
-               'title': source if url else Path(source).stem, 'options': options, 'status': 'queued', 'step': None,
+               'title': source if url else Path(source).stem, 'options': copy.deepcopy(options), 'batch_id': (options or {}).get('batch_id'), 'settings_hash': _digest(options or {}), 'status': 'queued', 'step': None,
                'steps': ['download','transcribe','translate','dub','render'], 'progress': 0, 'stage_progress': 0, 'detail': None, 'eta_seconds': None, 'started_at': None, 'finished_at': None, 'paused': False, 'cancel_requested': False, 'meta': {}, 'log': [], 'outputs': [], 'error': None}
         with self.lock:
             self.jobs[jid] = job
@@ -405,7 +405,7 @@ def process(jid):
                 if f'dub:{lang}' in _done_stages and _artifact_ok(wav):
                     log('Checkpoint: dùng lại giọng đọc đã hoàn thành từ lần chạy trước.')
                 else:
-                    P.build_dub(source, tr, lang, o['gender'], o['bg_volume'], d, d / wav, log, voice_profile=o.get('voice_profile','natural'), voice_rate=o.get('voice_rate',0), voice_pitch=o.get('voice_pitch',0), voice_volume=o.get('voice_volume',0), tick=lambda c,t: cb('dub',lang)(c/max(1,t),c,t,'câu đã lồng tiếng'))
+                    P.build_dub(source, tr, lang, o['gender'], o['bg_volume'], d, d / wav, log, voice_profile=o.get('voice_profile','natural'), voice_rate=o.get('voice_rate',0), voice_pitch=o.get('voice_pitch',0), voice_volume=o.get('voice_volume',0), locked_voice=(o.get('locked_voices') or {}).get(lang), tick=lambda c,t: cb('dub',lang)(c/max(1,t),c,t,'câu đã lồng tiếng'))
                 finish('dub',lang)
 
             checkpoint(); step('render',lang); log('Đang xuất video...')
