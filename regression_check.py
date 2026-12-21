@@ -395,7 +395,7 @@ def check_voice_ocr_aspect_subtitle_regressions():
     assert P.INPAINT_MAX_MASK_COVERAGE <= 0.62
     pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
     for needle in ('inpaint_ocr_source', '_text_glyph_mask', 'INPAINT_TELEA',
-                   'segment-plate-v9-local-ocr', "('inpaint', 'none', cleaned)"):
+                   'segment-plate-v10-bilingual-adaptive', "('inpaint', 'none', cleaned)"):
         assert needle in pipe_src, needle
     assert 'opencv-python-headless' in (ROOT / 'requirements.txt').read_text(encoding='utf-8')
     # Speed: detector-only OCR (no cls/rec), parallel engines, learned
@@ -671,11 +671,48 @@ def check_performance_pipeline_regressions():
 
     # OCR sampling/cache: short clips sample every second for accuracy,
     # and a second call reuses boxes without rescanning.
-    assert P._ocr_sample_interval(30) == 1.0
-    assert P._ocr_sample_interval(74) == 1.0
-    assert P._ocr_sample_interval(300) == 1.25
-    assert P._ocr_sample_interval(406) == 1.25
-    assert P._ocr_sample_interval(600) == 1.25
+    assert P._ocr_sample_interval(30) == 0.8
+    assert P._ocr_sample_interval(74) == 0.8
+    assert P._ocr_sample_interval(300) == 0.8
+    assert P._ocr_sample_interval(406) == 1.0
+    assert P._ocr_sample_interval(646) == 1.0
+    # Bilingual capacity: Chinese+English lines every ~2s on a 646s video
+    # need >512 tracked boxes; the old cap dropped short lines.
+    assert P._ocr_max_boxes(646) >= 700
+    # One missed sample must not leave a hole: same exact line seen at
+    # t=0 and t=2.0 (one missed 1s sample) bridges into one covered interval.
+    def _det(t, x, y, w, h):
+        return [t, t + 0.9, x, y, w, h, ((t, t + 0.9),), 0.91, '', None, 'full_frame']
+    bridged = P._cluster_ocr_detections(
+        [_det(0.0, .35, .82, .30, .07), _det(2.0, .35, .82, .30, .07)],
+        interval=0.65, duration=10)
+    assert bridged and len(P._box_intervals(bridged[0])) == 1, bridged
+    # Bilingual pair: large Chinese line + smaller English line above it
+    # both survive clustering as separate boxes at the same time.
+    pair = P._cluster_ocr_detections(
+        [_det(0.0, .35, .82, .30, .07), _det(1.0, .35, .82, .30, .07),
+         _det(0.0, .25, .75, .50, .035), _det(1.0, .25, .75, .50, .035)],
+        interval=0.65, duration=10)
+    assert len(pair) == 2, pair
+    assert len(P._active_ocr_boxes(pair, 0.5)) == 2
+    # Adaptive sampling picks the frame where a short subtitle appears
+    # between base samples.
+    try:
+        from PIL import Image as _Image
+        with tempfile.TemporaryDirectory() as td:
+            frames = []
+            for i in range(25):  # 10s at 0.4s probe
+                img = _Image.new('RGB', (320, 320), (90, 90, 90))
+                if i in (13, 14):  # short line at 5.2-6.0s
+                    for yy in range(255, 280):
+                        for xx in range(60, 260):
+                            img.putpixel((xx, yy), (255, 255, 255))
+                fp = str(pathlib.Path(td) / f'{i:05d}.jpg')
+                img.save(fp); frames.append(fp)
+            _sel, _times = P._select_ocr_sample_frames(frames, 0.4, 1.0, 10)
+            assert any(5.0 <= t <= 5.6 for t in _times), _times
+    except ImportError:
+        pass
     old_ocr = P._ocr_segments
     calls = []
     try:
@@ -849,7 +886,7 @@ def check_segment_sync_regressions():
     src = (ROOT / 'pipeline.py').read_text('utf-8')
     for needle in ('word_timestamps=True', 'context_before', 'max_chars',
                    'Hard no-overlap guard', 'Strided order',
-                   'residual quality gate runs only on sampled frames', 'segment-plate-v9-local-ocr'):
+                   'residual quality gate runs only on sampled frames', 'segment-plate-v10-bilingual-adaptive'):
         assert needle in src, needle
     assert 'state.clear()' not in src
 
@@ -969,7 +1006,7 @@ def check_core_reset_acceptance():
     assert "('detailed', 'ocr_bbox'" not in pipe_src
     assert "('simple', 'ocr_bbox'" not in pipe_src
     assert "tag='ocrsimple'" not in pipe_src and "tag='ocr', use_enable" not in pipe_src
-    assert 'segment-plate-v9-local-ocr' in pipe_src and 'partial_until' in pipe_src
+    assert 'segment-plate-v10-bilingual-adaptive' in pipe_src and 'partial_until' in pipe_src
     # Defaults agree: OCR inpaint everywhere, reset preset included.
     assert "'cover_mode': 'ocr_bbox'" in pipe_src
     assert "= 'ocr_bbox'" in main_src
@@ -1219,7 +1256,7 @@ def _cover95_guards():
     import pathlib as _pl
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
-        assert 'segment-plate-v9-local-ocr' in pipe and 'partial_until' in pipe
+        assert 'segment-plate-v10-bilingual-adaptive' in pipe and 'partial_until' in pipe
         assert "('detailed', 'ocr_bbox'" not in pipe
         assert "('simple', 'ocr_bbox'" not in pipe
 _cover95_guards()

@@ -3017,7 +3017,7 @@ def _ocr_max_boxes(duration_seconds=0):
         dur=float(duration_seconds or 0)
     except (TypeError,ValueError):
         dur=0
-    return max(64, min(512, int(dur/1.2)+32))
+    return max(96, min(1024, int(dur/0.9)+64))
 
 
 def _merge_ocr_boxes(segs, max_boxes=256, sensitivity=50):
@@ -3235,7 +3235,25 @@ def _rapidocr_detect_frame(engine, frame, sensitivity=50, t0=0.0, t1=0.0,
         rgb = image.convert('RGB')
     result, _ = _ocr_engine_call(engine, str(frame))
     dets = _ocr_detections_from_result(result, fw, fh, sensitivity=sensitivity, t0=t0, t1=t1)
-    if any(float(d[7]) >= 0.90 and (d[3] < 0.28 or d[3] > 0.58) for d in dets):
+    # Bilingual burned-in subtitles (large Chinese + smaller English, or
+    # vice versa) are two distinct baselines in the same zone.  The old
+    # early return on ONE confident line skipped the upscaled zone pass
+    # that finds the smaller second line, leaving it visible intermittently.
+    # Only skip a zone when full-frame already found >=2 distinct baselines
+    # there; otherwise still run that zone pass and dedupe.
+    def _baselines(lo, hi):
+        ys = sorted(d[3] + d[5] / 2 for d in dets
+                    if float(d[7]) >= 0.90 and lo <= d[3] + d[5] / 2 < hi)
+        groups = []
+        for y in ys:
+            if not groups or y - groups[-1] > 0.035:
+                groups.append(y)
+        return len(groups)
+    zones = tuple(z for z in zones
+                  if _baselines(0.0, 0.28) < 2 if z == 'top') + tuple(
+                  z for z in zones
+                  if _baselines(0.58, 1.01) < 2 if z == 'bottom')
+    if not zones:
         return _dedupe_detections(dets)
     zone_ranges = {'top': (0.0, 0.28), 'bottom': (0.58, 1.0)}
     try:
@@ -3384,7 +3402,7 @@ def _cluster_ocr_detections(raw, interval, duration, max_boxes=None,
                 points = [a] + [c for c in cuts if a < c < b] + [b]
                 raw_intervals.extend(zip(points, points[1:]))
             intervals = _coalesce_intervals(
-                raw_intervals, gap=min(0.45, max(0.15, float(interval) * 0.55)))
+                raw_intervals, gap=max(0.9, float(interval) * 1.8))
             # Re-split any interval the coalesce step bridged over a cut.
             split = []
             for a, b in intervals:
@@ -4352,7 +4370,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v9-local-ocr'}
+               'version': 'segment-plate-v10-bilingual-adaptive'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -4373,7 +4391,7 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
     """
     o = normalize_render_options(options)
     boxes = [_expand_ocr_line_box(b, o.get('cover_padding', 100))
-             for b in _merge_ocr_boxes(boxes, max_boxes=512,
+             for b in _merge_ocr_boxes(boxes, max_boxes=1024,
                                        sensitivity=o.get('cover_sensitivity', 50))]
     if not boxes:
         return None
@@ -4601,14 +4619,11 @@ def _inpaint_unit_check():
 def _ocr_sample_interval(duration_seconds):
     """Adaptive sampling: short videos do not need one OCR frame/second."""
     dur = max(1.0, float(duration_seconds or 1.0))
-    if dur <= 120:
-        # Detector-only OCR is fast and parallel; 1s sampling catches
-        # short subtitle lines that 1.5s sampling skipped entirely.
+    if dur <= 300:
+        return 0.8
+    if dur <= 900:
         return 1.0
-    if dur <= 600:
-        # 406s e1 render: 2s sampling + deadline left late lines unseen.
-        return 1.25
-    return min(2.0, max(1.25, dur / 480.0))
+    return min(1.25, max(1.0, dur / 720.0))
 
 
 def _shared_cache_dir():
@@ -4646,7 +4661,7 @@ def _ocr_cache_key(job_dir, source_name, o):
         'cover_sensitivity', 'cover_padding',
         'ocr_include_regions', 'ocr_exclude_regions')}
     return hashlib.sha256(json.dumps(
-        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v9-local-ocr'},
+        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v10-bilingual-adaptive'},
         sort_keys=True).encode('utf-8')).hexdigest()
 
 
@@ -4674,6 +4689,57 @@ def ocr_segments_cached(job_dir, source_name, options=None, log=None, deadline=N
     return boxes
 
 
+
+OCR_PROBE_INTERVAL = 0.4
+
+
+def _select_ocr_sample_frames(frames, probe_interval, base_interval, duration, max_frames=None):
+    """Base samples + extra frames where the caption zones change.
+
+    Short dialogue lines (<1s) fall between fixed samples.  Cheap zone
+    signatures (top/bottom strips, tiny grayscale) detect subtitle
+    appearance/disappearance/change; the frame right after a change is
+    added for OCR.  Returns (selected_frames, times).
+    """
+    total = len(frames or [])
+    if not total:
+        return [], []
+    step = max(1, round(float(base_interval) / float(probe_interval)))
+    selected = set(range(0, total, step))
+    selected.add(total - 1)
+    try:
+        from PIL import Image
+        import numpy as np
+        sigs = []
+        for frame in frames:
+            with Image.open(frame) as image:
+                gray = image.convert('L').resize((96, 96))
+            arr = np.asarray(gray, dtype=np.float32)
+            # Caption zones only: top 25% + bottom 42% (bilingual lines
+            # sit above the main line, ~0.62-0.95 of frame height).
+            sigs.append(np.concatenate([arr[:24].ravel(), arr[56:].ravel()]))
+        diffs = [0.0] + [float(np.mean(np.abs(sigs[i] - sigs[i - 1])))
+                         for i in range(1, total)]
+        positive = sorted(d for d in diffs if d > 0)
+        median = positive[len(positive) // 2] if positive else 0.0
+        threshold = max(1.2, median * 2.5)
+        cap = max_frames or int(float(duration or total * probe_interval) / 0.65) + 16
+        candidates = sorted((i for i in range(1, total)
+                             if diffs[i] >= threshold),
+                            key=lambda i: -diffs[i])
+        for i in candidates:
+            if len(selected) >= cap:
+                break
+            if any(abs(i - j) <= 0 for j in selected):
+                continue
+            selected.add(i)
+    except Exception:
+        pass  # base sampling still applies
+    idx = sorted(selected)
+    return [frames[i] for i in idx], [round(i * float(probe_interval), 3)
+                                      for i in idx]
+
+
 def _ocr_segments(job_dir, source_name, o, log=None, deadline=None):
     """Detect persistent text lines; return timed, sanitized OCR boxes."""
     import glob, os, shutil
@@ -4695,12 +4761,15 @@ def _ocr_segments(job_dir, source_name, o, log=None, deadline=None):
         with ThreadPoolExecutor(max_workers=1) as pool:
             cuts_future = pool.submit(_scene_cut_times, job_dir, source_name)
             run(['ffmpeg', '-y', '-v', 'error', '-i', source_name,
-                 '-vf', f'fps=1/{interval:.3f},scale=960:-2,setsar=1', '-q:v', '4',
-                 str(work / '%05d.jpg')], cwd=job_dir)
-            frames = sorted(glob.glob(str(work / '*.jpg')))
-            raw = _detect_ocr_raw(frames, interval, dur, o, log=log, deadline=deadline)
+                 '-vf', f'fps=1/{OCR_PROBE_INTERVAL:.3f},scale=960:-2,setsar=1',
+                 '-q:v', '4', str(work / '%05d.jpg')], cwd=job_dir)
+            probe_frames = sorted(glob.glob(str(work / '*.jpg')))
+            frames, times = _select_ocr_sample_frames(
+                probe_frames, OCR_PROBE_INTERVAL, interval, dur)
+            raw = _detect_ocr_raw(frames, interval, dur, o, log=log,
+                                  deadline=deadline, times=times)
             cuts = cuts_future.result()
-        boxes = _cluster_ocr_detections(raw, interval, dur, max_boxes=_ocr_max_boxes(dur),
+        boxes = _cluster_ocr_detections(raw, 0.65, dur, max_boxes=_ocr_max_boxes(dur),
                                         scene_cuts=cuts, options=o)
         if log:
             log(f'OCR: {len(frames)} khung mẫu, {len(raw)} phát hiện thô, '
@@ -4791,7 +4860,7 @@ def _ocr_worker_count():
 
 
 def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=None,
-                    cancel_event=None):
+                    cancel_event=None, times=None):
     """Local detector-only RapidOCR; no frame leaves the machine.
 
     Frames are independent, so many-core machines run two engines with
@@ -4814,11 +4883,11 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
             raise OcrScanTimeout('Quét OCR đã bị hủy.')
         if deadline is not None and time.monotonic() > deadline:
             break
-        t0 = i * interval
+        t0 = float(times[i]) if times and i < len(times) else i * interval
         try:
             dets = _rapidocr_detect_frame(
                 engines[0], frames[i], sensitivity=o['cover_sensitivity'],
-                t0=t0, t1=min(dur, t0 + interval))
+                t0=t0, t1=min(dur, t0 + max(0.9, interval)))
         except OcrScanTimeout:
             raise
         except Exception:
@@ -4844,7 +4913,7 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
             raise OcrScanTimeout('Quét OCR đã bị hủy.')
         if deadline is not None and time.monotonic() > deadline:
             return i, []  # hard cap: keep partial detections, stop scanning
-        t0 = i * interval
+        t0 = float(times[i]) if times and i < len(times) else i * interval
         use_zones = zones
         if deadline is not None:
             remaining = deadline - time.monotonic()
@@ -4856,7 +4925,7 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
             return i, _rapidocr_detect_frame(
                 engines[i % workers], frames[i],
                 sensitivity=o['cover_sensitivity'],
-                t0=t0, t1=min(dur, t0 + interval), zones=use_zones)
+                t0=t0, t1=min(dur, t0 + max(0.9, interval)), zones=use_zones)
         except OcrScanTimeout:
             raise
         except Exception:
@@ -5026,7 +5095,7 @@ def ocr_scan_video(source, work_dir, options=None, progress=None, timeout=None,
     # Same sampling as render (preview must predict render), capped at
     # ~360 frames so a long scan stays bounded; never sparser than render
     # for the 1-5 minute target range.
-    interval = max(_ocr_sample_interval(dur), dur / 360)
+    interval = _ocr_sample_interval(dur)
     frames_dir = work / 'frames'
     shutil.rmtree(frames_dir, ignore_errors=True); frames_dir.mkdir()
     emit('extracting', 8, 'Đang trích khung hình mẫu…')
@@ -5034,14 +5103,16 @@ def ocr_scan_video(source, work_dir, options=None, progress=None, timeout=None,
     try:
         proc = subprocess.run(
             ['ffmpeg', '-y', '-v', 'error', '-i', str(source),
-             '-vf', f'fps=1/{interval:.3f},scale=960:-2,setsar=1', '-q:v', '4',
-             str(frames_dir / '%05d.jpg')],
+             '-vf', f'fps=1/{OCR_PROBE_INTERVAL:.3f},scale=960:-2,setsar=1',
+             '-q:v', '4', str(frames_dir / '%05d.jpg')],
             capture_output=True, timeout=remaining, **hidden_subprocess_kwargs())
     except subprocess.TimeoutExpired:
         raise OcrScanTimeout('Trích khung hình quá thời gian cho phép. Hãy bấm Quét lại.')
     if proc.returncode:
         raise RuntimeError('Không trích được khung hình từ video này. Hãy thử file khác.')
-    frames = sorted(glob.glob(str(frames_dir / '*.jpg')))
+    probe_frames = sorted(glob.glob(str(frames_dir / '*.jpg')))
+    frames, frame_times = _select_ocr_sample_frames(
+        probe_frames, OCR_PROBE_INTERVAL, interval, dur, max_frames=720)
     if not frames:
         raise RuntimeError('Video không có khung hình để quét OCR.')
     timings['extracting'] = round(time.monotonic() - scan_started, 3)
@@ -5051,7 +5122,7 @@ def ocr_scan_video(source, work_dir, options=None, progress=None, timeout=None,
         frames, interval, dur, o,
         progress=lambda frac: emit('detecting', 15 + frac * 55,
                                    'Đang dò chữ gốc (OCR trên máy)…'),
-        deadline=deadline, cancel_event=cancel_event)
+        deadline=deadline, cancel_event=cancel_event, times=frame_times)
     _scan_deadline_check(deadline)
     if cancel_event is not None and cancel_event.is_set():
         raise OcrScanTimeout('Quét OCR đã bị hủy.')
@@ -5061,7 +5132,7 @@ def ocr_scan_video(source, work_dir, options=None, progress=None, timeout=None,
     emit('tracking', 75, 'Đang theo dõi dòng chữ theo cảnh…')
     cuts = _scene_cut_times(work, str(source),
                             timeout=max(10.0, deadline - time.monotonic()))
-    boxes = _cluster_ocr_detections(raw, interval, dur, max_boxes=_ocr_max_boxes(dur),
+    boxes = _cluster_ocr_detections(raw, 0.65, dur, max_boxes=_ocr_max_boxes(dur),
                                     scene_cuts=cuts, options=o)
     validation = _validate_ocr_scan_boxes(boxes)
     if not validation['ok']:
@@ -5072,7 +5143,7 @@ def ocr_scan_video(source, work_dir, options=None, progress=None, timeout=None,
     emit('masks', 78, 'Đang tạo vùng che chính xác theo dòng chữ…')
     candidates = []
     for i, frame in enumerate(frames):
-        t = min(dur, i * interval + interval / 2)
+        t = min(dur, (frame_times[i] if i < len(frame_times) else i * interval) + 0.2)
         active = _active_ocr_boxes(boxes, t, tolerance=interval / 2)
         candidates.append({'index': i, 't': round(t, 3), 'frame': frame,
                            'box_count': len(active),
