@@ -51,7 +51,7 @@ class Options(BaseModel):
     sub_position: Literal['bottom', 'top'] = 'bottom'
     sub_margin_v: int = Field(18, ge=0, le=80)
     # Che chữ/nội dung gốc
-    cover_mode: Literal['none', 'blur', 'ocr_bbox'] = 'none'
+    cover_mode: Literal['none', 'blur', 'ocr_bbox'] = 'ocr_bbox'
     @field_validator('cover_mode', mode='before')
     @classmethod
     def _migrate_cover_mode(cls, v):
@@ -603,9 +603,16 @@ def upload(files: List[UploadFile] = File(...), options: str = Form('{}')):
     ids = []
     for f in files:
         ext = Path(f.filename or 'v.mp4').suffix.lower()
-        jid = jobs.store.create(f.filename, None, opts, filename=f'source{ext}')
-        with open(jobs.store.dir(jid) / f'source{ext}', 'wb') as out:
+        # Create without enqueueing, write the upload atomically, then
+        # enqueue: the worker must never start on a partial source file.
+        jid = jobs.store.create(f.filename, None, opts, filename=f'source{ext}',
+                                enqueue=False)
+        dst = jobs.store.dir(jid) / f'source{ext}'
+        tmp = dst.with_suffix(ext + '.uploading')
+        with open(tmp, 'wb') as out:
             shutil.copyfileobj(f.file, out)
+        tmp.replace(dst)
+        jobs.store.q.put(jid)
         ids.append(jid)
     return {'ids': ids}
 
@@ -617,9 +624,8 @@ def retry(jid: str):
         raise HTTPException(404)
     if j['status'] in ('queued', 'running'):
         raise HTTPException(409, 'Video đang được xử lý.')
-    _opts = check(Options(**j['options']))
-    _opts['batch_id'] = j['options'].get('batch_id') or _opts['batch_id']
-    jobs.store.update(jid, options=_opts)
+    # Retry reuses the original batch snapshot verbatim (voice, provider,
+    # settings): re-resolving here made a retry differ from its batch.
     jobs.store.retry(jid)
     return {'ok': True}
 

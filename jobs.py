@@ -47,7 +47,7 @@ class Store:
         d.mkdir(parents=True, exist_ok=True)
         return d
 
-    def create(self, source, url, options, filename=None):
+    def create(self, source, url, options, filename=None, enqueue=True):
         jid = uuid.uuid4().hex[:10]
         job = {'id': jid, 'created': time.time(), 'source': source, 'url': url, 'file': filename,
                'title': source if url else Path(source).stem, 'options': copy.deepcopy(options), 'batch_id': (options or {}).get('batch_id'), 'settings_hash': _digest(options or {}), 'status': 'queued', 'step': None,
@@ -55,7 +55,8 @@ class Store:
         with self.lock:
             self.jobs[jid] = job
             self._save()
-        self.q.put(jid)
+        if enqueue:
+            self.q.put(jid)
         return jid
 
     def update(self, jid, **kw):
@@ -140,7 +141,7 @@ def _stage_budgets(duration_seconds):
             'translate': 30 if dur > 60 else 15,
             'dub': 60 if dur > 60 else 30,
             'render': 110 if dur > 60 else 45,
-            'ocr_background': min(150, max(60, dur * 0.9)) if dur > 60 else 45,
+            'ocr_background': min(210, max(90, dur * 1.1)) if dur > 60 else 90,
             'total': 300,
         }
     return {'download': 60, 'transcribe': dur * 0.35, 'translate': 60,
@@ -149,13 +150,19 @@ def _stage_budgets(duration_seconds):
 
 
 def _source_fingerprint(path):
-    """Cheap content fingerprint for cross-job cache reuse (sampled hash)."""
+    """Sampled content fingerprint for cross-job cache reuse.
+
+    Hashes size + head/middle/tail 1 MiB samples: the old version read the
+    whole file (hundreds of MB) on every job despite the 'sampled' claim.
+    Collision risk is negligible for cache keying with size included.
+    """
     path = Path(path)
     size = path.stat().st_size
     digest = hashlib.sha256(str(size).encode())
     with path.open('rb') as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b''):
-            digest.update(chunk)
+        for offset in (0, max(0, size // 2 - 512 * 1024), max(0, size - 1024 * 1024)):
+            fh.seek(offset)
+            digest.update(fh.read(1024 * 1024))
     return digest.hexdigest()
 
 
@@ -293,6 +300,14 @@ def process(jid):
     def cb(name,lang=None):
         return lambda frac,current=None,total_count=None,label=None: (cur.__setitem__(0,name),cur.__setitem__(1,lang),report(frac,current,total_count,label))[2]
     ocr_pool=None; ocr_future=None; ocr_started=None
+    _env_restore=[None]
+    def _restore_env():
+        before=_env_restore[0]
+        if before:
+            for _k,_v in before.items():
+                if _v is None: os.environ.pop(_k,None)
+                else: os.environ[_k]=_v
+            _env_restore[0]=None
     _watchdog_stop = threading.Event()
     def _watchdog():
         warned_at = 0.0
@@ -341,6 +356,7 @@ def process(jid):
             log(f"Mục tiêu tốc độ: video {_format_seconds(video_duration)}, tổng tối đa {_format_seconds(budgets['total'])}; ngân sách nhận lời {_format_seconds(budgets['transcribe'])}, dịch {_format_seconds(budgets['translate'])}, lồng tiếng {_format_seconds(budgets['dub'])}, xuất {_format_seconds(budgets['render'])} (OCR nền {_format_seconds(budgets['ocr_background'])} chạy song song).")
             _meta(video_duration=round(video_duration,1),budgets=dict(budgets))
         if o.get('cover_mode') == 'ocr_bbox':
+            P.prewarm_lama(log=lambda m: store.log(jid, '[che text nền] ' + str(m)))
             # OCR is CPU work; ASR/translation/TTS mostly wait on GPU/network.
             # Overlap them instead of discovering OCR only at render time.
             ocr_started = time.monotonic()
@@ -366,7 +382,11 @@ def process(jid):
                 return segs, cleaned
             ocr_future = ocr_pool.submit(_ocr_then_inpaint)
             log('Đang quét OCR + che text tự nhiên ở nền song song với nhận lời/dịch/lồng tiếng.')
-        # Batch snapshot wins over live settings for the whole queue.
+        # Batch snapshot wins over live settings for this job; the prior
+        # environment is restored when the job ends so Settings/test-key
+        # and the next batch are not silently mutated by this snapshot.
+        _env_before = {k: os.environ.get(k) for k in (o.get('env_snapshot') or {})}
+        _env_restore[0] = _env_before
         for _k, _v in (o.get('env_snapshot') or {}).items():
             if _v:
                 os.environ[_k] = _v
@@ -398,7 +418,7 @@ def process(jid):
                 model_key = '|'.join(os.environ.get(k, '') for k in (
                     'TRANSLATE_PROVIDER', 'CLAUDE_MODEL', 'GEMINI_MODEL', 'OPENAI_MODEL',
                     'DEEPSEEK_MODEL', 'OPENROUTER_MODEL', 'CUSTOM_MODEL', 'CUSTOM_BASE_URL'))
-                trkey = _digest({'segs': segs, 'lang': lang, 'models': model_key, 'sync': 'context-names-v2'})
+                trkey = _digest({'segs': segs, 'lang': lang, 'models': model_key, 'sync': 'context-names-v3-sanity'})
                 translation_cache = DATA / 'cache' / 'translation' / f'{trkey}.json'
                 tr = _cache_load(translation_cache, trkey) or _cache_load(d / f'translation-cache-{lang}.json', trkey)
                 if tr:
@@ -407,7 +427,13 @@ def process(jid):
                 else:
                     log(f'Đang dịch sang {P.LANG_NAMES[lang]}...')
                     tr = P.translate(segs, lang, log, progress=cb('translate',lang))
-                    _cache_save(translation_cache, trkey, tr); _cache_save(d / f'translation-cache-{lang}.json', trkey, tr)
+                    _fallback_lines = sum(1 for _a, _b in zip(segs, tr)
+                                          if _a.get('text') == _b.get('text')
+                                          and re.search(r'[\u3400-\u9fff]', str(_b.get('text') or '')))
+                    if _fallback_lines:
+                        log(f'{_fallback_lines} câu dịch chưa đạt nên không lưu cache dịch; thử lại sẽ dịch lại các câu này.')
+                    else:
+                        _cache_save(translation_cache, trkey, tr); _cache_save(d / f'translation-cache-{lang}.json', trkey, tr)
             finish('translate',lang)
 
             wav = None
@@ -457,7 +483,7 @@ def process(jid):
                     # Deterministic fallback: no rescan, no inpaint retry.
                     render_options['_ocr_segments'] = []
                     render_options['_disable_inpaint'] = True
-                    log(f'OCR nền lỗi ({type(exc).__name__}); chuyển che mờ dự phòng xác định, không quét lại.')
+                    log(f'OCR nền lỗi ({type(exc).__name__}); xuất không che text, không quét lại, không dùng dải mờ.')
                 finally:
                     ocr_pool.shutdown(wait=False); ocr_future = None
             # Atomic output: render to .tmp, validate, then replace. A crash
@@ -485,12 +511,15 @@ def process(jid):
         log(f'Tổng thời gian xử lý: {_format_seconds(total_elapsed)}' + (f' ({breakdown}).' if breakdown else '.') + verdict)
         _watchdog_stop.set(); _save_ckpt(status='done')
         store.update(jid, status='done', step=None, progress=100, stage_progress=100, detail=None, eta_seconds=0, finished_at=time.time(), paused=False)
+        _restore_env()
         log('Hoàn thành.')
     except _Cancelled as e:
+        _restore_env()
         _watchdog_stop.set(); _save_ckpt(status='cancelled')
         if ocr_pool is not None: ocr_pool.shutdown(wait=False)
         store.update(jid, status='cancelled', step=None, eta_seconds=None, finished_at=time.time(), paused=False, error=None); log(str(e))
     except Exception as e:
+        _restore_env()
         _watchdog_stop.set(); _save_ckpt(status='error')
         if ocr_pool is not None: ocr_pool.shutdown(wait=False)
         store.update(jid, status='error', error=str(e)[:700], finished_at=time.time(), paused=False)

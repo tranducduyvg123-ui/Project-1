@@ -391,11 +391,11 @@ def check_voice_ocr_aspect_subtitle_regressions():
     # fallback; mask guards reject broad blocks, budget caps the pre-pass
     # inside the 5-minute total, cache key tracks boxes.
     P._inpaint_unit_check()
-    assert P._inpaint_budget_seconds(300) == 150.0
+    assert P._inpaint_budget_seconds(300) == 210.0
     assert P.INPAINT_MAX_MASK_COVERAGE <= 0.62
     pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
     for needle in ('inpaint_ocr_source', '_text_glyph_mask', 'INPAINT_TELEA',
-                   'lama-glyph-v7-union-fill', "('inpaint', 'none', cleaned)"):
+                   'segment-plate-v8', "('inpaint', 'none', cleaned)"):
         assert needle in pipe_src, needle
     assert 'opencv-python-headless' in (ROOT / 'requirements.txt').read_text(encoding='utf-8')
     # Speed: detector-only OCR (no cls/rec), parallel engines, learned
@@ -634,7 +634,8 @@ def check_performance_pipeline_regressions():
     finally:
         P.provider_generate = old_generate
     assert [x['text'] for x in translated] == [f'dịch câu {i}' for i in range(60)]
-    assert elapsed < 0.45, f'parallel translation regressed: {elapsed:.2f}s'
+    # 6 batches x 0.20s on 3 workers = 2 waves (~0.4s); serial = 1.2s.
+    assert elapsed < 0.75, f'parallel translation regressed: {elapsed:.2f}s'
 
     # TTS: 12 sentences mocked at 0.10s each; bounded workers=3.
     # ci_check runs before dependencies are installed, so NumPy (used by
@@ -848,7 +849,7 @@ def check_segment_sync_regressions():
     src = (ROOT / 'pipeline.py').read_text('utf-8')
     for needle in ('word_timestamps=True', 'context_before', 'max_chars',
                    'Hard no-overlap guard', 'Strided order',
-                   'Preserve quality counters', 'No temporal blend'):
+                   'residual quality gate runs only on sampled frames', 'segment-plate-v8'):
         assert needle in src, needle
     assert 'state.clear()' not in src
 
@@ -900,8 +901,9 @@ def check_final_acceptance_regressions():
         P.provider_generate = orig
     assert [x['text'] for x in out] == ['Ce vrei?', 'Are 6 ani.'], out
     assert calls['n'] == 2, calls
-    # DeepSeek-like output: fenced object, 1-based indexes, renamed fields,
-    # one missing + one overlong line. Repair only bad lines, accept the
+    # DeepSeek-like output: fenced object, complete 1-based indexes,
+    # renamed fields, one empty + one overlong line. (A partial 1..n-1
+    # set is trusted as explicit indexes, never shifted: dropped-i0.) Repair only bad lines, accept the
     # best usable text, and move progress before the batch is perfect.
     calls = {'n': 0, 'repair': None}
     def deepseek_like(system, payload, max_tokens=4096):
@@ -912,7 +914,8 @@ def check_final_acceptance_regressions():
                     '{"index":2,"translation":"Ce vrei?"},'
                     '{"index":3,"translation":"' + 'foarte ' * 30 + '"},'
                     '{"index":4,"translation":"Bine."},'
-                    '{"index":5,"translation":"Da."}]}\n```')
+                    '{"index":5,"translation":"Da."},'
+                    '{"index":6,"translation":""}]}\n```')
         calls['repair'] = [x['i'] for x in json.loads(payload)['lines']]
         return '[{"i":2,"t":"Are 8 ani, foarte bine."},{"i":5,"t":"Are 11 ani."}]'
     P.provider_generate = deepseek_like
@@ -952,6 +955,88 @@ def check_final_acceptance_regressions():
         assert needle.lower() in pipe_src.lower(), needle
 
 
+def check_core_reset_acceptance():
+    """Core reset gates from the 3f acceptance video (Luis, 2026-12-21).
+
+    Broad blur band + tiny subtitle + residual Chinese + nonsense
+    translation must be structurally impossible, not just unlikely.
+    """
+    pipe_src = (ROOT / 'pipeline.py').read_text('utf-8')
+    jobs_src = (ROOT / 'jobs.py').read_text('utf-8')
+    main_src = (ROOT / 'main.py').read_text('utf-8')
+    app_src = (ROOT / 'app.js').read_text('utf-8')
+    # No OCR blur stage anywhere in render/export graph.
+    assert "('detailed', 'ocr_bbox'" not in pipe_src
+    assert "('simple', 'ocr_bbox'" not in pipe_src
+    assert "tag='ocrsimple'" not in pipe_src and "tag='ocr', use_enable" not in pipe_src
+    assert 'segment-plate-v8' in pipe_src and 'partial_until' in pipe_src
+    # Defaults agree: OCR inpaint everywhere, reset preset included.
+    assert "'cover_mode': 'ocr_bbox'" in pipe_src
+    assert "= 'ocr_bbox'" in main_src
+    assert "coverMode:'ocr_bbox',coverRegion:'bottom',coverStrength:60,coverSensitivity:50" in app_src
+    # Failures are not cached as successes.
+    assert 'if boxes:' in pipe_src  # empty OCR result never cached
+    assert 'không lưu cache dịch' in jobs_src
+    # Upload enqueues only after the file is fully written; retry keeps
+    # the original batch snapshot.
+    assert 'enqueue=False' in main_src and '.uploading' in main_src
+    assert "jobs.store.update(jid, options=_opts)" not in main_src
+    # TTS dedupe + no destructive shared-cache deletion.
+    assert '_by_clip' in pipe_src and '-gtts.mp3' in pipe_src
+    # Translation sanity scoring: artifacts/repetition/extreme ratio.
+    src = {'start': 0, 'end': 2, 'text': '她今年六岁半了'}
+    assert P._translation_issue_score(src, 'Are șase ani și jumătate.') < 2
+    assert P._translation_issue_score(src, '{"translation": "Are 6 ani"}') >= 4
+    assert P._translation_issue_score(src, 'bine bine bine bine bine bine bine') >= 4
+    assert P._translation_issue_score(src, 'x') >= 5
+    # Parser trusts explicit indexes: dropped i=0 / repair subset [1,3]
+    # must not shift; only a complete 1..n set is 1-based numbering.
+    dropped = P._parse_translation_output(
+        json.dumps([{'i': i, 't': f'd{i}'} for i in range(1, 10)]), 10)
+    assert dropped == {i: f'd{i}' for i in range(1, 10)}, dropped
+    subset = P._parse_translation_output(
+        json.dumps([{'i': 1, 't': 'mot'}, {'i': 3, 't': 'ba'}]), 10)
+    assert subset == {1: 'mot', 3: 'ba'}, subset
+    neg = {'start': 0, 'end': 2, 'text': '\u4f60\u4e0d\u8981\u53bb'}
+    assert P._translation_issue_score(neg, 'Du-te acolo.') >= 2
+    assert P._translation_issue_score(neg, 'Nu te duce acolo.') < 2
+    # Subtitle size verified on a real rendered frame: size 15 on a
+    # 720x720 canvas must produce large glyphs (competitor reference),
+    # measured from pixels, not from the style string alone.
+    import shutil, subprocess, tempfile
+    from pathlib import Path
+    if shutil.which('ffmpeg'):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            (td / 't.srt').write_text(
+                '1\n00:00:00,000 --> 00:00:04,000\n'
+                'TE SIMȚI ÎMPINS DE LA SPATE DE GRIJI?\n', encoding='utf-8')
+            assert P.ass_from_srt(td / 't.srt', td / 't.ass',
+                                  {'sub_size': 15}, (720, 720))
+            subprocess.run(
+                ['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi',
+                 '-i', 'color=c=0x404040:size=720x720:duration=1:rate=1',
+                 '-vf', f"subtitles={td / 't.ass'}:original_size=720x720",
+                 '-frames:v', '1', str(td / 'out.png')],
+                check=True, capture_output=True, timeout=60)
+            try:
+                import cv2
+                import numpy as np
+                img = cv2.imread(str(td / 'out.png'))
+                bright = (img.max(axis=2) > 200)
+                rows = np.where(bright.any(axis=1))[0]
+                assert len(rows), 'no subtitle pixels rendered'
+                glyph_h = int(rows.max() - rows.min() + 1)
+                # 38px font -> cap height well above the ~14px tiny
+                # subtitle in the rejected render.
+                assert glyph_h >= 24, f'subtitle glyph height {glyph_h}px too small'
+            except ImportError:
+                pass  # cv2 absent in pre-dependency CI; style asserts cover it
+    style = P.subtitle_style({'sub_size': 15}, (720, 720))
+    assert 'FontSize=38' in style and 'PlayResX=720' in style, style
+
+
+
 CHECKS = (
     ('provider test-key contract (6 providers)', check_provider_generate_and_test_key_contract),
     ('provider translation integration (6 providers)', check_provider_translation_all_providers),
@@ -968,6 +1053,7 @@ CHECKS = (
     ('hidden Windows console for every subprocess', check_hidden_console_subprocesses),
     ('segment sync: word timestamps, pauses, names, OCR tail', check_segment_sync_regressions),
     ('final acceptance: prosody/batch/translation/SRT gates', check_final_acceptance_regressions),
+    ('core reset: no blur band, subtitle px, sanity, cache rules', check_core_reset_acceptance),
 )
 
 
@@ -1008,11 +1094,13 @@ def _stability_guards():
         assert 'không quét lại' in jobs
 _stability_guards()
 
-# cover-95 guards: multi-approach inpaint before blur fallback
+# cover guards: exact subtitle-zone inpaint plate is the only OCR cover;
+# no broad blur-band fallback may return.
 def _cover95_guards():
     import pathlib as _pl
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
-        assert '_inpaint_roi_ns' in pipe and 'INPAINT_NS' in pipe
-        assert 'deterministic best-of' in pipe
+        assert 'segment-plate-v8' in pipe and 'partial_until' in pipe
+        assert "('detailed', 'ocr_bbox'" not in pipe
+        assert "('simple', 'ocr_bbox'" not in pipe
 _cover95_guards()

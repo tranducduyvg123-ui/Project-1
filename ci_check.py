@@ -137,11 +137,11 @@ def _stability_guards():
         assert 'không quét lại' in jobs
 _stability_guards()
 
-# cover-95 guards: multi-approach inpaint before blur fallback
+# cover guards: segment-plate inpaint only, no blur-band fallback
 def _cover95_guards():
     import pathlib as _pl
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
         assert '_inpaint_roi_ns' in pipe and 'INPAINT_NS' in pipe
-        assert 'deterministic best-of' in pipe
+        assert 'segment-plate-v8' in pipe and "('detailed', 'ocr_bbox'" not in pipe
 _cover95_guards()
