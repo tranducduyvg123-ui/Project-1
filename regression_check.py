@@ -395,7 +395,7 @@ def check_voice_ocr_aspect_subtitle_regressions():
     assert P.INPAINT_MAX_MASK_COVERAGE <= 0.62
     pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
     for needle in ('inpaint_ocr_source', '_text_glyph_mask', 'INPAINT_TELEA',
-                   'lama-glyph-v3-batch', "('inpaint', 'none', cleaned)"):
+                   'lama-glyph-v4-sync', "('inpaint', 'none', cleaned)"):
         assert needle in pipe_src, needle
     assert 'opencv-python-headless' in (ROOT / 'requirements.txt').read_text(encoding='utf-8')
     # Speed: detector-only OCR (no cls/rec), parallel engines, learned
@@ -623,7 +623,7 @@ def check_performance_pipeline_regressions():
     old_generate = P.provider_generate
     def slow_generate(system, payload, max_tokens=4096):
         time.sleep(0.20)
-        batch = json.loads(payload)
+        batch = json.loads(payload)['lines']
         return json.dumps([{'i': x['i'], 't': 'dịch ' + x['t']} for x in batch],
                           ensure_ascii=False)
     try:
@@ -673,7 +673,8 @@ def check_performance_pipeline_regressions():
     assert P._ocr_sample_interval(30) == 1.0
     assert P._ocr_sample_interval(74) == 1.0
     assert P._ocr_sample_interval(300) == 1.25
-    assert P._ocr_sample_interval(600) >= 3.0
+    assert P._ocr_sample_interval(406) == 1.25
+    assert P._ocr_sample_interval(600) == 1.25
     old_ocr = P._ocr_segments
     calls = []
     try:
@@ -815,6 +816,42 @@ def check_hidden_console_subprocesses():
         visit(tree)
 
 
+
+def check_segment_sync_regressions():
+    """e1 failure: short lines stuck across turns/scenes + name variants."""
+    words = []
+    t = 0.0
+    for phrase in ('你好 我是姐姐', '你想要什么', '妈妈 别把我送走', '放学了 能不能第一个来接我'):
+        for ch in phrase.replace(' ', ''):
+            words.append({'start': t, 'end': t + 0.28, 'word': ch}); t += 0.30
+        t += 0.8  # dialogue pause / scene change
+    segs = P.normalize_segments([{'start': 0, 'end': t, 'text': 'long', 'words': words}])
+    assert len(segs) >= 4, segs
+    assert all(x['end'] - x['start'] <= 5.1 for x in segs), segs
+    assert all(segs[i]['end'] <= segs[i + 1]['start'] + 0.01 for i in range(len(segs) - 1))
+    # Cached transcript without words: 24s multi-turn segment must split.
+    legacy = P.normalize_segments([{'start': 10, 'end': 34,
+        'text': 'Ce dorești? ' + ' '.join(['cuvânt'] * 80)}])
+    assert len(legacy) >= 4 and max(x['end'] - x['start'] for x in legacy) <= 5.2, legacy
+    # SRT end is readable-window capped, not next-turn capped.
+    with tempfile.TemporaryDirectory() as td:
+        out = pathlib.Path(td) / 'x.srt'
+        P.write_srt([{'start': 0, 'end': 30, 'text': 'Ce dorești?'},
+                     {'start': 30, 'end': 32, 'text': 'Da.'}], out)
+        body = out.read_text('utf-8')
+        assert '00:00:00,000 --> 00:00:00,846' in body, body
+    names = P._canonicalize_names([
+        {'start': 0, 'end': 1, 'text': 'Qiu Shui vine.'},
+        {'start': 1, 'end': 2, 'text': 'Qiushui pleacă.'},
+        {'start': 2, 'end': 3, 'text': 'Qiu Shui rămâne.'}])
+    assert [x['text'].split()[0] for x in names] == ['Qiu', 'Qiu', 'Qiu'], names
+    src = (ROOT / 'pipeline.py').read_text('utf-8')
+    for needle in ('word_timestamps=True', 'context_before', 'max_chars',
+                   'Hard no-overlap guard', 'Strided order',
+                   'Preserve quality counters', 'No temporal blend'):
+        assert needle in src, needle
+    assert 'state.clear()' not in src
+
 CHECKS = (
     ('provider test-key contract (6 providers)', check_provider_generate_and_test_key_contract),
     ('provider translation integration (6 providers)', check_provider_translation_all_providers),
@@ -829,6 +866,7 @@ CHECKS = (
     ('performance: parallel translation/TTS, OCR cache, stage timing',
      check_performance_pipeline_regressions),
     ('hidden Windows console for every subprocess', check_hidden_console_subprocesses),
+    ('segment sync: word timestamps, pauses, names, OCR tail', check_segment_sync_regressions),
 )
 
 

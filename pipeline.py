@@ -770,6 +770,189 @@ def _effective_whisper_model(name, cuda_count):
     return name
 
 
+
+# ---------- Segment timing (subtitle/voice sync) ----------
+# A burned subtitle/TTS line must never ride one long ASR segment through
+# several dialogue turns.  Luis's 2026-12-21 batch showed short Romanian
+# lines ("Ce doresti?") stuck on screen across scene changes because
+# faster-whisper returned multi-turn segments and every downstream stage
+# (translation, TTS slot, SRT end) inherited that whole span.
+SEG_MAX_SECONDS = 4.8
+SEG_MAX_UNITS = 72.0
+SEG_MIN_SECONDS = 0.45
+
+def _text_units(text):
+    """Reading/TTS load: CJK glyphs carry roughly a syllable each."""
+    units = 0.0
+    for ch in str(text or ''):
+        if '\u3400' <= ch <= '\u9fff' or '\u3040' <= ch <= '\u30ff' or '\uac00' <= ch <= '\ud7af':
+            units += 2.2
+        elif ch.isspace():
+            units += 0.3
+        elif ch.isalnum():
+            units += 1.0
+    return units
+
+def _join_tokens(tokens):
+    out = ''
+    for tok in tokens:
+        tok = str(tok or '').strip()
+        if not tok:
+            continue
+        if not out or tok[0] in '.,!?;:%)]}' or out[-1] in '([{':
+            out += tok
+        elif ('\u3400' <= tok[0] <= '\u9fff') or ('\u3400' <= out[-1] <= '\u9fff'):
+            out += tok
+        else:
+            out += ' ' + tok
+    return out.strip()
+
+def _split_word_segment(words, seg_start, seg_end):
+    """Split one ASR segment at pauses/punctuation using word timestamps."""
+    words = [w for w in words if str(w.get('word') or '').strip()]
+    if not words:
+        return []
+    chunks, cur = [], []
+    def flush(next_start=None):
+        if not cur:
+            return
+        start = float(cur[0]['start']); end = float(cur[-1]['end'])
+        if next_start is not None and next_start > end:
+            # Hold briefly into a pause, never through the next turn/scene.
+            end += min(0.25, (next_start - end) / 2)
+        chunks.append({'start': start, 'end': max(end, start + 0.3),
+                       'text': _join_tokens([w['word'] for w in cur])})
+        cur.clear()
+    for i, word in enumerate(words):
+        if cur:
+            cur_start = float(cur[0]['start'])
+            cur_end = float(cur[-1]['end'])
+            gap = float(word['start']) - cur_end
+            cur_text = _join_tokens([w['word'] for w in cur])
+            dur = cur_end - cur_start
+            would_dur = float(word['end']) - cur_start
+            would_units = _text_units(cur_text) + _text_units(word['word'])
+            sentence_end = cur_text.rstrip().endswith(('.', '!', '?', '。', '！', '？', '…'))
+            clause_end = cur_text.rstrip().endswith((',', ';', ':', '，', '；', '：', '—'))
+            if ((gap >= 0.32 and dur >= 1.2)
+                    or (sentence_end and dur >= 0.9)
+                    or (clause_end and dur >= 3.0)
+                    or (would_dur > SEG_MAX_SECONDS and dur >= 1.2)
+                    or (would_units > SEG_MAX_UNITS and dur >= 1.2)):
+                flush(float(word['start']))
+        cur.append(word)
+    flush()
+    return chunks
+
+def _split_text_segment(seg):
+    """Fallback for cached transcripts without word timestamps.
+
+    Allocate the segment span proportionally to token load and break at
+    punctuation first; this is approximate, but a 20s multi-turn segment
+    becomes timed lines instead of one stuck subtitle/voice slot.
+    """
+    start, end = float(seg['start']), float(seg['end'])
+    text = re.sub(r'\s+', ' ', str(seg.get('text') or '')).strip()
+    if not text:
+        return []
+    if _text_units(text) <= SEG_MAX_UNITS:
+        # Short line inside a long ASR span: cap its display/TTS window
+        # instead of splitting words across tens of seconds.
+        readable = max(0.8, min(SEG_MAX_SECONDS, _text_units(text) / 9.0))
+        return [{'start': start, 'end': min(end, start + readable), 'text': text}]
+    tokens = re.findall(r'[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]|[^\s\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]+', text)
+    if len(tokens) < 2:
+        return [{'start': start, 'end': end, 'text': text}]
+    total_units = max(1.0, sum(_text_units(t) for t in tokens))
+    span = max(0.3, end - start)
+    chunks, cur, cur_units, consumed = [], [], 0.0, 0.0
+    for tok in tokens:
+        u = _text_units(tok)
+        cur_dur = span * cur_units / total_units
+        if cur and cur_dur >= 1.2 and (cur_dur + span * u / total_units > SEG_MAX_SECONDS
+                                       or cur_units + u > SEG_MAX_UNITS
+                                       or (cur[-1].rstrip().endswith(('.', '!', '?', '。', '！', '？')) and cur_dur >= 0.9)):
+            a = start + span * consumed / total_units
+            consumed += cur_units
+            b = start + span * consumed / total_units
+            chunks.append({'start': a, 'end': b, 'text': _join_tokens(cur)})
+            cur, cur_units = [], 0.0
+        cur.append(tok); cur_units += u
+    if cur:
+        a = start + span * consumed / total_units
+        chunks.append({'start': a, 'end': end, 'text': _join_tokens(cur)})
+    return chunks
+
+def normalize_segments(segs):
+    """Canonical timed lines for translation, TTS and subtitles."""
+    out = []
+    for seg in sorted(segs or [], key=lambda x: float(x.get('start') or 0)):
+        try:
+            start, end = float(seg['start']), float(seg['end'])
+        except Exception:
+            continue
+        if end <= start:
+            end = start + 0.5
+        words = seg.get('words') or []
+        parts = _split_word_segment(words, start, end) if words else []
+        if not parts:
+            parts = _split_text_segment({'start': start, 'end': end,
+                                         'text': seg.get('text') or ''})
+        out.extend(parts)
+    # Clamp overlaps and merge only true fragments (never recreate a
+    # multi-turn segment just because a fragment is short).
+    cleaned = []
+    for seg in out:
+        seg = {'start': round(float(seg['start']), 3),
+               'end': round(float(seg['end']), 3),
+               'text': re.sub(r'\s+', ' ', str(seg['text'])).strip()}
+        if not seg['text']:
+            continue
+        if cleaned and seg['start'] < cleaned[-1]['end']:
+            cleaned[-1]['end'] = max(cleaned[-1]['start'] + 0.3,
+                                     min(cleaned[-1]['end'], seg['start']))
+        if (cleaned and seg['end'] - seg['start'] < SEG_MIN_SECONDS
+                and seg['start'] - cleaned[-1]['end'] <= 0.25
+                and seg['end'] - cleaned[-1]['start'] <= SEG_MAX_SECONDS
+                and _text_units(cleaned[-1]['text'] + seg['text']) <= SEG_MAX_UNITS):
+            cleaned[-1]['end'] = seg['end']
+            cleaned[-1]['text'] = _join_tokens([cleaned[-1]['text'], seg['text']])
+        else:
+            cleaned.append(seg)
+    return cleaned
+
+def _canonicalize_names(segs):
+    """One spelling per proper name across parallel translation batches."""
+    from collections import Counter
+    variants = {}
+    pattern = re.compile(r'\b[A-ZĂÂÎȘȚ][a-zăâîșț]+(?: [A-ZĂÂÎȘȚ][a-zăâîșț]+)+\b')
+    for seg in segs or []:
+        for name in pattern.findall(str(seg.get('text') or '')):
+            key = re.sub(r'\s+', '', name).casefold()
+            variants.setdefault(key, Counter())[name] += 1
+    # Also catch joined forms (Qiushui) when a spaced form exists.
+    joined = {}
+    for seg in segs or []:
+        for tok in re.findall(r'\b[A-ZĂÂÎȘȚ][a-zăâîșț]{4,}\b', str(seg.get('text') or '')):
+            if tok.casefold() in variants:
+                variants[tok.casefold()][tok] += 1
+    replacements = {}
+    for key, counter in variants.items():
+        if len(counter) > 1:
+            canonical = counter.most_common(1)[0][0]
+            for form in counter:
+                if form != canonical:
+                    replacements[form] = canonical
+    if not replacements:
+        return segs
+    out = []
+    for seg in segs:
+        text = str(seg.get('text') or '')
+        for form, canonical in sorted(replacements.items(), key=lambda x: -len(x[0])):
+            text = re.sub(r'\b' + re.escape(form) + r'\b', canonical, text)
+        out.append({**seg, 'text': text})
+    return out
+
 def transcribe(path, progress=None, log=None):
     global _model, _model_key
     name = os.environ.get('WHISPER_MODEL', 'large-v3-turbo')
@@ -804,7 +987,9 @@ def transcribe(path, progress=None, log=None):
             # stalls/repetition on short-form video.
             it, info = model.transcribe(
                 str(path), vad_filter=True,
-                vad_parameters={'min_silence_duration_ms': 500},
+                vad_parameters={'min_silence_duration_ms': 300,
+                                'speech_pad_ms': 120},
+                word_timestamps=True,
                 beam_size=2 if device == 'cuda' else 1,
                 best_of=1, temperature=0,
                 condition_on_previous_text=False,
@@ -813,8 +998,10 @@ def transcribe(path, progress=None, log=None):
             segs = []
             for seg in it:
                 if seg.text.strip():
+                    words = [{'start': float(w.start), 'end': float(w.end),
+                              'word': str(w.word)} for w in (getattr(seg, 'words', None) or [])]
                     segs.append({'start': float(seg.start), 'end': float(seg.end),
-                                 'text': seg.text.strip()})
+                                 'text': seg.text.strip(), 'words': words})
                 if progress and getattr(info, 'duration', 0):
                     progress(min(1, float(seg.end) / info.duration),
                              round(float(seg.end), 1),
@@ -822,7 +1009,7 @@ def transcribe(path, progress=None, log=None):
                              'giây đã nhận lời')
             if not segs:
                 raise RuntimeError('Không nhận ra lời nói nào trong video.')
-            return segs, ('en' if name == 'distil-large-v3' else info.language)
+            return normalize_segments(segs), ('en' if name == 'distil-large-v3' else info.language)
         except Exception as exc:
             # Only CUDA/library/OOM failures fall back. Download, decode and
             # no-speech errors would fail identically on CPU and must surface.
@@ -980,22 +1167,32 @@ def provider_generate(system, payload, max_tokens=4096):
 
 
 def translate(segs, target_code, log, progress=None):
+    segs = normalize_segments(segs)
     system = (
         f"Bạn là biên dịch phụ đề video. Dịch từng câu sang {LANG_NAMES[target_code]}. "
-        "Đầu vào là mảng JSON gồm các phần tử {i, sec, t}: i là số thứ tự, sec là thời lượng giây, t là câu gốc. "
-        "Trả về đúng một mảng JSON có cùng số phần tử, mỗi phần tử {i, t} với t là bản dịch. "
-        "Dịch tự nhiên đúng giọng người nói, giữ nguyên tên riêng, và đủ ngắn để đọc kịp trong thời lượng sec. "
+        "Đầu vào JSON gồm context_before, lines, context_after. Chỉ dịch lines; ngữ cảnh chỉ để hiểu "
+        "người nói, quan hệ, đại từ, tên riêng và mạch hội thoại, tuyệt đối không gộp câu ngữ cảnh vào bản dịch. "
+        "Mỗi line có i, sec, max_chars, t. Trả về đúng một mảng JSON cùng số phần tử {i, t}. "
+        "Dịch tự nhiên đúng giọng người nói, giữ một cách viết duy nhất cho mỗi tên riêng trong toàn video, "
+        "giữ đúng số/tuổi/đơn vị, không tự thêm thông tin. Bản dịch phải vừa max_chars và đọc kịp trong sec; "
+        "câu gốc là mảnh hội thoại thì giữ là mảnh, không bịa thành câu đầy đủ. "
         "Chỉ trả về JSON, không giải thích, không dùng markdown."
     )
     # Smaller batches have much lower tail latency than one 40-sentence
     # request; run at most 3 concurrently (bounded for rate limits/RAM) and
     # reassemble in original order. A 74s/40-sentence job becomes 2 parallel
     # requests instead of one long sequential wait.
-    batch_size = int(_env_float('VDT_TRANSLATE_BATCH', 20, 5, 40)) if '_env_float' in globals() else 20
+    batch_size = int(_env_float('VDT_TRANSLATE_BATCH', 14, 5, 24)) if '_env_float' in globals() else 14
     batches = [segs[k:k + batch_size] for k in range(0, len(segs), batch_size)]
     def work(batch_index, batch):
-        payload = json.dumps([{'i': i, 'sec': round(s['end'] - s['start'], 1), 't': s['text']}
-                              for i, s in enumerate(batch)], ensure_ascii=False)
+        first = batch_index * batch_size
+        payload = json.dumps({
+            'context_before': [x['text'] for x in segs[max(0, first - 3):first]],
+            'lines': [{'i': i, 'sec': round(s['end'] - s['start'], 1),
+                       'max_chars': max(18, int((s['end'] - s['start']) * 16)),
+                       't': s['text']} for i, s in enumerate(batch)],
+            'context_after': [x['text'] for x in segs[first + len(batch):first + len(batch) + 3]],
+        }, ensure_ascii=False)
         for attempt in range(3):
             txt = provider_generate(system, payload)
             try:
@@ -1009,7 +1206,7 @@ def translate(segs, target_code, log, progress=None):
                 log(f'Kết quả dịch lô {batch_index + 1} chưa đúng định dạng, thử lại ({attempt + 1}/3)')
         raise RuntimeError('Không dịch được: kết quả trả về sai định dạng nhiều lần.')
     if len(batches) <= 1:
-        return work(0, batches[0])[1] if batches else []
+        return _canonicalize_names(normalize_segments(work(0, batches[0])[1])) if batches else []
     from concurrent.futures import ThreadPoolExecutor, as_completed
     workers = int(_env_float('VDT_TRANSLATE_WORKERS', 3, 1, 4)) if '_env_float' in globals() else 3
     results = [None] * len(batches)
@@ -1022,7 +1219,7 @@ def translate(segs, target_code, log, progress=None):
             done += len(translated)
             if progress:
                 progress(done / max(1, len(segs)), done, len(segs), 'câu đã dịch')
-    return [seg for batch in results for seg in batch]
+    return _canonicalize_names(normalize_segments([seg for batch in results for seg in batch]))
 
 
 # ---------- 4. Phụ đề ----------
@@ -1033,10 +1230,13 @@ def _ts(t):
 
 def write_srt(segs, path):
     lines = []
+    segs = normalize_segments(segs)
     for i, s in enumerate(segs):
-        end = max(s['end'], s['start'] + 0.8)
+        readable = max(0.8, min(SEG_MAX_SECONDS, len(str(s['text'])) / 13.0))
+        end = min(float(s['end']) + 0.25, float(s['start']) + readable)
+        end = max(end, s['start'] + 0.8)
         if i + 1 < len(segs):
-            end = min(end, segs[i + 1]['start'])
+            end = min(end, segs[i + 1]['start'] - 0.04)
         lines += [str(i + 1), f"{_ts(s['start'])} --> {_ts(max(end, s['start'] + 0.3))}", s['text'], '']
     Path(path).write_text('\n'.join(lines), encoding='utf-8')
 
@@ -1451,6 +1651,7 @@ def duration(path):
 
 def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=lambda *args: None, voice_profile='natural', voice_rate=None, voice_pitch=None, voice_volume=None, locked_voice=None):
     """Tạo wav lồng tiếng; TTS song song có giới hạn, trộn theo thứ tự gốc."""
+    segs = normalize_segments(segs)
     work = Path(work)
     total = duration(source)
     import numpy as np
@@ -1559,10 +1760,20 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
             continue
         a = decode(clip)
         nxt = segs[i + 1]['start'] if i + 1 < len(segs) else total
-        slot = max(0.5, nxt - seg['start'])
+        # Fit the actual speech window (+short tail), not the whole gap to
+        # the next turn; otherwise one line drifts over later dialogue.
+        slot = max(0.5, min(nxt, float(seg['end']) + 0.4) - seg['start'])
         dur = len(a) / SR
         if dur > slot:
-            a = decode(clip, min(dur / slot, 1.35))  # naturalness cap
+            a = decode(clip, min(dur / slot, 1.45))
+        # Hard no-overlap guard: a still-too-long clip fades out before the
+        # next line instead of stacking voices/subtitles out of sync.
+        hard = max(0.3, nxt - seg['start'] - 0.03)
+        if len(a) / SR > hard:
+            a = a[:int(hard * SR)].copy()
+            fade = min(len(a), int(0.08 * SR))
+            if fade:
+                a[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
         st = int(seg['start'] * SR)
         end = min(st + len(a), len(mix))
         mix[st:end] += a[:end - st]
@@ -3242,11 +3453,8 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     fixed = _blur_roi(cv2, np, roi, fill)
                     quality['blurred'] += 1
                     quality['failed'] += 1
-        prev = state.get(idx)
-        if prev is not None and hasattr(prev, 'shape') and prev.shape == fixed.shape:
-            blended = cv2.addWeighted(fixed, 0.65, prev, 0.35, 0)
-            if mask is not None:
-                cv2.copyTo(blended, mask, fixed)
+        # No temporal blend: blending the previous cleaned ROI ghosted
+        # glyph edges back into later frames when the line changed.
         state[idx] = fixed.copy()
         frame[y0:y1, x0:x1] = fixed
         used += 1
@@ -3287,7 +3495,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'boxes': [[round(float(v), 4) for v in b[:6]] +
                          [[[round(a, 3), round(z, 3)]
                            for a, z in _box_intervals(b)]] for b in boxes],
-               'padding': o.get('cover_padding'), 'version': 'lama-glyph-v3-batch'}
+               'padding': o.get('cover_padding'), 'version': 'lama-glyph-v4-sync'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -3390,15 +3598,18 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
             if time.monotonic() - started > budget:
                 raise TimeoutError('inpaint budget')
             t = done / fps
-            active = _active_ocr_boxes(boxes, t, tolerance=0.12)
+            active = _active_ocr_boxes(boxes, t, tolerance=0.25)
             if active:
                 frame = np.frombuffer(raw, np.uint8).reshape(h, w, 3).copy()
-                state['gate_frame'] = (done % max(1, int(fps / 2)) == 0)
+                state['gate_frame'] = (done % max(1, int(fps / 4)) == 0)
                 frame, used = inpaint_frame_boxes(frame, active, (w, h), o, state, t=t)
                 inpainted += used
                 raw = frame.tobytes()
             else:
-                state.clear()
+                # Preserve quality counters + LaMa plates; clearing all
+                # state here lost both and let residual text pass unseen.
+                for key in [k for k in state if isinstance(k, int)]:
+                    del state[key]
             encode.stdin.write(raw)
             done += 1
             if progress and done % max(1, int(fps)) == 0:
@@ -3524,9 +3735,10 @@ def _ocr_sample_interval(duration_seconds):
         # Detector-only OCR is fast and parallel; 1s sampling catches
         # short subtitle lines that 1.5s sampling skipped entirely.
         return 1.0
-    if dur <= 300:
+    if dur <= 600:
+        # 406s e1 render: 2s sampling + deadline left late lines unseen.
         return 1.25
-    return max(1.5, dur / 200.0)
+    return min(2.0, max(1.25, dur / 480.0))
 
 
 def _shared_cache_dir():
@@ -3559,7 +3771,7 @@ def _ocr_cache_key(job_dir, source_name, o):
     relevant = {k: o.get(k) for k in (
         'cover_sensitivity', 'cover_padding')}
     return hashlib.sha256(json.dumps(
-        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v5-batch'},
+        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v6-sync'},
         sort_keys=True).encode('utf-8')).hexdigest()
 
 
@@ -3741,11 +3953,18 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
         if deadline is not None and time.monotonic() > deadline:
             return i, []  # hard cap: keep partial detections, stop scanning
         t0 = i * interval
+        use_zones = zones
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            # Cover every frame full-frame rather than zone passes on
+            # early frames and nothing at the end.
+            if remaining < max(5.0, (total - len(raw_by_index)) * 0.30):
+                use_zones = ()
         try:
             return i, _rapidocr_detect_frame(
                 engines[i % workers], frames[i],
                 sensitivity=o['cover_sensitivity'],
-                t0=t0, t1=min(dur, t0 + interval), zones=zones)
+                t0=t0, t1=min(dur, t0 + interval), zones=use_zones)
         except OcrScanTimeout:
             raise
         except Exception:
@@ -3753,9 +3972,15 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
 
     if probe < total:
         done = probe
+        # Strided order: if the hard deadline cuts scanning, detections
+        # still span the whole video instead of stopping before the end
+        # (late original subtitles were the visible residual in e1).
+        order = list(range(probe, total))
+        stride = max(1, len(order) // 24)
+        order.sort(key=lambda i: ((i - probe) % stride, i))
         with ThreadPoolExecutor(max_workers=workers,
                                 thread_name_prefix='vdt-ocr-det') as pool:
-            for i, dets in pool.map(detect, range(probe, total)):
+            for i, dets in pool.map(detect, order):
                 raw_by_index[i] = dets
                 done += 1
                 if progress:

@@ -359,11 +359,11 @@ def process(jid):
             log('Đang quét OCR + che text tự nhiên ở nền song song với nhận lời/dịch/lồng tiếng.')
         checkpoint(); step('transcribe')
         tkey = _digest({'source': _source_fingerprint(source),
-                        'whisper': os.environ.get('WHISPER_MODEL', 'large-v3-turbo'), 'asr_backend': 'fw-cuda-auto-v3'})
+                        'whisper': os.environ.get('WHISPER_MODEL', 'large-v3-turbo'), 'asr_backend': 'fw-word-ts-sync-v4'})
         transcript_cache = DATA / 'cache' / 'transcript' / f'{tkey}.json'
         cached = _cache_load(transcript_cache, tkey) or _cache_load(d / 'transcript-cache.json', tkey)
         if cached and cached.get('segs') and cached.get('lang'):
-            segs, src_lang = cached['segs'], cached['lang']
+            segs, src_lang = P.normalize_segments(cached['segs']), cached['lang']
             log(f'Dùng lại kết quả nhận lời đã lưu: {len(segs)} câu, ngôn ngữ gốc: {src_lang}')
         else:
             log('Đang nhận dạng lời nói (lần đầu có thể mất thời gian tải mô hình)...')
@@ -385,10 +385,11 @@ def process(jid):
                 model_key = '|'.join(os.environ.get(k, '') for k in (
                     'TRANSLATE_PROVIDER', 'CLAUDE_MODEL', 'GEMINI_MODEL', 'OPENAI_MODEL',
                     'DEEPSEEK_MODEL', 'OPENROUTER_MODEL', 'CUSTOM_MODEL', 'CUSTOM_BASE_URL'))
-                trkey = _digest({'segs': segs, 'lang': lang, 'models': model_key})
+                trkey = _digest({'segs': segs, 'lang': lang, 'models': model_key, 'sync': 'context-names-v2'})
                 translation_cache = DATA / 'cache' / 'translation' / f'{trkey}.json'
                 tr = _cache_load(translation_cache, trkey) or _cache_load(d / f'translation-cache-{lang}.json', trkey)
-                if tr and len(tr) == len(segs):
+                if tr:
+                    tr = P._canonicalize_names(P.normalize_segments(tr))
                     log(f'Dùng lại bản dịch {P.LANG_NAMES[lang]} đã lưu từ lần chạy trước.')
                 else:
                     log(f'Đang dịch sang {P.LANG_NAMES[lang]}...')
