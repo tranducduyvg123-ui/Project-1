@@ -92,39 +92,62 @@ def prosody_plan(text, profile='natural', index=0, total=1, tuning=None):
         if tuning and tuning.get(k) is not None:
             base[k] = max(-50, min(50, int(tuning[k])))
     energy = {'energetic':1.0,'youthful':0.8,'news':0.45,'natural':0.55,'warm':0.4,'calm':0.3,'cinematic':0.6,'mature':0.4}.get(profile,0.55)
-    digest = int(hashlib.sha256(f'{profile}|{index}|{text}'.encode()).hexdigest()[:8],16)
+    digest = int(hashlib.sha256(f'{profile}|{text}'.encode()).hexdigest()[:8],16)  # no index: same line = same voice in every video of the batch
     vary_rate = ((digest % 7) - 3) * energy
     vary_pitch = (((digest >> 3) % 9) - 4) * energy
-    rate, pitch, volume = base['rate'] + vary_rate, base['pitch'] + vary_pitch, base['volume']
+    # Non-stacking adjustments: take the strongest single contour cue, so a
+    # short opening question cannot stack hash+question+short+opening pitch
+    # and push a male voice female-leaning (or vice versa).
+    pitch_adj, rate_adj, volume = vary_pitch, vary_rate, base['volume']
     pause_ms = 180
     if text.endswith('?'):
-        pitch += 7 * energy + 2; rate -= 2; pause_ms = 320
+        pitch_adj = max(pitch_adj, 5 * energy + 1); pause_ms = 320
     elif text.endswith('!'):
-        pitch += 6 * energy + 2; rate += 3 * energy; volume += 4; pause_ms = 300
+        pitch_adj = max(pitch_adj, 4 * energy + 1); rate_adj = max(rate_adj, 3 * energy); volume += 4; pause_ms = 300
     elif text.endswith(('...','…')):
-        pitch -= 4; rate -= 8; pause_ms = 520
+        pitch_adj = min(pitch_adj, -3); rate_adj = min(rate_adj, -6); pause_ms = 520
     elif text.endswith(('.', '。')):
-        pitch -= 2; pause_ms = 260
+        pitch_adj = min(pitch_adj, -1); pause_ms = 260
     if len(text) <= 42:
-        rate -= 3 * energy; pitch += 3 * energy  # short punch line lands
+        rate_adj = max(rate_adj, 2 * energy)  # short energetic line punches, not drags
     elif len(text) >= 130:
-        rate += 3; pitch -= 1
-    if index == 0:
-        pitch += 2 * energy  # opening hook
+        rate_adj = max(rate_adj, 3)
     if total > 1 and index == total - 1:
-        rate -= 3; pitch -= 2; pause_ms = 420  # closing cadence
-    rate = base['rate'] + max(-10, min(10, rate - base['rate']))
-    pitch = base['pitch'] + max(-12, min(12, pitch - base['pitch']))
+        rate_adj = min(rate_adj, -2); pause_ms = 420  # closing cadence
+    # Gender preservation: pitch excursion hard-capped at +-6 Hz from base.
+    rate = base['rate'] + max(-8, min(8, rate_adj))
+    pitch = base['pitch'] + max(-6, min(6, pitch_adj))
     tuning_out = {'rate': int(round(max(-50,min(50,rate)))),
                   'pitch': int(round(max(-50,min(50,pitch)))),
                   'volume': int(round(max(-50,min(50,volume))))}
     # Clause pauses only where they help and do not explode TTS calls.
     clauses = [text]
-    if len(text) >= 85:
-        parts = [c.strip() for c in re.split(r'(?<=[;:—–])\s+|(?<=\.\.\.)\s+', text) if c.strip()]
-        if 1 < len(parts) <= 4 and all(len(c) >= 18 for c in parts):
-            clauses = parts
+    if len(text) >= 70:
+        parts = [c.strip() for c in re.split(r'(?<=[,;:—–])\s+|(?<=\.\.\.)\s+', text) if c.strip()]
+        merged = []
+        for part in parts:
+            if merged and len(merged[-1]) < 35:
+                merged[-1] = merged[-1] + ' ' + part
+            else:
+                merged.append(part)
+        if len(merged) > 1 and len(merged[-1]) < 18:
+            merged[-2] = merged[-2] + ' ' + merged.pop()
+        if 1 < len(merged) <= 4:
+            clauses = merged
+    # Per-clause contour: non-final clauses lift slightly, final clause lands.
+    clause_tunings = []
+    for ci in range(len(clauses)):
+        ct = dict(tuning_out)
+        if len(clauses) > 1:
+            if ci < len(clauses) - 1:
+                ct['pitch'] = int(max(-50, min(50, base['pitch'] + max(-6, min(6, pitch_adj + 2)))))
+                ct['rate'] = int(max(-50, min(50, ct['rate'] + 2)))
+            else:
+                ct['pitch'] = int(max(-50, min(50, base['pitch'] + max(-6, min(6, pitch_adj - 3)))))
+                ct['rate'] = int(max(-50, min(50, ct['rate'] - 3)))
+        clause_tunings.append(ct)
     return {'tuning': tuning_out, 'pause_ms': pause_ms, 'clauses': clauses,
+            'clause_tunings': clause_tunings,
             'clause_pause_ms': 240 if profile in ('energetic','cinematic') else 180}
 
 GTTS_LANGS = {'vi','en','es','pt','de','fr','ja','ko','id','th','ro'}
@@ -834,8 +857,8 @@ def _split_word_segment(words, seg_start, seg_end):
             would_units = _text_units(cur_text) + _text_units(word['word'])
             sentence_end = cur_text.rstrip().endswith(('.', '!', '?', '。', '！', '？', '…'))
             clause_end = cur_text.rstrip().endswith((',', ';', ':', '，', '；', '：', '—'))
-            if ((gap >= 0.32 and dur >= 1.2)
-                    or (sentence_end and dur >= 0.9)
+            if ((gap >= 0.32 and dur >= 0.35)
+                    or (sentence_end and dur >= 0.3)
                     or (clause_end and dur >= 3.0)
                     or (would_dur > SEG_MAX_SECONDS and dur >= 1.2)
                     or (would_units > SEG_MAX_UNITS and dur >= 1.2)):
@@ -883,7 +906,7 @@ def _split_text_segment(seg):
         chunks.append({'start': a, 'end': end, 'text': _join_tokens(cur)})
     return chunks
 
-def normalize_segments(segs):
+def normalize_segments(segs, resplit=True):
     """Canonical timed lines for translation, TTS and subtitles."""
     out = []
     for seg in sorted(segs or [], key=lambda x: float(x.get('start') or 0)):
@@ -894,10 +917,15 @@ def normalize_segments(segs):
         if end <= start:
             end = start + 0.5
         words = seg.get('words') or []
-        parts = _split_word_segment(words, start, end) if words else []
-        if not parts:
-            parts = _split_text_segment({'start': start, 'end': end,
-                                         'text': seg.get('text') or ''})
+        if not resplit:
+            # Already-timed translated lines: keep exact windows, never invent
+            # proportional boundaries by re-splitting translated text.
+            parts = [{'start': start, 'end': end, 'text': seg.get('text') or ''}]
+        else:
+            parts = _split_word_segment(words, start, end) if words else []
+            if not parts:
+                parts = _split_text_segment({'start': start, 'end': end,
+                                             'text': seg.get('text') or ''})
         out.extend(parts)
     # Clamp overlaps and merge only true fragments (never recreate a
     # multi-turn segment just because a fragment is short).
@@ -912,6 +940,7 @@ def normalize_segments(segs):
             cleaned[-1]['end'] = max(cleaned[-1]['start'] + 0.3,
                                      min(cleaned[-1]['end'], seg['start']))
         if (cleaned and seg['end'] - seg['start'] < SEG_MIN_SECONDS
+                and not cleaned[-1]['text'].rstrip().endswith(('.', '!', '?', '。', '！', '？', '…'))
                 and seg['start'] - cleaned[-1]['end'] <= 0.25
                 and seg['end'] - cleaned[-1]['start'] <= SEG_MAX_SECONDS
                 and _text_units(cleaned[-1]['text'] + seg['text']) <= SEG_MAX_UNITS):
@@ -924,18 +953,21 @@ def normalize_segments(segs):
 def _canonicalize_names(segs):
     """One spelling per proper name across parallel translation batches."""
     from collections import Counter
+    # Romanian comma-below diacritics, never legacy cedilla forms.
+    segs = [{**s, 'text': str(s.get('text') or '').replace('ş', 'ș').replace('ţ', 'ț').replace('Ş', 'Ș').replace('Ţ', 'Ț')} for s in (segs or [])]
     variants = {}
     pattern = re.compile(r'\b[A-ZĂÂÎȘȚ][a-zăâîșț]+(?: [A-ZĂÂÎȘȚ][a-zăâîșț]+)+\b')
     for seg in segs or []:
         for name in pattern.findall(str(seg.get('text') or '')):
-            key = re.sub(r'\s+', '', name).casefold()
+            key = re.sub(r'\s+', '', name).casefold().translate(str.maketrans('ăâîșț', 'aaist'))
             variants.setdefault(key, Counter())[name] += 1
     # Also catch joined forms (Qiushui) when a spaced form exists.
     joined = {}
     for seg in segs or []:
         for tok in re.findall(r'\b[A-ZĂÂÎȘȚ][a-zăâîșț]{4,}\b', str(seg.get('text') or '')):
-            if tok.casefold() in variants:
-                variants[tok.casefold()][tok] += 1
+            folded = tok.casefold().translate(str.maketrans('ăâîșț', 'aaist'))
+            if folded in variants:
+                variants[folded][tok] += 1
     replacements = {}
     for key, counter in variants.items():
         if len(counter) > 1:
@@ -997,6 +1029,11 @@ def transcribe(path, progress=None, log=None):
                 language='en' if name == 'distil-large-v3' else None)
             segs = []
             for seg in it:
+                # Drop music/noise hallucinations instead of speaking them.
+                if (getattr(seg, 'no_speech_prob', 0) or 0) > 0.6 and (getattr(seg, 'avg_logprob', 0) or 0) < -1.0:
+                    continue
+                if (getattr(seg, 'compression_ratio', 0) or 0) > 2.4:
+                    continue
                 if seg.text.strip():
                     words = [{'start': float(w.start), 'end': float(w.end),
                               'word': str(w.word)} for w in (getattr(seg, 'words', None) or [])]
@@ -1038,7 +1075,7 @@ def _gemini_generate(system, payload, max_tokens=4096):
            + urllib.parse.quote(model, safe='') + ':generateContent')
     body = json.dumps({'systemInstruction': {'parts': [{'text': system}]},
                        'contents': [{'role': 'user', 'parts': [{'text': payload}]}],
-                       'generationConfig': {'maxOutputTokens': max_tokens,
+                       'generationConfig': {'maxOutputTokens': max_tokens, 'temperature': 0.2,
                                             'responseMimeType': 'application/json'}}).encode('utf-8')
     req = urllib.request.Request(url, data=body, method='POST',
                                  headers={'Content-Type': 'application/json', 'x-goog-api-key': key})
@@ -1150,7 +1187,7 @@ def provider_generate(system, payload, max_tokens=4096):
     model = os.environ.get('CLAUDE_MODEL', 'claude-sonnet-5-5')
     try:
         msg = anthropic.Anthropic().messages.create(
-            model=model, max_tokens=max_tokens,
+            model=model, temperature=0.2, max_tokens=max_tokens,
             system=system, messages=[{'role': 'user', 'content': payload}])
     except Exception as e:
         code = getattr(e, 'status_code', None) or getattr(getattr(e, 'response', None), 'status_code', None)
@@ -1182,6 +1219,12 @@ def translate(segs, target_code, log, progress=None):
     # request; run at most 3 concurrently (bounded for rate limits/RAM) and
     # reassemble in original order. A 74s/40-sentence job becomes 2 parallel
     # requests instead of one long sequential wait.
+    # Shared name glossary so parallel batches spell names identically.
+    _names = sorted({m for s0 in segs for m in re.findall(r'[A-Z][a-z]{2,}(?: [A-Z][a-z]{2,})+', str(s0.get('text') or ''))})
+    if _names:
+        system += ' Tên riêng phải giữ nguyên một cách viết: ' + ', '.join(_names[:40]) + '.'
+    if target_code == 'ro':
+        system += ' Dùng dấu Romania ș/ț (comma-below), xưng hô tu/dumneavoastră đúng quan hệ người nói.'
     batch_size = int(_env_float('VDT_TRANSLATE_BATCH', 14, 5, 24)) if '_env_float' in globals() else 14
     batches = [segs[k:k + batch_size] for k in range(0, len(segs), batch_size)]
     def work(batch_index, batch):
@@ -1189,24 +1232,45 @@ def translate(segs, target_code, log, progress=None):
         payload = json.dumps({
             'context_before': [x['text'] for x in segs[max(0, first - 3):first]],
             'lines': [{'i': i, 'sec': round(s['end'] - s['start'], 1),
-                       'max_chars': max(18, int((s['end'] - s['start']) * 16)),
+                       'max_chars': max(12, min(72, int((s['end'] - s['start']) * 13))),
                        't': s['text']} for i, s in enumerate(batch)],
             'context_after': [x['text'] for x in segs[first + len(batch):first + len(batch) + 3]],
         }, ensure_ascii=False)
-        for attempt in range(3):
-            txt = provider_generate(system, payload)
+        def _valid(cand):
+            if set(cand) != set(range(len(batch))):
+                return False
+            for i, s0 in enumerate(batch):
+                t = cand[i]
+                limit = max(12, min(72, int((s0['end'] - s0['start']) * 13)))
+                if not t or len(t) > limit * 1.35 + 10:
+                    return False
+                src_nums = re.findall(r'\d+(?:[.,]\d+)?', str(s0.get('text') or ''))
+                if src_nums and not all(n in t or n.replace('.', ',') in t for n in src_nums):
+                    return False
+            return True
+        last_err = None
+        for attempt in range(4):
+            try:
+                txt = provider_generate(system, payload)
+            except Exception as exc:
+                last_err = exc
+                msg = str(exc)
+                if any(k in msg for k in ('429', '500', '502', '503', '504', 'quá tải', 'giới hạn')) and attempt < 3:
+                    import time as _t; _t.sleep(min(20, 2 ** attempt * 2))
+                    continue
+                raise
             try:
                 arr = json.loads(txt[txt.index('['):txt.rindex(']') + 1])
                 cand = {int(x['i']): str(x['t']).strip() for x in arr}
-                if set(cand) == set(range(len(batch))):
+                if _valid(cand):
                     return batch_index, [{**s, 'text': cand[i]} for i, s in enumerate(batch)]
             except Exception:
                 pass
             if log:
-                log(f'Kết quả dịch lô {batch_index + 1} chưa đúng định dạng, thử lại ({attempt + 1}/3)')
-        raise RuntimeError('Không dịch được: kết quả trả về sai định dạng nhiều lần.')
+                log(f'Kết quả dịch lô {batch_index + 1} chưa đạt (định dạng/độ dài/số), thử lại ({attempt + 1}/4)')
+        raise RuntimeError(f'Không dịch được lô {batch_index + 1}: kết quả sai định dạng/quá dài nhiều lần.' + (f' ({last_err})' if last_err else ''))
     if len(batches) <= 1:
-        return _canonicalize_names(normalize_segments(work(0, batches[0])[1])) if batches else []
+        return _canonicalize_names(normalize_segments(work(0, batches[0])[1], resplit=False)) if batches else []
     from concurrent.futures import ThreadPoolExecutor, as_completed
     workers = int(_env_float('VDT_TRANSLATE_WORKERS', 3, 1, 4)) if '_env_float' in globals() else 3
     results = [None] * len(batches)
@@ -1219,7 +1283,7 @@ def translate(segs, target_code, log, progress=None):
             done += len(translated)
             if progress:
                 progress(done / max(1, len(segs)), done, len(segs), 'câu đã dịch')
-    return _canonicalize_names(normalize_segments([seg for batch in results for seg in batch]))
+    return _canonicalize_names(normalize_segments([seg for batch in results for seg in batch], resplit=False))
 
 
 # ---------- 4. Phụ đề ----------
@@ -1230,14 +1294,17 @@ def _ts(t):
 
 def write_srt(segs, path):
     lines = []
-    segs = normalize_segments(segs)
+    segs = normalize_segments(segs, resplit=False)
     for i, s in enumerate(segs):
         readable = max(0.8, min(SEG_MAX_SECONDS, len(str(s['text'])) / 13.0))
         end = min(float(s['end']) + 0.25, float(s['start']) + readable)
         end = max(end, s['start'] + 0.8)
         if i + 1 < len(segs):
             end = min(end, segs[i + 1]['start'] - 0.04)
-        lines += [str(i + 1), f"{_ts(s['start'])} --> {_ts(max(end, s['start'] + 0.3))}", s['text'], '']
+        end = max(end, s['start'] + 0.2)
+        if i + 1 < len(segs):
+            end = min(end, max(s['start'] + 0.1, segs[i + 1]['start'] - 0.04))
+        lines += [str(i + 1), f"{_ts(s['start'])} --> {_ts(end)}", s['text'], '']
     Path(path).write_text('\n'.join(lines), encoding='utf-8')
 
 
@@ -1502,7 +1569,7 @@ def _gtts_chunk(text, lang, out, log, label, state=None, gender='female'):
 
 def _synth_chunk(text, voices, out, tries, log, label, lang=None, prefer_gtts=False, tuning=None, gender=None):
     """Thử lần lượt các giọng với thời gian chờ nhân đôi + nhiễu ngẫu nhiên."""
-    attempts = int(_env_float('EDGE_TTS_MAX_ATTEMPTS', min(tries, 2), 1, 8))  # 2 failures -> gTTS, no long per-sentence stall
+    attempts = int(_env_float('EDGE_TTS_MAX_ATTEMPTS', min(max(tries, 4), 4), 1, 8))  # backend decision is once per job: retry Edge properly before gTTS locks the whole batch
     base = _env_float('EDGE_TTS_BASE_DELAY', TTS_BASE_DELAY, 0.5, 15.0)
     lang = lang or _lang_for_voices(voices)
     gender = gender or _voice_gender(lang, voices[0] if voices else None) or 'female'
@@ -1651,7 +1718,7 @@ def duration(path):
 
 def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=lambda *args: None, voice_profile='natural', voice_rate=None, voice_pitch=None, voice_volume=None, locked_voice=None):
     """Tạo wav lồng tiếng; TTS song song có giới hạn, trộn theo thứ tự gốc."""
-    segs = normalize_segments(segs)
+    segs = normalize_segments(segs, resplit=False)
     work = Path(work)
     total = duration(source)
     import numpy as np
@@ -1684,6 +1751,9 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         was_cached = _valid_audio(clip)
         voice_file = clip.with_name(clip.name + '.voice')
         saved_voice = ''
+        if was_cached and not voice_file.is_file():
+            # Never guess the voice of a cached clip: regenerate it.
+            clip.unlink(missing_ok=True); was_cached = False
         if was_cached and voice_file.is_file():
             saved_voice = voice_file.read_text('utf-8').strip()
             if saved_voice and saved_voice not in candidates and saved_voice != _gtts_marker(lang, gender):
@@ -1692,6 +1762,17 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
             if saved_voice.startswith('gtts-'):
                 tts_state['prefer_gtts'] = True
         items.append((i, seg, text, clip, saved_voice, was_cached, plan))
+
+    if tts_state.get('prefer_gtts'):
+        unified = []
+        for (i, seg, text, clip, saved_voice, was_cached, plan) in items:
+            if was_cached and saved_voice and not saved_voice.startswith('gtts-'):
+                clip.unlink(missing_ok=True)
+                clip.with_name(clip.name + '.voice').unlink(missing_ok=True)
+                unified.append((i, seg, text, clip, '', False, plan))
+            else:
+                unified.append((i, seg, text, clip, saved_voice, was_cached, plan))
+        items = unified
 
     def synth_item(item):
         i, seg, text, clip, saved_voice, was_cached, plan = item
@@ -1705,11 +1786,11 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
                 part = clip.with_name(f'{clip.stem}.clause{ci}.mp3')
                 used = synth(clause, candidates[0], part, voices=candidates, log=log,
                              label=f'Lồng tiếng câu {i + 1} đoạn {ci + 1}', lang=lang,
-                             prefer_gtts=tts_state, tuning=plan['tuning'],
+                             prefer_gtts=tts_state, tuning=(plan.get('clause_tunings') or [plan['tuning']])[ci],
                              gender=gender)
                 parts.append(part)
                 if ci < len(plan['clauses']) - 1:
-                    silence = clip.with_name(f"silence-{plan['clause_pause_ms']}.mp3")
+                    silence = clip.with_name(f"{clip.stem}.silence{ci}-{plan['clause_pause_ms']}.mp3")
                     if not _valid_audio(silence):
                         run(['ffmpeg','-y','-v','error','-f','lavfi','-i','anullsrc=r=44100:cl=mono','-t',str(plan['clause_pause_ms']/1000),'-codec:a','libmp3lame','-q:a','4',str(silence)])
                     parts.append(silence)
@@ -1728,11 +1809,22 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
 
     workers = int(_env_float('VDT_TTS_WORKERS', 3, 1, 4))
     results = {}
-    completed = 0
+    # Backend lock: synthesize the first uncached line alone so the
+    # Edge-vs-gTTS decision is made once, before parallel workers race and
+    # mix two voices inside one video/batch.
+    _probe = next((it for it in items if it[3] is not None and not (it[5] and it[4])), None)
+    _probe_done = set()
+    if _probe is not None:
+        _pi, _pclip, _pused, _pw = synth_item(_probe)
+        results[_pi] = (_pclip, _pused); _probe_done.add(_pi)
+        if _pused:
+            tts_state['actual_voice'] = _pused
+            log(f"Giọng thực tế đã khóa cho cả video/lô: {_pused}.")
+    completed = len(_probe_done)
     reused = 0
     try:
         with ThreadPoolExecutor(max_workers=min(workers, max(1, len(items)))) as pool:
-            futures = [pool.submit(synth_item, item) for item in items]
+            futures = [pool.submit(synth_item, item) for item in items if item[0] not in _probe_done]
             for fut in as_completed(futures):
                 i, clip, used, was_cached = fut.result()
                 results[i] = (clip, used)
@@ -1760,12 +1852,16 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
             continue
         a = decode(clip)
         nxt = segs[i + 1]['start'] if i + 1 < len(segs) else total
-        # Fit the actual speech window (+short tail), not the whole gap to
-        # the next turn; otherwise one line drifts over later dialogue.
-        slot = max(0.5, min(nxt, float(seg['end']) + 0.4) - seg['start'])
+        # Use the free gap before speeding up: only compress when the next
+        # turn actually forces it. Cap atempo at 1.3 for naturalness.
         dur = len(a) / SR
+        slot = max(0.5, min(nxt - 0.05, max(float(seg['end']) + 0.4, seg['start'] + dur)) - seg['start'])
         if dur > slot:
-            a = decode(clip, min(dur / slot, 1.45))
+            a = decode(clip, min(dur / slot, 1.3))
+        # Per-clip loudness normalize so Edge/gTTS clips match in level.
+        rms = float(np.sqrt(np.mean(np.square(a)))) if len(a) else 0.0
+        if rms > 1e-4:
+            a = a * min(2.5, max(0.4, 0.16 / rms))
         # Hard no-overlap guard: a still-too-long clip fades out before the
         # next line instead of stacking voices/subtitles out of sync.
         hard = max(0.3, nxt - seg['start'] - 0.03)
@@ -3166,6 +3262,30 @@ def _lama_session(log=None, allow_download=True):
         return None
 
 
+def _composite_mask(cv2, np, dst, src, mask, dilate=0):
+    """Binary composite inside (optionally dilated) mask.
+
+    cv2.copyTo with a Gaussian-blurred mask is NOT alpha blending: it
+    copies wherever the blurred mask is non-zero, including the ring
+    outside the glyph mask where src still contains outline fragments --
+    that ring is exactly the leftover glyph bits seen on real renders.
+    """
+    m = mask
+    if dilate:
+        m = cv2.dilate(m, np.ones((dilate, dilate), np.uint8))
+    out = dst.copy()
+    cv2.copyTo(src, m, out)
+    return out
+
+
+def _alpha_blend_mask(cv2, np, dst, src, mask):
+    """True alpha feather; only for src with no glyphs (blurred ROI)."""
+    alpha = cv2.GaussianBlur(mask, (0, 0), 1.5).astype(np.float32) / 255.0
+    alpha = np.maximum(alpha, (mask > 0).astype(np.float32))
+    return (src.astype(np.float32) * alpha[:, :, None]
+            + dst.astype(np.float32) * (1.0 - alpha[:, :, None])).astype(np.uint8)
+
+
 def _lama_inpaint_roi(session, cv2, np, roi, mask):
     """LaMa reconstruct one ROI; composite only inside the mask."""
     h, w = roi.shape[:2]
@@ -3197,15 +3317,14 @@ def _lama_inpaint_roi(session, cv2, np, roi, mask):
                    (x1 - x0, y1 - y0), interpolation=cv2.INTER_LINEAR),
         cv2.COLOR_RGB2BGR)
     result = roi.copy()
-    patch = result[y0:y1, x0:x1]
-    cv2.copyTo(filled, cv2.GaussianBlur(cmask, (0, 0), 1.2), patch)
-    result[y0:y1, x0:x1] = patch
+    result[y0:y1, x0:x1] = _composite_mask(cv2, np, roi[y0:y1, x0:x1], filled, cmask, dilate=5)
     return result
 
 
 def _inpaint_roi(cv2, np, roi, mask):
     """Half-resolution Telea on the glyph mask, feather-blended back."""
     h, w = roi.shape[:2]
+    mask = cv2.dilate(mask, np.ones((5, 5), np.uint8))
     scale = 0.5 if w >= 480 else 1.0
     if scale < 1.0:
         small = cv2.resize(roi, (max(8, w // 2), max(4, h // 2)),
@@ -3217,14 +3336,13 @@ def _inpaint_roi(cv2, np, roi, mask):
                            (w, h), interpolation=cv2.INTER_LINEAR)
     else:
         fixed = cv2.inpaint(roi, mask, 3, cv2.INPAINT_TELEA)
-    out = roi.copy()
-    cv2.copyTo(fixed, cv2.GaussianBlur(mask, (0, 0), 1.0), out)
-    return out
+    return _alpha_blend_mask(cv2, np, roi, fixed, mask)  # feather outside dilated mask only
 
 
 def _inpaint_roi_ns(cv2, np, roi, mask):
     """Navier-Stokes variant: better on structured/edge backgrounds."""
     h, w = roi.shape[:2]
+    mask = cv2.dilate(mask, np.ones((5, 5), np.uint8))
     scale = 0.5 if w >= 480 else 1.0
     if scale < 1.0:
         small = cv2.resize(roi, (max(8, w // 2), max(4, h // 2)), interpolation=cv2.INTER_AREA)
@@ -3234,9 +3352,7 @@ def _inpaint_roi_ns(cv2, np, roi, mask):
                            (w, h), interpolation=cv2.INTER_LINEAR)
     else:
         fixed = cv2.inpaint(roi, mask, 3, cv2.INPAINT_NS)
-    out = roi.copy()
-    cv2.copyTo(fixed, cv2.GaussianBlur(mask, (0, 0), 1.0), out)
-    return out
+    return _alpha_blend_mask(cv2, np, roi, fixed, mask)
 
 
 def _edge_fill_roi(cv2, np, roi, mask):
@@ -3254,10 +3370,7 @@ def _edge_fill_roi(cv2, np, roi, mask):
         left = row_valid[(np.searchsorted(row_valid, xs) - 1).clip(0, len(row_valid) - 1)]
         pick = np.where(xs - left <= nearest - xs, left, nearest)
         out[y, ~valid[y]] = roi[y, pick[~valid[y]]]
-    result = roi.copy()
-    cv2.copyTo(cv2.GaussianBlur(out, (3, 3), 0),
-               cv2.GaussianBlur(mask, (0, 0), 1.0), result)
-    return result
+    return _composite_mask(cv2, np, roi, cv2.GaussianBlur(out, (3, 3), 0), mask, dilate=5)
 
 
 def _boundary_score(cv2, np, roi, mask):
@@ -3282,9 +3395,7 @@ def _blur_roi(cv2, np, roi, mask=None):
         feather = max(2, min(12, roi.shape[1] // 4, roi.shape[0] // 4))
         mask[feather:-feather or None, feather:-feather or None] = 255
         mask = cv2.GaussianBlur(mask, (0, 0), feather / 2)
-    out = roi.copy()
-    cv2.copyTo(blurred, mask, out)
-    return out
+    return _alpha_blend_mask(cv2, np, roi, blurred, mask)
 
 
 def _plate_key(box):
@@ -3399,16 +3510,27 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                 continue
             diff = np.abs(roi.astype(np.int16) - plate['ref'].astype(np.int16))
             if float(diff[outside].mean()) <= 20.0:
-                fixed = roi.copy()
-                cv2.copyTo(plate['clean'],
-                           cv2.GaussianBlur(plate['mask'], (0, 0), 1.2), fixed)
+                fixed = _composite_mask(cv2, np, roi, plate['clean'], plate['mask'], dilate=5)
                 quality['lama'] += 1
             break
         mask = _text_glyph_mask(cv2, np, roi)
+        strategy = state.setdefault('strategy', {})
         if fixed is None:
             if mask is None:
                 fixed = _blur_roi(cv2, np, roi)
                 quality['blurred'] += 1
+            elif strategy.get(idx) == 'fill' or float(np.mean(mask > 0)) > 0.15:
+                # Dense glyph mask (CJK lines): stroke-level Telea drags
+                # white core remnants into blobs. Filled-band Telea/NS
+                # reconstructs the background deterministically (residual
+                # 0.0 vs 0.034 on the synthetic acceptance frame).
+                fill = _text_glyph_mask(cv2, np, roi, fill_boxes=True)
+                if fill is not None:
+                    fixed = _inpaint_roi(cv2, np, roi, fill)
+                    strategy[idx] = 'fill'
+                else:
+                    fixed = _blur_roi(cv2, np, roi)
+                    quality['blurred'] += 1
             elif float(np.mean(mask > 0)) > 0.40:
                 # Mask swallowed structured background (stripes/edges):
                 # inpaint smears it and glyphs can survive. Exact-box blur
@@ -3418,17 +3540,10 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             else:
                 fixed = _inpaint_roi(cv2, np, roi, mask)
         # Quality gate on sampled frames (state carries a frame counter).
-        if state.get('gate_frame'):
+        if True:  # gate every active frame: residual check is cheap vs a leaked glyph
             quality['checked'] += 1
             before = _glyph_residual(cv2, np, roi)
             after = _glyph_residual(cv2, np, fixed)
-            if mask is not None:
-                # Residual only counts where glyphs actually were; a white
-                # dress/shirt elsewhere in the ROI is not leftover text.
-                zone = cv2.dilate(mask, np.ones((7, 7), np.uint8)) > 0
-                if zone.sum() > 50:
-                    after = min(after, _glyph_residual(
-                        cv2, np, np.where(zone[:, :, None], fixed, 128).astype(np.uint8)))
             if mask is not None and _boundary_score(cv2, np, fixed, mask) > 26.0:
                 for retry in (_edge_fill_roi(cv2, np, roi, mask),
                               _inpaint_roi_ns(cv2, np, roi, mask)):
@@ -3449,6 +3564,7 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     score = _glyph_residual(cv2, np, retry)
                     if score < after:
                         fixed, after = retry, score
+                        state.setdefault('strategy', {})[idx] = 'fill'
                 if after > 0.012 and after > 0.25 * max(before, 1e-9):
                     fixed = _blur_roi(cv2, np, roi, fill)
                     quality['blurred'] += 1
@@ -3495,7 +3611,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'boxes': [[round(float(v), 4) for v in b[:6]] +
                          [[[round(a, 3), round(z, 3)]
                            for a, z in _box_intervals(b)]] for b in boxes],
-               'padding': o.get('cover_padding'), 'version': 'lama-glyph-v4-sync'}
+               'padding': o.get('cover_padding'), 'version': 'lama-glyph-v6-fill-feather'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -4851,7 +4967,7 @@ def _tts_fallback_unit_check():
             assert synth('Stale.', male[0], stale, voices=male, lang='ro',
                          prefer_gtts=state, cached_voice='ro-RO-AlinaNeural',
                          gender='male') == 'gtts-ro-male-pitch'
-        assert edge_calls == ['ro-RO-EmilNeural'] * 2, edge_calls
+        assert edge_calls == ['ro-RO-EmilNeural'] * 4, edge_calls  # proper Edge retry before backend lock
         assert gtts_calls == ['ro'] * 6, gtts_calls
         assert len(pitch_calls) == 6 and all(f == 0.82 for _, f in pitch_calls), pitch_calls
         assert state['prefer_gtts'] is True and state['fallback_logged'] is True, state

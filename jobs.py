@@ -144,9 +144,8 @@ def _source_fingerprint(path):
     size = path.stat().st_size
     digest = hashlib.sha256(str(size).encode())
     with path.open('rb') as fh:
-        for offset in (0, max(0, size // 2 - 131072), max(0, size - 262144)):
-            fh.seek(offset)
-            digest.update(fh.read(262144))
+        for chunk in iter(lambda: fh.read(1024 * 1024), b''):
+            digest.update(chunk)
     return digest.hexdigest()
 
 
@@ -357,6 +356,10 @@ def process(jid):
                 return segs, cleaned
             ocr_future = ocr_pool.submit(_ocr_then_inpaint)
             log('Đang quét OCR + che text tự nhiên ở nền song song với nhận lời/dịch/lồng tiếng.')
+        # Batch snapshot wins over live settings for the whole queue.
+        for _k, _v in (o.get('env_snapshot') or {}).items():
+            if _v:
+                os.environ[_k] = _v
         checkpoint(); step('transcribe')
         tkey = _digest({'source': _source_fingerprint(source),
                         'whisper': os.environ.get('WHISPER_MODEL', 'large-v3-turbo'), 'asr_backend': 'fw-word-ts-sync-v4'})
@@ -389,7 +392,7 @@ def process(jid):
                 translation_cache = DATA / 'cache' / 'translation' / f'{trkey}.json'
                 tr = _cache_load(translation_cache, trkey) or _cache_load(d / f'translation-cache-{lang}.json', trkey)
                 if tr:
-                    tr = P._canonicalize_names(P.normalize_segments(tr))
+                    tr = P._canonicalize_names(P.normalize_segments(tr, resplit=False))
                     log(f'Dùng lại bản dịch {P.LANG_NAMES[lang]} đã lưu từ lần chạy trước.')
                 else:
                     log(f'Đang dịch sang {P.LANG_NAMES[lang]}...')
@@ -403,10 +406,20 @@ def process(jid):
             if o['dub']:
                 checkpoint(); step('dub',lang); log(f'Đang tạo giọng đọc {P.LANG_NAMES[lang]}...')
                 wav = f'dub_{lang}.wav'
-                if f'dub:{lang}' in _done_stages and _artifact_ok(wav):
+                _dub_key = _digest({'tr': tr, 'lang': lang, 'gender': o.get('gender'),
+                                    'voice': (o.get('locked_voices') or {}).get(lang),
+                                    'profile': o.get('voice_profile'), 'rate': o.get('voice_rate'),
+                                    'pitch': o.get('voice_pitch'), 'vol': o.get('voice_volume'),
+                                    'bg': o.get('bg_volume'), 'v': 'prosody-v6'})
+                _dub_key_file = d / f'dub_{lang}.key'
+                _dub_reuse = (f'dub:{lang}' in _done_stages and _artifact_ok(wav)
+                              and _dub_key_file.is_file()
+                              and _dub_key_file.read_text('utf-8').strip() == _dub_key)
+                if _dub_reuse:
                     log('Checkpoint: dùng lại giọng đọc đã hoàn thành từ lần chạy trước.')
                 else:
-                    P.build_dub(source, tr, lang, o['gender'], o['bg_volume'], d, d / wav, log, voice_profile=o.get('voice_profile','natural'), voice_rate=o.get('voice_rate',0), voice_pitch=o.get('voice_pitch',0), voice_volume=o.get('voice_volume',0), locked_voice=(o.get('locked_voices') or {}).get(lang), tick=lambda c,t: cb('dub',lang)(c/max(1,t),c,t,'câu đã lồng tiếng'))
+                    P.build_dub(source, tr, lang, o['gender'], o['bg_volume'], d, d / wav, log, voice_profile=o.get('voice_profile','natural'), voice_rate=o.get('voice_rate'), voice_pitch=o.get('voice_pitch'), voice_volume=o.get('voice_volume'), locked_voice=(o.get('locked_voices') or {}).get(lang), tick=lambda c,t: cb('dub',lang)(c/max(1,t),c,t,'câu đã lồng tiếng'))
+                    _dub_key_file.write_text(_dub_key, encoding='utf-8')
                 finish('dub',lang)
 
             checkpoint(); step('render',lang); log('Đang xuất video...')
@@ -418,8 +431,8 @@ def process(jid):
             render_options = dict(o)
             if ocr_future is not None:
                 try:
-                    segs, cleaned = ocr_future.result()
-                    render_options['_ocr_segments'] = segs
+                    ocr_segs, cleaned = ocr_future.result()
+                    render_options['_ocr_segments'] = ocr_segs
                     # Background already attempted inpaint once; render must
                     # never retry it (that retry added ~3 minutes and made
                     # a 9m01 job). Blur chain is the fallback instead.
@@ -428,7 +441,7 @@ def process(jid):
                         # Pre-cleaned source: render skips cover entirely.
                         render_options['_cleaned_source'] = cleaned
                     timings['ocr_background'] = round(time.monotonic() - ocr_started, 2)
-                    log(f"OCR nền xong: {len(segs)} vùng che, {_format_seconds(timings['ocr_background'])} (chạy song song).")
+                    log(f"OCR nền xong: {len(ocr_segs)} vùng che, {_format_seconds(timings['ocr_background'])} (chạy song song).")
                     _meta(timings=dict(timings))
                 except Exception as exc:
                     # Deterministic fallback: no rescan, no inpaint retry.

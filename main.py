@@ -28,9 +28,9 @@ class Options(BaseModel):
     gender: Literal['female', 'male'] = 'female'
     bg_volume: float = Field(0.12, ge=0, le=1)
     voice_profile: Literal['natural','warm','energetic','calm','cinematic','news','youthful','mature'] = 'natural'
-    voice_rate: int = Field(0, ge=-50, le=50)
-    voice_pitch: int = Field(0, ge=-50, le=50)
-    voice_volume: int = Field(0, ge=-50, le=50)
+    voice_rate: Optional[int] = Field(None, ge=-50, le=50)
+    voice_pitch: Optional[int] = Field(None, ge=-50, le=50)
+    voice_volume: Optional[int] = Field(None, ge=-50, le=50)
     # Style phụ đề mặc định: Arial Narrow trắng đậm nghiêng, viền đen dày ôm chữ
     sub_font: str = Field('Arial Narrow', max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9 .&'_-]{0,63}$")
     sub_size: int = Field(24, ge=10, le=48)
@@ -75,11 +75,12 @@ class Options(BaseModel):
     music_ducking: bool = True
     export_speed: Literal['fast', 'balanced', 'quality'] = 'balanced'
     aspect_ratio: Literal['original', '9:16', '16:9', '1:1', '4:5'] = 'original'
-    aspect_mode: Literal['fit', 'fill', 'blur_pad'] = 'fit'
+    aspect_mode: Literal['fit', 'fill', 'blur_pad'] = 'blur_pad'
     aspect_offset_x: int = Field(0, ge=-50, le=50)
     aspect_offset_y: int = Field(0, ge=-50, le=50)
     batch_id: Optional[str] = Field(None, pattern=r'^[a-f0-9]{8,32}$')
     locked_voices: dict = Field(default_factory=dict)
+    env_snapshot: dict = Field(default_factory=dict)
 
 
 def check(o: Options):
@@ -106,6 +107,16 @@ def check(o: Options):
     data['locked_voices'] = {
         lang: P._voice_candidates(lang, data['gender'], profile=data['voice_profile'])[0]
         for lang in data['langs']}
+    # Snapshot provider/model/ASR env: changing Settings mid-batch must not
+    # change later videos in the same batch. Keys themselves stay in env.
+    data['env_snapshot'] = {k: os.environ.get(k, '') for k in (
+        'TRANSLATE_PROVIDER', 'CLAUDE_MODEL', 'GEMINI_MODEL', 'OPENAI_MODEL',
+        'DEEPSEEK_MODEL', 'OPENROUTER_MODEL', 'CUSTOM_MODEL', 'CUSTOM_BASE_URL',
+        'WHISPER_MODEL')}
+    # Resolve profile tuning once so API-only callers get the preset too.
+    _t = P.voice_tuning(data['voice_profile'], data.get('voice_rate'),
+                        data.get('voice_pitch'), data.get('voice_volume'))
+    data['voice_rate'], data['voice_pitch'], data['voice_volume'] = _t['rate'], _t['pitch'], _t['volume']
     return data
 
 
@@ -601,7 +612,9 @@ def retry(jid: str):
         raise HTTPException(404)
     if j['status'] in ('queued', 'running'):
         raise HTTPException(409, 'Video đang được xử lý.')
-    check(Options(**j['options']))
+    _opts = check(Options(**j['options']))
+    _opts['batch_id'] = j['options'].get('batch_id') or _opts['batch_id']
+    jobs.store.update(jid, options=_opts)
     jobs.store.retry(jid)
     return {'ok': True}
 

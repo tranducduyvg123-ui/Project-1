@@ -395,7 +395,7 @@ def check_voice_ocr_aspect_subtitle_regressions():
     assert P.INPAINT_MAX_MASK_COVERAGE <= 0.62
     pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
     for needle in ('inpaint_ocr_source', '_text_glyph_mask', 'INPAINT_TELEA',
-                   'lama-glyph-v4-sync', "('inpaint', 'none', cleaned)"):
+                   'lama-glyph-v6-fill-feather', "('inpaint', 'none', cleaned)"):
         assert needle in pipe_src, needle
     assert 'opencv-python-headless' in (ROOT / 'requirements.txt').read_text(encoding='utf-8')
     # Speed: detector-only OCR (no cls/rec), parallel engines, learned
@@ -852,6 +852,66 @@ def check_segment_sync_regressions():
         assert needle in src, needle
     assert 'state.clear()' not in src
 
+def check_final_acceptance_regressions():
+    """Acceptance gates from real batch failures (Luis, 2026-12-21)."""
+    # Prosody: same line = same tuning at any index/video; pitch excursion
+    # capped so energetic cannot flip perceived gender.
+    base = {'rate': 7, 'pitch': 5, 'volume': 8}
+    plans = [P.prosody_plan('Ce vrei?', 'energetic', i, 30, base) for i in (0, 5, 20)]
+    assert plans[0] == plans[1] == plans[2], plans
+    assert abs(plans[0]['tuning']['pitch'] - base['pitch']) <= 6, plans
+    long_plan = P.prosody_plan(
+        'O frază lungă, cu multe părți, care continuă, și se termină aici acum în final.',
+        'energetic', 0, 30, base)
+    assert len(long_plan['clauses']) >= 2, long_plan
+    assert long_plan['clause_tunings'][0] != long_plan['clause_tunings'][-1], long_plan
+    # Short dialogue turns stay separate lines.
+    turns = P.normalize_segments([{'start': 0, 'end': 5, 'text': 'Nu. Da.', 'words': [
+        {'word': 'Nu.', 'start': 0, 'end': 0.4}, {'word': 'Da.', 'start': 0.5, 'end': 0.9}]}])
+    assert [t['text'] for t in turns] == ['Nu.', 'Da.'], turns
+    # Translated lines are never re-split with invented timings.
+    kept = P.normalize_segments([{'start': 0, 'end': 4.8, 'text': 'x ' * 60}], resplit=False)
+    assert len(kept) == 1 and kept[0]['end'] == 4.8, kept
+    # SRT never overlaps the next subtitle.
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as td:
+        out = Path(td) / 'x.srt'
+        P.write_srt([{'start': 0, 'end': 2, 'text': 'Unu.'},
+                     {'start': 0.25, 'end': 2, 'text': 'Doi.'}], out)
+        body = out.read_text('utf-8')
+        assert '00:00:00,000 --> 00:00:00,210' in body, body
+    # Romanian cedilla forms normalized.
+    ro = P._canonicalize_names([{'start': 0, 'end': 1, 'text': 'Ştefan şi Ţara'}])
+    assert 'ș' in ro[0]['text'] and 'ş' not in ro[0]['text'], ro
+    # Translation validation: empty/overlong/number-changed rejected + retried.
+    calls = {'n': 0}
+    orig = P.provider_generate
+    def fake(system, payload, max_tokens=4096):
+        calls['n'] += 1
+        if calls['n'] == 1:
+            return '[{"i":0,"t":""},{"i":1,"t":"' + 'x' * 200 + '"}]'
+        return '[{"i":0,"t":"Ce vrei?"},{"i":1,"t":"Are 6 ani."}]'
+    P.provider_generate = fake
+    try:
+        out = P.translate([{'start': 0, 'end': 1, 'text': '你要什么'},
+                           {'start': 1, 'end': 3, 'text': '她6岁'}], 'ro', lambda m: None)
+    finally:
+        P.provider_generate = orig
+    assert [x['text'] for x in out] == ['Ce vrei?', 'Are 6 ani.'], out
+    assert calls['n'] == 2, calls
+    # Batch snapshot + backend lock + dub checkpoint keying are wired.
+    main_src = (ROOT / 'main.py').read_text('utf-8')
+    jobs_src = (ROOT / 'jobs.py').read_text('utf-8')
+    pipe_src = (ROOT / 'pipeline.py').read_text('utf-8')
+    for needle in ('env_snapshot', 'locked_voices'):
+        assert needle in main_src, needle
+    for needle in ('_dub_key', 'ocr_segs', 'env_snapshot'):
+        assert needle in jobs_src, needle
+    for needle in ('Backend lock', 'Never guess the voice', 'use the free gap'):
+        assert needle.lower() in pipe_src.lower(), needle
+
+
 CHECKS = (
     ('provider test-key contract (6 providers)', check_provider_generate_and_test_key_contract),
     ('provider translation integration (6 providers)', check_provider_translation_all_providers),
@@ -867,6 +927,7 @@ CHECKS = (
      check_performance_pipeline_regressions),
     ('hidden Windows console for every subprocess', check_hidden_console_subprocesses),
     ('segment sync: word timestamps, pauses, names, OCR tail', check_segment_sync_regressions),
+    ('final acceptance: prosody/batch/translation/SRT gates', check_final_acceptance_regressions),
 )
 
 
