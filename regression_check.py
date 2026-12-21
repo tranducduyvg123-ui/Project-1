@@ -1118,6 +1118,22 @@ def check_local_ocr_optimization_spec():
     assert "/api/ocr-scan/{scan_id}/cancel" in main_src
     assert 'ocr_include_regions' in main_src
     assert 'AI Vision' not in pipe_src and 'ai_vision' not in pipe_src
+    # Build #51 OCR-not-working regressions: stale v3 blur migration,
+    # detection consuming the whole inpaint deadline, silent OCR/import
+    # failures, stale cleaned cache, and packaged OCR selftest.
+    app_src = (ROOT / 'app.js').read_text('utf-8')
+    jobs_src = (ROOT / 'jobs.py').read_text('utf-8')
+    desktop_src = (ROOT / 'desktop.py').read_text('utf-8')
+    assert '_coreResetMigrated' in app_src
+    assert "o.coverMode='ocr_bbox'" in app_src
+    assert "budgets.get('ocr_background', 90) * 0.55" in jobs_src
+    assert 'OCR không khởi động được' in pipe_src
+    assert 'phát hiện thô' in pipe_src
+    assert 'Cache video đã che không khớp' in pipe_src
+    assert "fingerprint = _content_fingerprint(Path(job_dir) / source_name)" in pipe_src
+    assert 'OCR RapidOCR + Telea đóng gói' in desktop_src
+    assert P.normalize_render_options({'cover_mode': 'ocr'})['cover_mode'] == 'ocr_bbox'
+    assert P.normalize_render_options({'cover_mode': 'smart_cover'})['cover_mode'] == 'ocr_bbox'
 
 
 CHECKS = (

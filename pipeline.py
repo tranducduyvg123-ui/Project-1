@@ -2443,6 +2443,7 @@ def normalize_render_options(opts=None):
     o['sub_margin_v'] = _clamp(o['sub_margin_v'], 0, 80, 18)
     # Migrate removed modes: black/noise -> manual blur; keep OCR premium.
     if o['cover_mode'] in ('black','noise_inpaint','noise'): o['cover_mode']='blur'
+    if o['cover_mode'] in ('ocr','smart','smart_cover','auto','auto_ocr'): o['cover_mode']='ocr_bbox'
     o['cover_mode'] = o['cover_mode'] if o['cover_mode'] in ('none', 'blur', 'ocr_bbox') else 'none'
     o['cover_region'] = o['cover_region'] if o['cover_region'] in ('bottom', 'top', 'custom') else 'bottom'
     o['cover_x'] = _clamp(o.get('cover_x', 0), 0, 96, 0.0)
@@ -4299,12 +4300,9 @@ def _inpaint_predicted_seconds(dur, fps, size, boxes):
 
 
 def _inpaint_cache_name(job_dir, source_name, boxes, o):
-    source = Path(job_dir) / source_name
-    try:
-        stat = source.stat()
-        fingerprint = f'{source_name}|{stat.st_size}|{stat.st_mtime_ns}'
-    except OSError:
-        fingerprint = str(source_name)
+    # Content fingerprint, not name/size/mtime: a stale cleaned file for
+    # another video must never be reused as this video's OCR cover.
+    fingerprint = _content_fingerprint(Path(job_dir) / source_name)
     payload = {'source': fingerprint,
                'boxes': [[round(float(v), 4) for v in b[:6]] +
                          [[[round(a, 3), round(z, 3)]
@@ -4377,9 +4375,17 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
         except Exception:
             pass
     if out_path.is_file() and out_path.stat().st_size > 0:
+        try:
+            cached_dur = duration(out_path)
+        except Exception:
+            cached_dur = 0
+        if cached_dur >= max(0.5, dur - 1.0):
+            if log:
+                log('Dùng lại video đã che text tự nhiên (inpaint) từ lần chạy trước.')
+            return out_name
         if log:
-            log('Dùng lại video đã che text tự nhiên (inpaint) từ lần chạy trước.')
-        return out_name
+            log('Cache video đã che không khớp thời lượng nguồn; tạo lại.')
+        out_path.unlink(missing_ok=True)
     encoder = choose_video_encoder(o)
     codec = (['-c:v', 'h264_nvenc', '-preset', 'p1', '-rc', 'vbr', '-cq', '19',
               '-b:v', '0', '-pix_fmt', 'nv12'] if encoder == 'h264_nvenc'
@@ -4444,7 +4450,7 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
         except Exception:
             pass
         if log:
-            log('Che text tự nhiên gặp lỗi xử lý; không thay bằng dải mờ.')
+            log(f'Che text tự nhiên gặp lỗi {type(e).__name__}: {e}; không thay bằng dải mờ.')
         return None
     finally:
         try:
@@ -4631,9 +4637,11 @@ def _ocr_segments(job_dir, source_name, o, log=None, deadline=None):
     import glob, os, shutil
     from concurrent.futures import ThreadPoolExecutor
     try:
-        from rapidocr_onnxruntime import RapidOCR
-        from PIL import Image
-    except Exception:
+        from rapidocr_onnxruntime import RapidOCR  # noqa: F401
+        from PIL import Image  # noqa: F401
+    except Exception as exc:
+        if log:
+            log(f'OCR không khởi động được: {type(exc).__name__}: {exc}')
         return []
     work = Path(job_dir) / 'ocr_frames'
     shutil.rmtree(work, ignore_errors=True); work.mkdir(exist_ok=True)
@@ -4650,9 +4658,15 @@ def _ocr_segments(job_dir, source_name, o, log=None, deadline=None):
             frames = sorted(glob.glob(str(work / '*.jpg')))
             raw = _detect_ocr_raw(frames, interval, dur, o, log=log, deadline=deadline)
             cuts = cuts_future.result()
-        return _cluster_ocr_detections(raw, interval, dur, max_boxes=_ocr_max_boxes(dur),
-                                       scene_cuts=cuts, options=o)
-    except Exception:
+        boxes = _cluster_ocr_detections(raw, interval, dur, max_boxes=_ocr_max_boxes(dur),
+                                        scene_cuts=cuts, options=o)
+        if log:
+            log(f'OCR: {len(frames)} khung mẫu, {len(raw)} phát hiện thô, '
+                f'{len(boxes)} vùng chữ sau theo dõi, {len(cuts)} cảnh.')
+        return boxes
+    except Exception as exc:
+        if log:
+            log(f'OCR lỗi: {type(exc).__name__}: {exc}')
         return []
     finally:
         shutil.rmtree(work, ignore_errors=True)

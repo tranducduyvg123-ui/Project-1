@@ -355,6 +355,7 @@ def process(jid):
         if video_duration:
             log(f"Mục tiêu tốc độ: video {_format_seconds(video_duration)}, tổng tối đa {_format_seconds(budgets['total'])}; ngân sách nhận lời {_format_seconds(budgets['transcribe'])}, dịch {_format_seconds(budgets['translate'])}, lồng tiếng {_format_seconds(budgets['dub'])}, xuất {_format_seconds(budgets['render'])} (OCR nền {_format_seconds(budgets['ocr_background'])} chạy song song).")
             _meta(video_duration=round(video_duration,1),budgets=dict(budgets))
+        log(f"Che text gốc: chế độ {o.get('cover_mode') or 'none'}.")
         if o.get('cover_mode') == 'ocr_bbox':
             P.prewarm_lama(log=lambda m: store.log(jid, '[che text nền] ' + str(m)))
             # OCR is CPU work; ASR/translation/TTS mostly wait on GPU/network.
@@ -366,10 +367,18 @@ def process(jid):
                 # Chain inpainting right after OCR in the background so the
                 # render stage does not wait for either: both overlap
                 # ASR/translation/TTS (GPU/network bound).
+                # Reserve the second half of the background window for
+                # inpaint. Detection previously could consume the whole
+                # deadline, after which inpaint was skipped and render
+                # exported uncovered even though OCR had found text.
+                detect_deadline = ocr_started + max(
+                    30.0, budgets.get('ocr_background', 90) * 0.55)
                 segs = P.ocr_segments_cached(
                     d, name, dict(o),
                     lambda m: store.log(jid, '[ocr nền] ' + str(m)),
-                    deadline=ocr_deadline)
+                    deadline=detect_deadline)
+                store.log(jid, f'[ocr nền] Dò xong {len(segs)} vùng chữ; '
+                               'bắt đầu che text tự nhiên.')
                 cleaned = None
                 if segs:
                     try:
@@ -377,7 +386,9 @@ def process(jid):
                             d, name, segs, dict(o),
                             log=lambda m: store.log(jid, '[che text nền] ' + str(m)),
                             deadline=ocr_deadline)
-                    except Exception:
+                    except Exception as exc:
+                        store.log(jid, '[che text nền] Inpaint lỗi '
+                                       f'{type(exc).__name__}: {exc}')
                         cleaned = None
                 return segs, cleaned
             ocr_future = ocr_pool.submit(_ocr_then_inpaint)
@@ -477,7 +488,7 @@ def process(jid):
                         # Pre-cleaned source: render skips cover entirely.
                         render_options['_cleaned_source'] = cleaned
                     timings['ocr_background'] = round(time.monotonic() - ocr_started, 2)
-                    log(f"OCR nền xong: {len(ocr_segs)} vùng che, {_format_seconds(timings['ocr_background'])} (chạy song song).")
+                    log(f"OCR nền xong: {len(ocr_segs)} vùng che, bản đã che: {cleaned or 'không có'}, {_format_seconds(timings['ocr_background'])} (chạy song song).")
                     _meta(timings=dict(timings))
                 except Exception as exc:
                     # Deterministic fallback: no rescan, no inpaint retry.

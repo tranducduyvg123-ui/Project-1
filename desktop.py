@@ -108,7 +108,8 @@ def selftest():
     check('ffmpeg có bộ mã hóa libx264', lambda: 'libx264' in run_text('ffmpeg', '-hide_banner', '-encoders') or 1 / 0)
     check('giao diện', lambda: str(paths.BASE / 'static' / 'index.html') if (paths.BASE / 'static' / 'index.html').is_file() else (str(paths.BASE / 'app' / 'static' / 'index.html') if (paths.BASE / 'app' / 'static' / 'index.html').is_file() else 1 / 0))
     for mod in ['faster_whisper', 'ctranslate2', 'av', 'onnxruntime', 'tokenizers', 'huggingface_hub',
-                'yt_dlp', 'edge_tts', 'gtts', 'anthropic', 'numpy', 'uvicorn', 'fastapi', 'multipart']:
+                'yt_dlp', 'edge_tts', 'gtts', 'anthropic', 'numpy', 'uvicorn', 'fastapi', 'multipart',
+                'rapidocr_onnxruntime', 'cv2', 'PIL']:
         check('thư viện ' + mod, lambda m=mod: getattr(__import__(m), '__version__', 'đã nạp'))
 
     if sys.platform == 'win32':
@@ -133,6 +134,34 @@ def selftest():
         P.write_srt([{'start': 0.2, 'end': 1.8, 'text': 'Xin chào, thử phụ đề'}], d / 's.srt')
         P.render(d, 's.mp4', None, 's.srt', 'o.mp4')
         return f"{(d / 'o.mp4').stat().st_size} byte"
+    def ocr_runtime():
+        # Packaged OCR must actually construct RapidOCR and run Telea;
+        # importing numpy alone let a broken OCR bundle pass selftest
+        # while jobs silently exported uncovered.
+        import cv2
+        import numpy as np
+        from PIL import Image
+        d = Path(tempfile.mkdtemp())
+        img = np.full((240, 960, 3), 40, np.uint8)
+        cv2.putText(img, 'ORIGINAL SUBTITLE TEXT', (90, 170),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.3, (255, 255, 255), 3,
+                    cv2.LINE_AA)
+        frame = d / 'ocr.png'
+        Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)).save(frame)
+        engine = P._make_ocr_engine(0)
+        dets = P._rapidocr_detect_frame(engine, frame, sensitivity=50,
+                                        t0=0, t1=1)
+        if not dets:
+            raise AssertionError('RapidOCR không dò được chữ mẫu đóng gói')
+        roi = img[120:205, 60:900]
+        mask = P._text_glyph_mask(cv2, np, roi)
+        if mask is None:
+            raise AssertionError('Không tạo được glyph mask đóng gói')
+        fixed = P._inpaint_roi(cv2, np, roi, mask)
+        if P._glyph_residual(cv2, np, fixed) >= P._glyph_residual(cv2, np, roi):
+            raise AssertionError('Telea đóng gói không giảm chữ mẫu')
+        return f'{len(dets)} vùng OCR, Telea đạt'
+    check('OCR RapidOCR + Telea đóng gói', ocr_runtime)
     check('catalog giọng đúng ngôn ngữ + nhạc/phụ đề/che chữ', P.run_unit_checks)
     def endpoint_smoke():
         """Start the real packaged server and exercise safe endpoints.

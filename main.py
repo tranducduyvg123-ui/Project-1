@@ -55,7 +55,11 @@ class Options(BaseModel):
     @field_validator('cover_mode', mode='before')
     @classmethod
     def _migrate_cover_mode(cls, v):
-        return 'blur' if v in ('black', 'noise_inpaint', 'noise') else v
+        if v in ('black', 'noise_inpaint', 'noise'):
+            return 'blur'
+        if v in ('ocr', 'smart', 'smart_cover', 'auto', 'auto_ocr'):
+            return 'ocr_bbox'
+        return v
     cover_region: Literal['bottom', 'top', 'custom'] = 'bottom'
     cover_x: float = Field(0, ge=0, le=96)
     cover_y: float = Field(82, ge=0, le=96)
