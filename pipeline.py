@@ -1345,7 +1345,7 @@ _WORD_NUMBERS = {
     'douăzeci': 20, 'douazeci': 20, 'treizeci': 30, 'patruzeci': 40,
     'cincizeci': 50, 'șaizeci': 60, 'saizeci': 60, 'șaptezeci': 70,
     'saptezeci': 70, 'optzeci': 80, 'nouăzeci': 90, 'nouazeci': 90,
-    'sută': 100, 'suta': 100, 'mie': 1000, 'mii': 1000,
+    'sută': 100, 'suta': 100, 'sute': 100, 'întâi': 1, 'intai': 1, 'mie': 1000, 'mii': 1000,
     'milion': 1000000, 'milioane': 1000000,
     # Vietnamese
     'không': 0, 'một': 1, 'mốt': 1, 'hai': 2, 'ba': 3, 'bốn': 4,
@@ -1429,6 +1429,9 @@ def _number_values(text):
         if after == '半' or src[m.end() + 1:m.end() + 2] == '半':
             value += 0.5  # 六岁半 / 三个半小时: 半 belongs to the value
         values.append(round(value, 4))
+    # Standalone 半 before a time unit is a fact (半小时 = 0.5h); 半夜 is not.
+    for _m in re.finditer(r'(?<![零〇一二两兩三四五六七八九十百千万萬亿億0-9个個])半(?=小时|小時|天|年|个月|個月)', src):
+        values.append(0.5)
     # Arabic digits, Romanian/Vietnamese decimal comma and thousand dots.
     for raw in re.findall(r'\d+(?:[.,]\d+)*', src):
         try:
@@ -1531,7 +1534,7 @@ def _translation_glossary(segs):
 def _negation_present(text):
     src = str(text or '')
     # Chinese: 不过/不但/不管/不错 are not negation of the main clause.
-    zh = re.sub(r'不过|不但|不管|不错|不仅', '', src)
+    zh = re.sub(r'不过|不但|不管|不错|不仅|非常|非要|未来|未必|别人|别墅|无聊|无论|无所谓|没关系|没事|莫名', '', src)
     if re.search(r'[不没沒别別无無未勿莫非]', zh):
         return True
     low = ' ' + src.casefold() + ' '
@@ -3571,9 +3574,11 @@ def _rapidocr_detect_frame(engine, frame, sensitivity=50, t0=0.0, t1=0.0,
             y0f, y1f = zone_ranges[zone]
             y0, y1 = int(fh * y0f), int(fh * y1f)
             crop = rgb.crop((0, y0, fw, y1))
+            # Wide frames: crop alone enlarges text relative to the
+            # detector input, so run the zone pass even at scale <= 1
+            # (downscaling the crop to 1280 wide). Skipping it left the
+            # small second bilingual line undetected on landscape video.
             scale = min(2.0, 1280 / max(fw, 1))
-            if scale <= 1.05:
-                continue
             crop = crop.resize((int(fw * scale), int((y1 - y0) * scale)))
             zresult, _ = _ocr_engine_call(engine, np.asarray(crop))
             for item in zresult or []:

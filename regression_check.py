@@ -1225,6 +1225,15 @@ def check_translation_fidelity_regressions():
     assert 'name_or_brand_changed' in P._translation_issues(
         seg('Qiu Shui 有三个人'), 'Sunt trei oameni.')[0]
     assert 'question_changed' in P._translation_issues(seg('你好吗'), 'Salut.')[0]
+    # Adversarial (build55 VM): common non-negation compounds must not
+    # trigger repair loops; sute/întâi/standalone 半 are real numbers.
+    for src, good in (('他非常高兴。', 'Este foarte fericit.'),
+                      ('未来我们会见面。', 'Ne vom întâlni în viitor.'),
+                      ('她无聊。', 'Ea se plictisește.'),
+                      ('他有三百五十块钱。', 'Are trei sute cincizeci de lei.'),
+                      ('他等了半小时。', 'A așteptat o jumătate de oră.'),
+                      ('第一名', 'locul întâi')):
+        assert not P._translation_issues(seg(src), good)[0], (src, good)
     # Glossary: one spelling per name across the whole video/batches.
     glossary = P._translation_glossary([
         {'text': 'Qiu Shui vine. Xiaohong pleacă.'},
