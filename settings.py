@@ -27,11 +27,16 @@ def load():
     global _cfg
     try:
         _cfg = json.loads(FILE.read_text('utf-8'))
+        if not isinstance(_cfg, dict):
+            _cfg = {}
     except Exception:
         _cfg = {}
+    for _k, _v in list(_cfg.items()):
+        if _k in DEFAULTS and not isinstance(_v, type(DEFAULTS[_k])):
+            _cfg[_k] = DEFAULTS[_k]
     # Di trú cấu hình cũ: khóa Gemini (AIza...) hoặc tên model Gemini nhập nhầm ở ô Claude.
     if str(_cfg.get('api_key', '')).startswith('AIza') and not _cfg.get('gemini_api_key'):
-        _cfg['gemini_api_key'] = _cfg.pop('api_key'); _cfg.setdefault('provider', 'gemini')
+        _cfg['gemini_api_key'] = _cfg.pop('api_key'); _cfg['provider'] = 'gemini'
     if 'gemini' in str(_cfg.get('claude_model', '')).lower():
         _cfg.setdefault('provider', 'gemini'); _cfg.setdefault('gemini_model', 'gemini-2.5-flash')
         _cfg['claude_model'] = DEFAULTS['claude_model']
@@ -66,12 +71,17 @@ def output_dir():
     return Path(get()['output_dir'] or (paths.documents_dir() / 'VideoDubTool'))
 
 
+import threading as _threading
+_save_lock = _threading.Lock()
+
+
 def save(**changes):
-    _cfg.update({k: v for k, v in changes.items() if k in DEFAULTS})
-    tmp = FILE.with_suffix('.tmp')
-    tmp.write_text(json.dumps(_cfg, ensure_ascii=False, indent=1), encoding='utf-8')
-    tmp.replace(FILE)
-    apply_env()
+    with _save_lock:
+        _cfg.update({k: v for k, v in changes.items() if k in DEFAULTS})
+        tmp = FILE.with_suffix(f'.tmp-{__import__("os").getpid()}-{__import__("threading").get_ident()}')
+        tmp.write_text(json.dumps(_cfg, ensure_ascii=False, indent=1), encoding='utf-8')
+        tmp.replace(FILE)
+        apply_env()
 
 
 def apply_env():

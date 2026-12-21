@@ -21,10 +21,17 @@ class Store:
         JOBS_DIR.mkdir(parents=True, exist_ok=True)
         if self.file.exists():
             try:
-                self.jobs = {j['id']: j for j in json.loads(self.file.read_text('utf-8'))}
+                raw = json.loads(self.file.read_text('utf-8'))
+                self.jobs = {j['id']: j for j in raw
+                             if isinstance(j, dict) and j.get('id')}
             except Exception:
+                try:
+                    self.file.replace(self.file.with_suffix('.json.bak'))
+                except Exception:
+                    pass
                 self.jobs = {}
         for j in self.jobs.values():
+            j.setdefault('status', 'error')
             if j['status'] in ('queued', 'running'):
                 j['status'] = 'error'
                 j['error'] = 'Chương trình đã tắt khi đang xử lý. Bấm Thử lại để chạy lại.'
@@ -75,9 +82,12 @@ class Store:
     def retry(self, jid):
         with self.lock:
             j = self.jobs[jid]
+            if j.get('status') in ('queued', 'running'):
+                return False  # double-click retry must not enqueue twice
             j.update(status='queued', step=None, progress=0, stage_progress=0, detail=None, eta_seconds=None, started_at=None, finished_at=None, paused=False, cancel_requested=False, meta={}, error=None, outputs=[], log=[])
             self._save()
         self.q.put(jid)
+        return True
 
     def set_paused(self, jid, paused):
         with self.lock:
@@ -205,7 +215,7 @@ def process(jid):
         mm=re.search(r'Giọng thực tế đang dùng: ([^ ]+)',s) or re.search(r'Giọng thực tế: ([^.]+)\.',s)
         if mm:_meta(voice=mm.group(1))
         _orig_log(m)
-    class _Cancelled(Exception): pass
+    _Cancelled = P.CancelledError
     def checkpoint():
         while True:
             j=store.get(jid) or {}
@@ -246,7 +256,7 @@ def process(jid):
         except Exception:
             return False
     def report(frac=0,current=None,total_count=None,label=None):
-        if (store.get(jid) or {}).get('cancel_requested'): raise _Cancelled('Đã hủy theo yêu cầu.')
+        checkpoint()  # pause/cancel honoured inside long stages, not only between them
         frac=max(0,min(1,float(frac or 0))); overall=100*(done_weight+weights.get(cur[0],0)*frac)/max(1,total)
         now=time.time(); key=(cur[0],cur[1])
         if stage_state['key'] != key or frac < stage_state['frac']-0.001:
@@ -431,7 +441,7 @@ def process(jid):
             render_options = dict(o)
             if ocr_future is not None:
                 try:
-                    ocr_segs, cleaned = ocr_future.result()
+                    ocr_segs, cleaned = ocr_future.result(timeout=max(30, budgets.get('ocr_background', 90) + 60))
                     render_options['_ocr_segments'] = ocr_segs
                     # Background already attempted inpaint once; render must
                     # never retry it (that retry added ~3 minutes and made
@@ -491,6 +501,12 @@ def worker():
     while True:
         jid = store.q.get()
         try:
+            job = store.get(jid) or {}
+            if job.get('paused') and job.get('status') in ('queued', 'paused'):
+                # Do not head-of-line block the batch: requeue shortly.
+                import threading as _th
+                _th.Timer(2.0, lambda: store.q.put(jid)).start()
+                continue
             with _PROCESS_LOCK:
                 process(jid)
         except Exception as e:  # không để luồng xử lý chết

@@ -33,7 +33,7 @@ class Options(BaseModel):
     voice_volume: Optional[int] = Field(None, ge=-50, le=50)
     # Style phụ đề mặc định: Arial Narrow trắng đậm nghiêng, viền đen dày ôm chữ
     sub_font: str = Field('Arial Narrow', max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9 .&'_-]{0,63}$")
-    sub_size: int = Field(24, ge=10, le=48)
+    sub_size: int = Field(36, ge=10, le=48)
     sub_color: str = Field('#FFFFFF', pattern=r'^#[0-9A-Fa-f]{6}$')
     sub_outline_color: str = Field('#000000', pattern=r'^#[0-9A-Fa-f]{6}$')
     sub_outline: int = Field(5, ge=0, le=6)
@@ -49,7 +49,7 @@ class Options(BaseModel):
     sub_box: bool = False
     sub_box_opacity: float = Field(1.0, ge=0, le=1)
     sub_position: Literal['bottom', 'top'] = 'bottom'
-    sub_margin_v: int = Field(18, ge=0, le=200)
+    sub_margin_v: int = Field(48, ge=0, le=200)
     # Che chữ/nội dung gốc
     cover_mode: Literal['none', 'blur', 'ocr_bbox'] = 'none'
     @field_validator('cover_mode', mode='before')
@@ -582,7 +582,10 @@ class NewJobs(BaseModel):
 @app.post('/api/jobs')
 def create_jobs(body: NewJobs):
     opts = check(body.options)
-    urls = [u.strip() for u in body.urls if u.strip()]
+    urls = []
+    for u in body.urls:
+        found = re.findall(r'https?://[^\s]+', u or '')
+        urls.extend(found if found else ([u.strip()] if u.strip() else []))
     if not urls:
         raise HTTPException(400, 'Chưa có link nào.')
     if any(not re.match(r'^https?://', u) for u in urls):
@@ -593,11 +596,13 @@ def create_jobs(body: NewJobs):
 @app.post('/api/upload')
 def upload(files: List[UploadFile] = File(...), options: str = Form('{}')):
     opts = check(Options(**json.loads(options or '{}')))
-    ids = []
-    for f in files:
+    for f in files:  # validate ALL before creating any job (no partial batch)
         ext = Path(f.filename or 'v.mp4').suffix.lower()
         if ext not in ('.mp4', '.mov', '.mkv', '.webm', '.avi'):
             raise HTTPException(400, f'Định dạng không hỗ trợ: {f.filename}')
+    ids = []
+    for f in files:
+        ext = Path(f.filename or 'v.mp4').suffix.lower()
         jid = jobs.store.create(f.filename, None, opts, filename=f'source{ext}')
         with open(jobs.store.dir(jid) / f'source{ext}', 'wb') as out:
             shutil.copyfileobj(f.file, out)

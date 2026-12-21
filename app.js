@@ -30,6 +30,7 @@ async function init() {
   $('#langs').innerHTML = c.langs.map(l =>
     `<label><input type="checkbox" value="${l.code}"${l.code === 'vi' ? ' checked' : ''}><span>${esc(l.name)}<b>${esc(l.code.toUpperCase())}</b></span></label>`).join('');
   document.querySelectorAll('input[name=gender]').forEach(r=>r.checked=r.value===(c.voice_gender||'female'));
+  restoreUiOptions();
   banner(c); updateCounts();
   poll();
   setInterval(poll, 2000);
@@ -80,6 +81,11 @@ function options() {
 }
 
 document.querySelectorAll('input[name=gender]').forEach(r=>r.addEventListener('change',()=>api('/api/voice-gender',post({gender:r.value})).catch(e=>toast(e.message,true))));
+// Persist the whole UI setup so a restart does not forget style/cover/aspect.
+const UI_OPTION_IDS=['dub','subs','bg','voiceProfile','voiceRate','voicePitch','voiceVolume','subFont','subSize','subColor','subOutlineColor','subOutline','subBold','subItalic','subUnderline','subWeight','subShadow','subShadowColor','subLetterSpacing','subLineSpacing','subScaleX','subBox','subBoxOpacity','subPosition','subMarginV','coverMode','coverRegion','coverX','coverY','coverWidth','coverHeight','coverOpacity','coverBlur','coverStrength','coverSensitivity','coverPadding','musicEnabled','musicVolume','musicFadeIn','musicFadeOut','musicDucking','exportSpeed','aspectRatio','aspectMode','aspectOffsetX','aspectOffsetY'];
+function saveUiOptions(){try{const o={};UI_OPTION_IDS.forEach(id=>{const e=document.getElementById(id);if(e)o[id]=e.type==='checkbox'?e.checked:e.value;});o._langs=[...document.querySelectorAll('#langs input:checked')].map(i=>i.value);localStorage.setItem('vdt-ui-options-v1',JSON.stringify(o));}catch{}}
+function restoreUiOptions(){try{const o=JSON.parse(localStorage.getItem('vdt-ui-options-v1')||'null');if(!o)return;UI_OPTION_IDS.forEach(id=>{const e=document.getElementById(id);if(e&&id in o){if(e.type==='checkbox')e.checked=!!o[id];else e.value=o[id];e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));}});if(Array.isArray(o._langs)&&o._langs.length)document.querySelectorAll('#langs input').forEach(i=>i.checked=o._langs.includes(i.value));}catch{}}
+document.addEventListener('change',saveUiOptions);document.addEventListener('input',saveUiOptions);
 $('#bg').addEventListener('input', () => { $('#bgOut').textContent = $('#bg').value + '%'; });
 $('#musicEnabled').addEventListener('change', () => { $('#musicFields').hidden = !$('#musicEnabled').checked; });
 $('#musicVolume').addEventListener('input', () => { $('#musicVolumeOut').textContent = $('#musicVolume').value + '%'; });
@@ -351,7 +357,7 @@ async function poll() {
     ? `${c('done')} hoàn thành, ${c('running') + c('queued')} đang chờ hoặc chạy, ${c('error')} lỗi`
     : '';
   const keepScroll = document.activeElement && document.activeElement.closest('pre');
-  if (keepScroll) return;
+  if (keepScroll) { lastKey = ''; return; }  // do not consume the update
   $('#queuePills').innerHTML=`<span class="pill">Tổng ${jobs.length}</span><span class="pill">Đang chạy ${c('running')}</span><span class="pill">Đang chờ ${c('queued')}</span><span class="pill">Xong ${c('done')}</span>${c('error')?`<span class="pill bad">Lỗi ${c('error')}</span>`:''}`;
   const run=jobs.find(j=>j.status==='running');
   $('#topupBody').innerHTML=`<div class="dash"><span>Chờ<b>${c('queued')}</b></span><span>Đang chạy<b>${c('running')}</b></span><span>Xong<b>${c('done')}</b></span><span>Lỗi<b>${c('error')}</b></span></div>`+

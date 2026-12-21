@@ -300,7 +300,7 @@ def check_settings_migration_and_secret_hints():
             settings._cfg = {}
             settings.load()
             cfg = settings.get()
-            assert cfg['provider'] == 'anthropic'  # invalid provider is repaired
+            assert cfg['provider'] == 'gemini'  # migrated Gemini key switches provider
             assert cfg['gemini_api_key'] == 'AIza-regression-key'
             assert cfg['claude_model'] == settings.DEFAULTS['claude_model']
             assert cfg['deepseek_model'] == 'deepseek-flash'
@@ -395,7 +395,7 @@ def check_voice_ocr_aspect_subtitle_regressions():
     assert P.INPAINT_MAX_MASK_COVERAGE <= 0.62
     pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
     for needle in ('inpaint_ocr_source', '_text_glyph_mask', 'INPAINT_TELEA',
-                   'lama-glyph-v6-fill-feather', "('inpaint', 'none', cleaned)"):
+                   'lama-glyph-v7-union-fill', "('inpaint', 'none', cleaned)"):
         assert needle in pipe_src, needle
     assert 'opencv-python-headless' in (ROOT / 'requirements.txt').read_text(encoding='utf-8')
     # Speed: detector-only OCR (no cls/rec), parallel engines, learned
@@ -437,7 +437,7 @@ def check_voice_ocr_aspect_subtitle_regressions():
         assert needle in style, needle
     default_sub = P.normalize_render_options({})
     assert default_sub['sub_font'] == 'Arial Narrow' and default_sub['sub_italic']
-    assert default_sub['sub_size'] == 24 and default_sub['sub_weight'] == 900 and default_sub['sub_outline'] == 5 and default_sub['sub_scale_x'] == 82
+    assert default_sub['sub_size'] == 36 and default_sub['sub_weight'] == 900 and default_sub['sub_outline'] == 5 and default_sub['sub_scale_x'] == 82
     assert 'BorderStyle=1' in P.subtitle_style({}, (1920, 1080))
     assert 'data-preset="reference"' in html and 'TE SIMȚI ÎMPINS' in html
     assert 'sub_scale_x' in js and 'scaleX(${o.sub_scale_x / 100})' in js

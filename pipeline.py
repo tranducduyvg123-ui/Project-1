@@ -1985,13 +1985,13 @@ def _sanitize_font(value):
 # Mặc định theo frame mẫu: trắng, đậm, hẹp, nghiêng; viền đen dày ôm sát
 # từng glyph (BorderStyle=1) tạo nền đen bo tròn tự nhiên, không phải hộp chữ nhật.
 RENDER_DEFAULTS = {
-    'sub_font': 'Arial Narrow', 'sub_size': 24, 'sub_color': '#FFFFFF',
+    'sub_font': 'Arial Narrow', 'sub_size': 36, 'sub_color': '#FFFFFF',
     'sub_outline_color': '#000000', 'sub_outline': 5, 'sub_bold': True,
     'sub_italic': True, 'sub_underline': False, 'sub_weight': 900,
     'sub_shadow': 0, 'sub_shadow_color': '#000000',
     'sub_letter_spacing': 0, 'sub_line_spacing': 1.05, 'sub_scale_x': 82,
     'sub_box': False, 'sub_box_opacity': 1.0,
-    'sub_position': 'bottom', 'sub_margin_v': 18,
+    'sub_position': 'bottom', 'sub_margin_v': 48,
     'cover_mode': 'none', 'cover_region': 'bottom',
     'cover_x': 0, 'cover_y': 82, 'cover_width': 100, 'cover_height': 15,
     'cover_opacity': 0.85, 'cover_blur': 20,
@@ -2088,7 +2088,7 @@ def aspect_fit_warning(source_size, options=None):
 def normalize_render_options(opts=None):
     o = {**RENDER_DEFAULTS, **(opts or {})}
     o['sub_font'] = _sanitize_font(o.get('sub_font'))
-    o['sub_size'] = _clamp(o['sub_size'], 10, 48, 24)
+    o['sub_size'] = _clamp(o['sub_size'], 10, 48, 36)
     o['sub_color'] = _hex_color(o['sub_color'], '#FFFFFF')
     o['sub_outline_color'] = _hex_color(o['sub_outline_color'], '#000000')
     o['sub_outline'] = _clamp(o['sub_outline'], 0, 6, 4)
@@ -2110,7 +2110,7 @@ def normalize_render_options(opts=None):
     o['sub_scale_x'] = _clamp(o.get('sub_scale_x', 82), 50, 120, 82)
     o['sub_box_opacity'] = _clamp(o['sub_box_opacity'], 0.0, 1.0, 1.0)
     o['sub_position'] = o['sub_position'] if o['sub_position'] in ('bottom', 'top') else 'bottom'
-    o['sub_margin_v'] = _clamp(o['sub_margin_v'], 0, 200, 18)
+    o['sub_margin_v'] = _clamp(o['sub_margin_v'], 0, 200, 48)
     # Migrate removed modes: black/noise -> manual blur; keep OCR premium.
     if o['cover_mode'] in ('black','noise_inpaint','noise'): o['cover_mode']='blur'
     o['cover_mode'] = o['cover_mode'] if o['cover_mode'] in ('none', 'blur', 'ocr_bbox') else 'none'
@@ -2167,10 +2167,10 @@ def subtitle_style(opts=None, output_size=None):
     height = int(output_size[1]) if output_size else 288
     # Scale theo cạnh ngắn để cùng preset không phình chữ ở video ngang 16:9
     # nhưng vẫn đủ lớn ở 9:16/1:1 như frame mẫu.
-    scale = max(0.5, min(width, height) / 288.0)
+    scale = max(0.5, (width * height) ** 0.5 / 768.0)  # 768x768 and 576x1024 both scale 1.0
     font_size = max(10, round(o['sub_size'] * scale))
     margin_x = max(8, round(width * 0.04))
-    margin_v = max(0, round(o['sub_margin_v'] * height / 288.0))
+    margin_v = max(0, round(o['sub_margin_v'] * height / 768.0))
     outline = max(0, round(o['sub_outline'] * scale))
     shadow = max(0, round(o['sub_shadow'] * scale))
     spacing = round(o['sub_letter_spacing'] * scale, 1)
@@ -2240,10 +2240,10 @@ def ass_from_srt(srt_path, ass_path, opts=None, output_size=None):
     o = normalize_render_options(opts)
     width = int(output_size[0]) if output_size else 384
     height = int(output_size[1]) if output_size else 288
-    scale = max(0.5, min(width, height) / 288.0)
+    scale = max(0.5, (width * height) ** 0.5 / 768.0)
     font_size = max(10, round(o['sub_size'] * scale))
     margin_x = max(8, round(width * 0.04))
-    margin_v = max(0, round(o['sub_margin_v'] * height / 288.0))
+    margin_v = max(0, round(o['sub_margin_v'] * height / 768.0))
     style = subtitle_style(o, (width, height))
     # force_style dùng khóa PlayResX=..; file ASS dùng hàng Style theo Format.
     kv = dict(part.split('=', 1) for part in style.split(',') if '=' in part)
@@ -2258,7 +2258,7 @@ def ass_from_srt(srt_path, ass_path, opts=None, output_size=None):
         return False
     override = '{\\b%d}' % o['sub_weight']
     custom_spacing = abs(o['sub_line_spacing'] - 1.15) > 0.01
-    max_chars = max(12, int((width * 0.88) / max(1.0, font_size * 0.52)))
+    max_chars = max(12, int((width * 0.88) / max(1.0, font_size * 0.52 * o['sub_scale_x'] / 100.0)))
     events = []
     for seg in segs:
         if not custom_spacing:
@@ -2331,7 +2331,7 @@ def _meaningful_ocr_text(text):
     return len(chars) >= 2 and len(chars) / max(1, len(text)) >= 0.35
 
 
-def _coalesce_intervals(intervals, gap=1.5, max_intervals=40):
+def _coalesce_intervals(intervals, gap=0.45, max_intervals=200):
     vals = []
     for item in intervals or []:
         try:
@@ -2549,7 +2549,7 @@ def _ocr_max_boxes(duration_seconds=0):
     return max(64, min(192, int(dur/1.2)+32))
 
 
-def _merge_ocr_boxes(segs, max_boxes=128, sensitivity=50):
+def _merge_ocr_boxes(segs, max_boxes=256, sensitivity=50):
     """Merge same-line fragments only; excess boxes are dropped, not unioned."""
     boxes = _sanitize_ocr_boxes(segs, sensitivity=sensitivity)
     changed = True
@@ -2565,7 +2565,7 @@ def _merge_ocr_boxes(segs, max_boxes=128, sensitivity=50):
     return [tuple(b) for b in _limit_ocr_boxes(boxes, max_boxes)]
 
 
-def _simplify_ocr_boxes(segs, max_boxes=8, sensitivity=50):
+def _simplify_ocr_boxes(segs, max_boxes=32, sensitivity=50):
     """Stall fallback: fewer timed text boxes, never always-on union bands."""
     return _merge_ocr_boxes(segs, max_boxes=max_boxes, sensitivity=sensitivity)
 
@@ -2981,7 +2981,7 @@ def _blurred_cover_chain(src, dst, boxes, o, size, tag='c', use_enable=True, ocr
     """
     if ocr:
         boxes = [_expand_ocr_line_box(b, o.get('cover_padding', 100))
-                 for b in _merge_ocr_boxes(boxes, max_boxes=128,
+                 for b in _merge_ocr_boxes(boxes, max_boxes=256,
                                            sensitivity=o.get('cover_sensitivity', 50))]
     else:
         boxes = [tuple(map(float, b[:6])) for b in boxes if len(b) >= 6]
@@ -3130,7 +3130,13 @@ def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
     candidates += [cv2.inRange(gray, 0, t) for t in (45, 70, 95)]
     scored = [_glyph_components(cv2, np, c, h, w) for c in candidates]
     seed, score, comps = max(scored, key=lambda item: item[1])
-    if score <= 0 or not comps:
+    # Union the opposite polarity too: white core + black outline are both
+    # glyph; single-polarity masks leave the other half readable.
+    for other_seed, other_score, other_comps in scored:
+        if other_score > 0.25 * score:
+            seed = cv2.bitwise_or(seed, other_seed)
+            comps = comps + other_comps
+    if score <= 0 or not comps or float(np.mean(seed > 0)) < 0.02:
         # Coloured text on a busy background: local-contrast fallback.
         k = max(9, min(51, (h // 2) | 1))
         dist = cv2.absdiff(roi, cv2.medianBlur(roi, k)).max(axis=2)
@@ -3144,11 +3150,23 @@ def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
         # 2026-12-21 render left grey CJK strokes over a white dress);
         # the OCR box geometry is more reliable than stroke colour.
         mask = np.zeros((h, w), np.uint8)
-        inset_y = max(1, round(h * 0.06))
-        cv2.rectangle(mask, (0, inset_y), (w - 1, h - 1 - inset_y), 255, -1)
+        if comps:
+            pad = max(2, round(h * 0.18))
+            for (cx, cy, cw, ch, _a) in comps:
+                cv2.rectangle(mask, (max(0, cx - pad), max(0, cy - pad)),
+                              (min(w - 1, cx + cw + pad), min(h - 1, cy + ch + pad)), 255, -1)
+            # Bridge glyph boxes on the same line so inter-glyph outline
+            # fragments are covered too, without masking the full ROI width.
+            ys, xs = np.where(mask > 0)
+            if len(xs):
+                cv2.rectangle(mask, (int(xs.min()), int(ys.min())),
+                              (int(xs.max()), int(ys.max())), 255, -1)
+        else:
+            inset_y = max(1, round(h * 0.06))
+            cv2.rectangle(mask, (0, inset_y), (w - 1, h - 1 - inset_y), 255, -1)
         cap = 0.95
     else:
-        dil = max(2, min(9, round(h * 0.16)))
+        dil = max(3, min(15, round(h * 0.25)))
         mask = cv2.dilate(seed, np.ones((dil, dil), np.uint8))
         cap = INPAINT_MAX_MASK_COVERAGE
     coverage = float(np.mean(mask > 0))
@@ -3184,7 +3202,16 @@ def _ensure_lama_model(log=None, allow_download=True):
     path = _lama_model_path()
     try:
         if path.is_file() and path.stat().st_size == LAMA_MODEL_BYTES:
-            return path
+            if getattr(_ensure_lama_model, '_verified', None) == str(path):
+                return path
+            digest = hashlib.sha256()
+            with path.open('rb') as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b''):
+                    digest.update(chunk)
+            if digest.hexdigest() == LAMA_MODEL_SHA256:
+                _ensure_lama_model._verified = str(path)
+                return path
+            path.unlink(missing_ok=True)  # corrupt model: re-download
     except OSError:
         pass
     if not allow_download or os.environ.get('VDT_NO_LAMA_DOWNLOAD') == '1':
@@ -3311,7 +3338,9 @@ def _lama_inpaint_roi(session, cv2, np, roi, mask):
         feeds[inp.name] = (m512[None, None].astype(np.float32) / 255.0
                            if 'mask' in inp.name.lower()
                            else image.transpose(2, 0, 1)[None].astype(np.float32) / 255.0)
-    out = session.run(None, feeds)[0][0].transpose(1, 2, 0)
+    out = session.run(None, feeds)[0][0].transpose(1, 2, 0).astype(np.float32)
+    if out.size and float(out.max()) <= 1.5:  # 0-1 or -1..1 graph output
+        out = (out - float(out.min())) / max(1e-6, float(out.max() - out.min())) * 255.0
     filled = cv2.cvtColor(
         cv2.resize(np.clip(out, 0, 255).astype(np.uint8),
                    (x1 - x0, y1 - y0), interpolation=cv2.INTER_LINEAR),
@@ -3391,7 +3420,7 @@ def _blur_roi(cv2, np, roi, mask=None):
     blurred = cv2.resize(small, (roi.shape[1], roi.shape[0]), interpolation=cv2.INTER_LINEAR)
     blurred = cv2.GaussianBlur(blurred, (k, k), 0)
     if mask is None:
-        mask = np.full(roi.shape[:2], 255, np.uint8)
+        mask = np.zeros(roi.shape[:2], np.uint8)
         feather = max(2, min(12, roi.shape[1] // 4, roi.shape[0] // 4))
         mask[feather:-feather or None, feather:-feather or None] = 255
         mask = cv2.GaussianBlur(mask, (0, 0), feather / 2)
@@ -3451,16 +3480,23 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None, dead
                 continue
             if frame.shape[1] != size[0] or frame.shape[0] != size[1]:
                 frame = cv2.resize(frame, size)
-            x, y, w, h = _numeric_box(box[2:6], size)
-            mx, my = min(32, w // 6), min(24, h)
-            x0, y0 = max(0, x - mx), max(0, y - my)
-            x1, y1 = min(size[0], x + w + mx), min(size[1], y + h + my)
+            x0, y0, x1, y1 = _roi_rect(box, size)
             roi = frame[y0:y1, x0:x1]
             mask = _text_glyph_mask(cv2, np, roi, fill_boxes=True)
             if mask is None:
                 continue
             try:
-                clean = _lama_inpaint_roi(session, cv2, np, roi, mask)
+                # True square context crop from the full frame, then crop
+                # the result back to the shared ROI rect plates are keyed by.
+                cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+                side = int(max(x1 - x0, (y1 - y0) * 3) * 1.4)
+                sx0 = max(0, min(size[0] - 1, cx - side // 2)); sy0 = max(0, min(size[1] - 1, cy - side // 2))
+                sx1 = min(size[0], sx0 + side); sy1 = min(size[1], sy0 + side)
+                square = frame[sy0:sy1, sx0:sx1]
+                smask = np.zeros(square.shape[:2], np.uint8)
+                smask[y0 - sy0:y1 - sy0, x0 - sx0:x1 - sx0] = mask
+                clean_sq = _lama_inpaint_roi(session, cv2, np, square, smask)
+                clean = clean_sq[y0 - sy0:y1 - sy0, x0 - sx0:x1 - sx0]
             except Exception:
                 break
             per_plate = max(per_plate, time.monotonic() - plate_started)
@@ -3473,6 +3509,13 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None, dead
         log(f'LaMa đã tái tạo nền sạch cho {sum(len(v) for v in plates.values())} '
             f'đoạn chữ gốc ({time.monotonic() - started:.0f} giây, chạy nền).')
     return plates
+
+
+def _roi_rect(box, size):
+    x, y, w, h = _numeric_box(box[2:6], size)
+    mx, my = min(24, w // 8), min(16, h // 2)
+    return (max(0, x - mx), max(0, y - my),
+            min(size[0], x + w + mx), min(size[1], y + h + my))
 
 
 def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
@@ -3493,10 +3536,7 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                                            'blurred': 0, 'lama': 0})
     plates = state.get('lama_plates') or {}
     for idx, box in enumerate(boxes):
-        x, y, w, h = _numeric_box(box[2:6], size)
-        mx, my = min(24, w // 8), min(16, h // 2)
-        x0, y0 = max(0, x - mx), max(0, y - my)
-        x1, y1 = min(size[0], x + w + mx), min(size[1], y + h + my)
+        x0, y0, x1, y1 = _roi_rect(box, size)
         roi = frame[y0:y1, x0:x1]
         fixed = None
         for plate in plates.get(_plate_key(box), []):
@@ -3611,7 +3651,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'boxes': [[round(float(v), 4) for v in b[:6]] +
                          [[[round(a, 3), round(z, 3)]
                            for a, z in _box_intervals(b)]] for b in boxes],
-               'padding': o.get('cover_padding'), 'version': 'lama-glyph-v6-fill-feather'}
+               'padding': o.get('cover_padding'), 'version': 'lama-glyph-v7-union-fill'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -3873,8 +3913,8 @@ def _content_fingerprint(path):
         size = Path(path).stat().st_size
         digest = hashlib.sha256(str(size).encode())
         with open(path, 'rb') as fh:
-            for offset in (0, max(0, size // 2 - 131072), max(0, size - 262144)):
-                fh.seek(offset); digest.update(fh.read(262144))
+            for chunk in iter(lambda: fh.read(1024 * 1024), b''):
+                digest.update(chunk)
         return digest.hexdigest()
     except Exception:
         return str(path)
@@ -4724,7 +4764,7 @@ def run_unit_checks():
     assert aspect_bar_fraction((540,960),{'aspect_ratio':'1:1','aspect_mode':'fit'}) > 0.35
     assert 'Nền mờ' in aspect_fit_warning((540,960),{'aspect_ratio':'1:1','aspect_mode':'fit'})
     assert normalize_render_options({})['aspect_mode']=='blur_pad'
-    st=subtitle_style({'sub_size':16},(960,960)); assert 'PlayResX=960' in st and 'FontSize=53' in st and 'MarginL=38' in st and 'MarginR=38' in st and 'WrapStyle=0' in st
+    st=subtitle_style({'sub_size':16},(960,960)); assert 'PlayResX=960' in st and 'FontSize=20' in st and 'MarginL=38' in st and 'MarginR=38' in st and 'WrapStyle=0' in st
     for mode,needle in (('fit','pad=1080:1920'),('fill','crop=1080:1920'),('blur_pad','boxblur')):
         af,asz=aspect_filter('v0','v1',(1920,1080),{'aspect_ratio':'9:16','aspect_mode':mode,'aspect_offset_x':25})
         assert asz==(1080,1920) and needle in af and 'setsar=1' in af
@@ -4734,12 +4774,12 @@ def run_unit_checks():
             _default_sub['sub_outline'], _default_sub['sub_bold'], _default_sub['sub_italic'],
             _default_sub['sub_weight'], _default_sub['sub_scale_x'], _default_sub['sub_box'],
             _default_sub['sub_position'], _default_sub['sub_margin_v']) == \
-        ('Arial Narrow', 24, '#FFFFFF', 5, True, True, 900, 82, False, 'bottom', 18)
-    for _size in ((1080, 1920), (1920, 1080), (1080, 1080)):
+        ('Arial Narrow', 36, '#FFFFFF', 5, True, True, 900, 82, False, 'bottom', 48)
+    for _size, _font, _outline in (((1080, 1920), 68, 9), ((1920, 1080), 68, 9), ((1080, 1080), 51, 7)):
         _dst = subtitle_style({}, _size)
-        for _needle in ('FontName=Arial Narrow', 'FontSize=90', 'PrimaryColour=&H00FFFFFF&',
+        for _needle in ('FontName=Arial Narrow', f'FontSize={_font}', 'PrimaryColour=&H00FFFFFF&',
                         'OutlineColour=&H00000000&', 'Bold=-1', 'Italic=-1', 'ScaleX=82',
-                        'BorderStyle=1', 'Outline=19', 'Shadow=0', 'Alignment=2'):
+                        'BorderStyle=1', f'Outline={_outline}', 'Shadow=0', 'Alignment=2'):
             assert _needle in _dst, (_size, _needle, _dst)
     assert 'MarginV=120' in subtitle_style({}, (1080, 1920))
     assert 'MarginV=68' in subtitle_style({}, (1920, 1080))
@@ -4751,7 +4791,7 @@ def run_unit_checks():
                          encoding='utf-8')
         assert ass_from_srt(_srt2, _ass2, {}, (1920, 1080))
         _ro = _ass2.read_text(encoding='utf-8')
-        assert 'Arial Narrow,90' in _ro and ',82,100,' in _ro and 'TE SIMȚI ÎMPINS' in _ro
+        assert 'Arial Narrow,68' in _ro and ',82,100,' in _ro and 'TE SIMȚI ÎMPINS' in _ro
     _douyin_url_unit_check()
     _compat_api_unit_check()
     _cookie_unit_check()
@@ -4763,7 +4803,7 @@ def run_unit_checks():
     assert 'noise=' not in nc and 'chroma_radius=1' in nc and 'iw/' not in nc and 'trunc(iw*' not in nc
     many=[(i,i+1,0.05+(i%5)*0.18,0.05+(i//5)*0.12,0.08,0.03) for i in range(40)]
     merged=_merge_ocr_boxes(many); assert 0 < len(merged) <= 128
-    simple=_simplify_ocr_boxes(many); assert 0 < len(simple) <= 8
+    simple=_simplify_ocr_boxes(many); assert 0 < len(simple) <= 32
     assert all(b[5] <= OCR_MAX_HEIGHT and b[4]*b[5] <= OCR_MAX_AREA for b in merged+simple)
     # Screenshot regression: a 65%-high union/face box and a guessed band are
     # rejected; only the actual subtitle line survives.
@@ -4987,6 +5027,10 @@ def _tts_fallback_unit_check():
 
 RENDER_STALL_TIMEOUT = 25.0
 
+class CancelledError(RuntimeError):
+    """User cancel: never treated as encoder failure / never retried."""
+
+
 class RenderStalledError(RuntimeError):
     """FFmpeg còn chạy nhưng frame/thời gian xuất không tiến triển."""
     def __init__(self, encoder, timeout, frame=-1, seconds=-1.0):
@@ -5059,6 +5103,17 @@ def _run_ffmpeg_progress(cmd, cwd, dur, progress=None, log=None, encoder='ffmpeg
     threading.Thread(target=pump,args=(proc.stdout,lines.put),daemon=True).start()
     threading.Thread(target=pump,args=(proc.stderr,errors.append),daemon=True).start()
     stats={}; started=time.monotonic(); last_advance=started; last_log=started
+    best_frame=-1; best_sec=-1.0; last_reported=-1.0; last_heartbeat=started; logged_advance=False
+    try:
+        return _ffmpeg_progress_loop(proc, lines, errors, stats, dur, progress, log, encoder, stall_timeout, started)
+    except BaseException:
+        _terminate_process(proc)  # cancel/pause must not orphan FFmpeg
+        raise
+
+
+def _ffmpeg_progress_loop(proc, lines, errors, stats, dur, progress, log, encoder, stall_timeout, started):
+    import queue
+    last_advance=started; last_log=started
     best_frame=-1; best_sec=-1.0; last_reported=-1.0; last_heartbeat=started; logged_advance=False
     while True:
         try:
@@ -5195,7 +5250,7 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
                 chain += ';' + _blurred_cover_chain('vsrc', 'v0', boxes, o, size,
                                                     tag='ocrsimple', use_enable=True, ocr=True)
             elif segs:
-                boxes = _merge_ocr_boxes(segs, max_boxes=128,
+                boxes = _merge_ocr_boxes(segs, max_boxes=256,
                                          sensitivity=o['cover_sensitivity'])
                 chain += ';' + _blurred_cover_chain('vsrc', 'v0', boxes, o, size,
                                                     tag='ocr', use_enable=True, ocr=True)
@@ -5292,6 +5347,8 @@ def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, pro
             cleaned = inpaint_ocr_source(
                 job_dir, source_name, ocr_segs, o, log=log,
                 progress=(lambda f: progress(f * 0.3)) if progress else None)
+        except CancelledError:
+            raise
         except Exception:
             cleaned = None
     if o['cover_mode'] == 'ocr_bbox':
@@ -5312,6 +5369,8 @@ def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, pro
                 continue
             oo = dict(o); oo['cover_mode'] = cover_mode; oo['_cover_stage'] = stage
             if ocr_segs is not None: oo['_ocr_segments'] = ocr_segs
+            if stage == 'none' and o['cover_mode'] != 'none' and log:
+                log('CẢNH BÁO: che text gốc đã bị tắt ở giai đoạn dự phòng cuối; chữ gốc có thể còn hiện. Hãy kiểm tra video xuất.')
             try:
                 return _render_once(job_dir, stage_source, wav_name, srt_name, out_name,
                                     oo, progress, log=log, encoder=encoder)
@@ -5325,6 +5384,8 @@ def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, pro
                         log(f"{encoder} bị đứng khung hình nên bị loại trong giai đoạn này; tự chuyển encoder dự phòng tiếp theo.")
                 if frame0 and stage_index < len(stages) - 1:
                     break  # same graph would stall other encoders too; simplify first
+            except CancelledError:
+                raise
             except Exception as e:
                 last = e
                 if log:
