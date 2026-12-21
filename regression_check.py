@@ -1132,6 +1132,24 @@ def check_local_ocr_optimization_spec():
     assert 'Cache video đã che không khớp' in pipe_src
     assert "fingerprint = _content_fingerprint(Path(job_dir) / source_name)" in pipe_src
     assert 'OCR RapidOCR + Telea đóng gói' in desktop_src
+    # Build #52: packaged sample raw box 465x30 on 960x240 (h=12.5%) was
+    # detected by RapidOCR, then discarded by the flat 11% height cap.
+    _tall = P._sanitize_ocr_box(
+        (0, 1, 92 / 960, 142 / 240, 465 / 960, 30 / 240),
+        score=P.OCR_DET_ONLY_SCORE, sensitivity=50)
+    assert _tall is not None and _tall[5] > P.OCR_MAX_HEIGHT
+    assert len(P._merge_ocr_boxes(
+        [(0, 1, 92 / 960, 142 / 240, 465 / 960, 30 / 240)])) == 1
+    assert P._sanitize_ocr_box((0, 1, .25, .42, .50, .125),
+                               score=.91) is None  # mid-frame band
+    assert P._sanitize_ocr_box((0, 1, .05, .72, .90, .125),
+                               score=.91) is None  # near-full-width band
+    assert 'detector thô không dò được' in desktop_src
+    assert 'bộ lọc hình học loại hết' in desktop_src
+    assert 'ch_PP-OCRv4_det_infer.onnx' in desktop_src
+    _spec_src = (ROOT / 'VideoDubTool.spec').read_text('utf-8')
+    assert 'missing RapidOCR bundle files' in _spec_src
+    assert 'rapidocr_onnxruntime/config.yaml' in _spec_src
     assert P.normalize_render_options({'cover_mode': 'ocr'})['cover_mode'] == 'ocr_bbox'
     assert P.normalize_render_options({'cover_mode': 'smart_cover'})['cover_mode'] == 'ocr_bbox'
 

@@ -64,6 +64,23 @@ def _slim(entries):
     return out
 datas,binaries=_slim(datas),_slim(binaries)
 print('[spec] slimmed datas/binaries:',len(datas),len(binaries))
+# RapidOCR resolves config.yaml + models/*.onnx relative to its package at
+# runtime.  collect_all must carry them and slimming must not drop them;
+# fail the build here instead of shipping an OCR that silently finds
+# nothing.  (Build #52's failure was downstream geometry filtering, but
+# this guard keeps the bundle itself provably complete.)
+_rapid_dests={str(dest).replace('\\','/').strip('/').lower()+'/'+os.path.basename(str(src)).lower()
+              for src,dest in datas}
+_rapid_required={
+ 'rapidocr_onnxruntime/config.yaml',
+ 'rapidocr_onnxruntime/models/ch_pp-ocrv4_det_infer.onnx',
+ 'rapidocr_onnxruntime/models/ch_pp-ocrv4_rec_infer.onnx',
+ 'rapidocr_onnxruntime/models/ch_ppocr_mobile_v2.0_cls_infer.onnx',
+}
+_rapid_missing=sorted(_rapid_required-_rapid_dests)
+if _rapid_missing:
+    raise SystemExit(f'[spec] missing RapidOCR bundle files: {_rapid_missing}; collected={sorted(x for x in _rapid_dests if x.startswith("rapidocr"))}')
+print('[spec] RapidOCR config/models bundled:',sorted(_rapid_required))
 
 a=Analysis([os.path.join(ROOT,'desktop.py')],pathex=[ROOT],binaries=binaries,datas=datas,
            hiddenimports=sorted(set(hidden)),

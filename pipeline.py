@@ -2663,6 +2663,14 @@ def _numeric_box(box, size):
 
 OCR_MAX_WIDTH = 0.995  # full-width subtitle lines must be coverable
 OCR_MAX_HEIGHT = 0.11
+# A burned-in caption can legitimately occupy more than 11% of a short
+# frame's height (the packaged selftest sample is 30px on a 240px frame =
+# 12.5%).  The detector found that line, but the old flat height cap then
+# discarded it, so OCR looked broken.  Allow a taller line only with
+# caption geometry: top/bottom zone, not near-full-width, clearly
+# line-shaped, and high detector evidence when a score is present.
+OCR_MAX_CAPTION_HEIGHT = 0.16
+OCR_MAX_CAPTION_AREA = 0.14
 OCR_MAX_AREA = 0.09
 OCR_MAX_SIMULTANEOUS_AREA = 0.18
 OCR_MIN_WIDTH = 0.018
@@ -2677,6 +2685,28 @@ def _ocr_confidence_threshold(sensitivity=50):
         sensitivity = 50
     sensitivity = max(0.0, min(100.0, sensitivity))
     return max(0.58, min(0.92, 0.92 - sensitivity * 0.0034))
+
+
+def _is_tall_caption_box(x, y, w, h, score=None):
+    """Geometry exception for a large caption line on a short frame.
+
+    ``score=None`` is the already-sanitized/clustered path (merge and
+    simplify re-sanitize boxes without their detector score); the strict
+    caption geometry still applies there.  Mid-frame and near-full-width
+    tall bands remain rejected, so this does not reopen the face/torso
+    blur-band failure.
+    """
+    try:
+        x, y, w, h = float(x), float(y), float(w), float(h)
+        if score is not None and float(score) < 0.90:
+            return False
+    except (TypeError, ValueError):
+        return False
+    cy = y + h / 2
+    return (OCR_MAX_HEIGHT < h <= OCR_MAX_CAPTION_HEIGHT
+            and w <= 0.86 and w * h <= OCR_MAX_CAPTION_AREA
+            and w / max(h, 1e-9) >= 3.0
+            and (cy <= 0.22 or cy >= 0.58))
 
 
 def _meaningful_ocr_text(text):
@@ -2810,7 +2840,10 @@ def _sanitize_ocr_box(box, score=None, text=None, sensitivity=50, pad=True):
     # into acceptance: its original size is the evidence it is not one line.
     if w < OCR_MIN_WIDTH or h < OCR_MIN_HEIGHT:
         return None
-    if w > OCR_MAX_WIDTH or h > OCR_MAX_HEIGHT or w * h > OCR_MAX_AREA:
+    tall_caption = _is_tall_caption_box(x, y, w, h, score=score)
+    max_height = OCR_MAX_CAPTION_HEIGHT if tall_caption else OCR_MAX_HEIGHT
+    max_area = OCR_MAX_CAPTION_AREA if tall_caption else OCR_MAX_AREA
+    if w > OCR_MAX_WIDTH or h > max_height or w * h > max_area:
         return None
     if w / h < 0.8 or w / h > 45:
         return None
@@ -2832,7 +2865,7 @@ def _sanitize_ocr_box(box, score=None, text=None, sensitivity=50, pad=True):
     if pad:
         x = max(0.0, x - 0.004); y = max(0.0, y - 0.003)
         w = min(OCR_MAX_WIDTH, 1.0 - x, w + 0.008)
-        h = min(OCR_MAX_HEIGHT, 1.0 - y, h + 0.006)
+        h = min(max_height, 1.0 - y, h + 0.006)
     intervals = _box_intervals(box) if len(box) > 6 else _coalesce_intervals([(t0, t1)])
     if not intervals:
         intervals = ((max(0.0, t0), max(0.0, t1)),)
@@ -2908,7 +2941,10 @@ def _can_merge_ocr_boxes(a, b):
     if horizontal_gap > max(0.07, 2.4 * min(a[5], b[5])):
         return False
     union = _box_union(a, b)
-    if union[4] > OCR_MAX_WIDTH or union[5] > OCR_MAX_HEIGHT or union[4] * union[5] > OCR_MAX_AREA:
+    tall_caption = _is_tall_caption_box(union[2], union[3], union[4], union[5])
+    max_height = OCR_MAX_CAPTION_HEIGHT if tall_caption else OCR_MAX_HEIGHT
+    max_area = OCR_MAX_CAPTION_AREA if tall_caption else OCR_MAX_AREA
+    if union[4] > OCR_MAX_WIDTH or union[5] > max_height or union[4] * union[5] > max_area:
         return False
     return union[4] * union[5] <= 2.2 * (a[4] * a[5] + b[4] * b[5]) + 0.006
 
@@ -2934,8 +2970,10 @@ def _expand_ocr_line_box(box, padding=100):
     # Quality guard: padding must never recreate a face/torso band.
     if x1 - x0 > 0.995:
         excess = (x1 - x0 - 0.995) / 2; x0 += excess; x1 -= excess
-    if y1 - y0 > 0.13:
-        excess = (y1 - y0 - 0.13) / 2; y0 += excess; y1 -= excess
+    # A tall caption must not be truncated back below its glyph height.
+    max_expanded_h = max(0.13, min(0.19, h * 1.18))
+    if y1 - y0 > max_expanded_h:
+        excess = (y1 - y0 - max_expanded_h) / 2; y0 += excess; y1 -= excess
     out[2:6] = [x0, y0, x1 - x0, y1 - y0]
     return tuple(out)
 
@@ -3330,8 +3368,12 @@ def _cluster_ocr_detections(raw, interval, duration, max_boxes=None,
             y0 = quantile([d[3] for d in sub_items], 0.05)
             y1 = quantile([d[3] + d[5] for d in sub_items], 0.95)
             geometry = [x0, y0, x1 - x0, y1 - y0]
-            if geometry[3] > 0.085 and not ((len(distinct_times) >= 3 and max_score >= 0.82)
-                                            or max_score >= 0.92):
+            tall_caption = _is_tall_caption_box(
+                geometry[0], geometry[1], geometry[2], geometry[3],
+                score=max_score)
+            if geometry[3] > 0.085 and not tall_caption and not (
+                    (len(distinct_times) >= 3 and max_score >= 0.82)
+                    or max_score >= 0.92):
                 continue
             # Never persist across a scene cut or a detection gap: a box
             # only lives where this exact line was actually seen.
@@ -4875,8 +4917,10 @@ def _serialize_ocr_boxes(boxes):
 def _validate_ocr_scan_boxes(boxes):
     """Validation: no broad band, capped simultaneous blur area."""
     boxes = list(boxes or [])
-    broad = [b for b in boxes if b[4] > OCR_MAX_WIDTH or b[5] > 0.13
-             or b[4] * b[5] > OCR_MAX_AREA]
+    broad = [b for b in boxes if b[4] > OCR_MAX_WIDTH
+             or (b[5] > 0.13 and not _is_tall_caption_box(b[2], b[3], b[4], b[5]))
+             or (b[4] * b[5] > OCR_MAX_AREA
+                 and not _is_tall_caption_box(b[2], b[3], b[4], b[5]))]
     quality = ocr_cover_quality(boxes)
     return {'ok': not broad and quality['max_area'] <= OCR_MAX_SIMULTANEOUS_AREA + 1e-9,
             'box_count': len(boxes), 'broad_boxes': len(broad),
@@ -5569,6 +5613,19 @@ def run_unit_checks():
     # rejected; only the actual subtitle line survives.
     screenshot=[(0,74,0,0,1,.65),(0,74,.22,.70,.56,.09),(0,74,.18,.82,.64,.055)]
     assert len(_merge_ocr_boxes(screenshot))==2 and max(b[5] for b in _merge_ocr_boxes(screenshot)) <= .09
+    # Build #52 packaged sample: RapidOCR raw box is 465x30 on 960x240
+    # (h=12.5%); the old flat 11% cap discarded a correctly detected line.
+    _tall = _sanitize_ocr_box((0,1,92/960,142/240,465/960,30/240),
+                              score=OCR_DET_ONLY_SCORE, sensitivity=50)
+    assert _tall is not None and _tall[5] > OCR_MAX_HEIGHT, _tall
+    assert len(_merge_ocr_boxes([(0,1,92/960,142/240,465/960,30/240)])) == 1
+    assert _expand_ocr_line_box(_tall)[5] >= _tall[5]
+    # The exception is caption-only: tall mid-frame / near-full-width /
+    # low-evidence bands are still rejected.
+    assert _sanitize_ocr_box((0,1,.25,.42,.50,.125), score=.91) is None
+    assert _sanitize_ocr_box((0,1,.05,.72,.90,.125), score=.91) is None
+    assert _sanitize_ocr_box((0,1,92/960,142/240,465/960,30/240),
+                             score=.80) is None
     assert _sanitize_ocr_box((0,1,.2,.2,.5,.4)) is None
     assert _sanitize_ocr_box((0,1,.1,.8,.8,.05),score=.60,text='phụ đề gốc',sensitivity=70) is None
     assert _sanitize_ocr_box((0,1,.1,.8,.8,.05),score=.95,text='!!!',sensitivity=70) is None

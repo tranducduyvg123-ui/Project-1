@@ -44,6 +44,10 @@ assert 'nvidia-cuda-runtime-cu12==12.4.127' in _req
 assert not any(l.startswith(('nvidia-cublas','nvidia-cudnn')) for l in _req.splitlines()), 'cuBLAS/cuDNN must download on first GPU use, not bundle (artifact 579MB->2.05GB)'
 assert 'cudart64_12.dll' in spec and '_ensure_cuda_dlls' in _pipe and '_cuda_wheel_member' in _pipe
 assert "'torch'" in spec and '_slim' in spec, 'spec slimming/torch exclusion lost'
+# Build #52: RapidOCR bundle completeness + tall-caption geometry guard.
+for needle in ('missing RapidOCR bundle files','rapidocr_onnxruntime/config.yaml','ch_pp-ocrv4_det_infer.onnx'):
+    assert needle in spec, f'RapidOCR bundle guard lost: {needle}'
+assert 'OCR_MAX_CAPTION_HEIGHT' in _pipe and '_is_tall_caption_box' in _pipe, 'tall caption OCR guard lost'
 for needle in ('function isTechnicalLog','Chi tiết kỹ thuật · lệnh FFmpeg','splitLogs(run.log).normal.slice(-3)','topup-title'):
     assert needle in js, f'queue log polish lost: {needle}'
 for needle in ('.logpanel{max-height:132px','.techlog{max-height:104px','.dash{grid-template-columns:repeat(4','.job{padding:10px 12px'):

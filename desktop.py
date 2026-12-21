@@ -148,11 +148,34 @@ def selftest():
                     cv2.LINE_AA)
         frame = d / 'ocr.png'
         Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)).save(frame)
+        # Prove the PyInstaller bundle really carries RapidOCR's config and
+        # ONNX models; collect_all + slimming must not drop them silently.
+        import importlib.util as _ilu
+        _spec = _ilu.find_spec('rapidocr_onnxruntime')
+        _roots = [Path(p) for p in
+                  (getattr(_spec, 'submodule_search_locations', None) or [])]
+        _required = ('config.yaml', 'models/ch_PP-OCRv4_det_infer.onnx',
+                     'models/ch_PP-OCRv4_rec_infer.onnx',
+                     'models/ch_ppocr_mobile_v2.0_cls_infer.onnx')
+        _missing = [rel for rel in _required
+                    if not any((root / rel).is_file()
+                               and (root / rel).stat().st_size > 0
+                               for root in _roots)]
+        if _missing:
+            raise AssertionError(
+                'Thiếu file RapidOCR đóng gói: ' + ', '.join(_missing))
         engine = P._make_ocr_engine(0)
+        raw, _elapse = P._ocr_engine_call(engine, str(frame))
+        if not raw:
+            raise AssertionError(
+                'RapidOCR detector thô không dò được chữ mẫu đóng gói '
+                '(model/config/threshold)')
         dets = P._rapidocr_detect_frame(engine, frame, sensitivity=50,
                                         t0=0, t1=1)
         if not dets:
-            raise AssertionError('RapidOCR không dò được chữ mẫu đóng gói')
+            raise AssertionError(
+                'RapidOCR dò được chữ mẫu nhưng bộ lọc hình học loại hết: '
+                f'raw={raw!r}')
         roi = img[120:205, 60:900]
         mask = P._text_glyph_mask(cv2, np, roi)
         if mask is None:
