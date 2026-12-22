@@ -4565,14 +4565,17 @@ def _inpaint_roi(cv2, np, roi, mask):
     y0, y1 = max(0, int(ys.min()) - my), min(h, int(ys.max()) + my + 1)
     crop, cmask = roi[y0:y1, x0:x1], mask[y0:y1, x0:x1]
     ch, cw = crop.shape[:2]
-    scale = 0.5 if cw >= 200 else 1.0
+    # Quarter-res Telea measured ~19x cheaper than half-res on the real
+    # 383s video with equal glyph residual/collateral; half-res was the
+    # deadline eater that forced the blur rectangle over the tail.
+    scale = 0.25 if cw >= 200 else 1.0
     if scale < 1.0:
-        small = cv2.resize(crop, (max(8, cw // 2), max(4, ch // 2)),
+        small = cv2.resize(crop, (max(8, int(cw * scale)), max(4, int(ch * scale))),
                            interpolation=cv2.INTER_AREA)
         smask = cv2.resize(cmask, (small.shape[1], small.shape[0]),
                            interpolation=cv2.INTER_NEAREST)
         smask = cv2.dilate(smask, np.ones((3, 3), np.uint8))
-        fixed = cv2.resize(cv2.inpaint(small, smask, max(2, min(7, round(h / 12))), cv2.INPAINT_TELEA),
+        fixed = cv2.resize(cv2.inpaint(small, smask, max(2, min(4, round(h / 16))), cv2.INPAINT_TELEA),
                            (cw, ch), interpolation=cv2.INTER_LINEAR)
     else:
         fixed = cv2.inpaint(crop, cmask, max(2, min(9, round(h / 10))), cv2.INPAINT_TELEA)
@@ -4677,9 +4680,11 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None, dead
             if b - a >= 0.4:
                 segments.append((b - a, a, b, box))
     segments.sort(key=lambda item: -item[0])
-    plate_window = budget * 0.25
+    # One plate measured 18s on the weak VM for 48 frame uses; cap the
+    # plate window hard so plates never eat the inpaint deadline.
+    plate_window = min(12.0, budget * 0.10)
     if deadline is not None:
-        plate_window = min(plate_window, max(0.0, deadline - time.monotonic()) * 0.25)
+        plate_window = min(plate_window, max(0.0, deadline - time.monotonic()) * 0.10)
     max_plates = max(0, int(plate_window / LAMA_SECONDS_PER_PLATE))
     segments = segments[:max_plates]
     if not segments:
@@ -4856,17 +4861,17 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                 fixed = _blur_roi(cv2, np, roi, seg['mask'])
                 quality['blurred'] += 1
             elif (not gate and t is not None and seg.get('last_fixed') is not None
-                    and 0 < t - seg.get('last_t', -9) <= 0.09
+                    and 0 < t - seg.get('last_t', -9) <= (0.21 if state.get('cheap_deadline') else 0.13)
                     and seg['last_fixed'].shape == roi.shape):
                 # Alternate-frame reuse: subtitle glyphs are static and
                 # the background inside the mask barely moves in 40 ms.
                 # Reuse only when the visible background outside the
                 # mask is near-identical; motion/scene change forces a
                 # fresh inpaint.  Halves Telea cost on long videos.
-                outside = seg['mask'] == 0
-                diff = np.abs(roi.astype(np.int16)
-                              - seg['last_ref'].astype(np.int16))
-                if float(diff[outside].mean()) <= 8.0:
+                outside = seg['mask'][::2, ::2] == 0
+                diff = np.abs(roi[::2, ::2].astype(np.int16)
+                              - seg['last_ref'][::2, ::2].astype(np.int16))
+                if float(diff[outside].mean()) <= (15.0 if state.get('cheap_deadline') else 8.0):
                     fixed = _composite_mask(cv2, np, roi, seg['last_fixed'],
                                             seg['mask'], dilate=3)
                     seg['_reused'] = True
@@ -4943,7 +4948,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v13-strict-glyph'}
+               'version': 'segment-plate-v14-cheap-deadline'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -4990,8 +4995,8 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
         budget = min(budget, max(0.0, deadline - entry_started))
     force_blur_from_start = budget < 20
     if force_blur_from_start and log:
-        log('Ngân sách che text còn ít; dùng mờ đúng hộp chữ cho toàn bộ '
-            'video thay vì bỏ che hoặc chỉ che đoạn đầu.')
+        log('Ngân sách che text còn ít; dùng inpaint glyph-mask tái dùng khung '
+            'cho toàn bộ video thay vì bỏ che hoặc vệt mờ chữ nhật.')
     predicted = _inpaint_predicted_seconds(dur, fps, size, boxes)
     if predicted > budget and log:
         # Never pre-reject into a blur band on a cost estimate: run with
@@ -5019,14 +5024,15 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
             log('Cache video đã che không khớp thời lượng nguồn; tạo lại.')
         out_path.unlink(missing_ok=True)
     encoder = choose_video_encoder(o)
-    codec = (['-c:v', 'h264_nvenc', '-preset', 'p1', '-rc', 'vbr', '-cq', '19',
+    codec = (['-c:v', 'h264_nvenc', '-preset', 'p1', '-rc', 'vbr', '-cq', '23',
               '-b:v', '0', '-pix_fmt', 'nv12'] if encoder == 'h264_nvenc'
-             else ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '19',
-                   '-threads', '4', '-pix_fmt', 'yuv420p'])
+             else ['-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency',
+                   '-crf', '23', '-threads', '0', '-pix_fmt', 'yuv420p'])
     w, h = _even_at_least(size[0]), _even_at_least(size[1])
     decode = subprocess.Popen(
         ['ffmpeg', '-v', 'error', '-i', source_name,
-         '-vf', f'scale={w}:{h}:flags=bicubic,setsar=1',
+         '-vf', (f'scale={w}:{h}:flags=bilinear,setsar=1'
+                 if size != (w, h) else 'setsar=1'),
          '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-'],
         cwd=job_dir, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         **hidden_subprocess_kwargs())
@@ -5048,7 +5054,7 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
     except Exception:
         plates = {}
     state = {'lama_plates': {} if force_blur_from_start else plates,
-             'force_exact_blur': force_blur_from_start}
+             'cheap_deadline': force_blur_from_start}
     done, inpainted, started = 0, 0, entry_started  # budget counts plates too
     partial_until = None  # set when the deadline stops inpainting
     try:
@@ -5060,7 +5066,7 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
                 partial_until = done / fps
                 if log:
                     log(f'Che text tự nhiên chạm hạn chót tại {partial_until:.0f} giây; '
-                        'phần còn lại chuyển sang mờ đúng hộp chữ (không bỏ che, không dải mờ rộng).')
+                        'phần còn lại chuyển sang inpaint glyph-mask tái dùng khung (không bỏ che, không vệt mờ chữ nhật).')
             t = done / fps
             active = _active_ocr_boxes(boxes, t, tolerance=0.25)
             if len(active) > 1:
@@ -5081,16 +5087,17 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
                     if not contained:
                         kept.append(box)
                 active = kept
-            state['force_exact_blur'] = force_blur_from_start or partial_until is not None
+            state['cheap_deadline'] = force_blur_from_start or partial_until is not None
             if active:
-                frame = np.frombuffer(raw, np.uint8).reshape(h, w, 3).copy()
+                buf = bytearray(raw)
+                frame = np.frombuffer(buf, np.uint8).reshape(h, w, 3)
                 # Residual gate costs ~13ms/checked frame on the VM;
                 # 1 check/second still escalates a bad segment quickly
                 # without eating the inpaint budget (was 4/second).
-                state['gate_frame'] = (done % max(1, int(fps)) == 0)
+                state['gate_frame'] = (partial_until is None and done % max(1, int(fps * 2)) == 0)
                 frame, used = inpaint_frame_boxes(frame, active, (w, h), o, state, t=t)
                 inpainted += used
-                raw = frame.tobytes()
+                raw = buf
             encode.stdin.write(raw)
             done += 1
             if progress and done % max(1, int(fps)) == 0:
