@@ -843,8 +843,16 @@ def _split_word_segment(words, seg_start, seg_end):
         if next_start is not None and next_start > end:
             # Hold briefly into a pause, never through the next turn/scene.
             end += min(0.25, (next_start - end) / 2)
+        text = _join_tokens([w['word'] for w in cur])
+        # Whisper can stretch one word over a music/montage span
+        # (real 383s video: '我今天' timed 120.5-146.1s), leaving the
+        # subtitle stuck and the voice slot 25s long. Cap the window
+        # by readable length, never beyond SEG_MAX_SECONDS.
+        readable = max(0.8, min(SEG_MAX_SECONDS, _text_units(text) / 9.0))
+        if end - start > SEG_MAX_SECONDS:
+            end = start + readable
         chunks.append({'start': start, 'end': max(end, start + 0.3),
-                       'text': _join_tokens([w['word'] for w in cur])})
+                       'text': text})
         cur.clear()
     for i, word in enumerate(words):
         if cur:
@@ -5020,7 +5028,11 @@ def _ocr_sample_interval(duration_seconds):
     if dur <= 300:
         return 0.8
     if dur <= 900:
-        return 1.0
+        # 383s real video: 1.0s base + change frames = 550 samples,
+        # far beyond the 115s detect deadline at ~0.6s/frame full-frame.
+        # 1.25s base + capped change frames fits and cluster padding
+        # (gap bridge 1.8x interval) still covers line durations.
+        return 1.25
     return min(1.25, max(1.0, dur / 720.0))
 
 
@@ -5127,7 +5139,7 @@ def _select_ocr_sample_frames(frames, probe_interval, base_interval, duration, m
         positive = sorted(d for d in diffs if d > 0)
         median = positive[len(positive) // 2] if positive else 0.0
         threshold = max(1.2, median * 2.5)
-        cap = max_frames or int(float(duration or total * probe_interval) / 0.65) + 16
+        cap = max_frames or int(float(duration or total * probe_interval) / 0.9) + 16
         candidates = sorted((i for i in range(1, total)
                              if diffs[i] >= threshold),
                             key=lambda i: -diffs[i])
@@ -5291,7 +5303,10 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
         try:
             dets = _rapidocr_detect_frame(
                 engines[0], frames[i], sensitivity=o['cover_sensitivity'],
-                t0=t0, t1=min(dur, t0 + max(0.9, interval)))
+                t0=t0, t1=min(dur, t0 + max(0.9, interval)),
+                # Zone passes cost 1.5-5s/frame; on long videos the
+                # probe alone ate ~30s of the detect deadline.
+                zones=() if total > 200 else ('top', 'bottom'))
         except OcrScanTimeout:
             raise
         except Exception:
@@ -5323,7 +5338,15 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
             remaining = deadline - time.monotonic()
             # Cover every frame full-frame rather than zone passes on
             # early frames and nothing at the end.
-            if remaining < max(5.0, (total - len(raw_by_index)) * 0.30):
+            # Measured on a real 383s video (2026-12-22): full-frame
+            # det ~0.6s, each upscaled zone pass +1.5-5s. The old 0.30
+            # factor kept zone passes until the deadline was nearly
+            # gone: 550 samples -> 45 raw detections, 24s covered of
+            # 383s, whole minutes with no cover at all. Project with
+            # the real full-frame cost so zone passes only run when
+            # every remaining frame still fits before the deadline.
+            if remaining < max(5.0, (total - len(raw_by_index)) * 1.1
+                               / max(1, workers)):
                 use_zones = ()
         try:
             return i, _rapidocr_detect_frame(

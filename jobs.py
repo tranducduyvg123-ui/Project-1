@@ -146,7 +146,10 @@ def _stage_budgets(duration_seconds):
         }
     return {'download': 60, 'transcribe': dur * 0.35, 'translate': 60,
             'dub': dur * 0.5, 'render': dur * 0.7,
-            'ocr_background': dur * 0.5, 'total': dur * 1.5}
+            # Real 383s video: 0.5x gave a 105s detect deadline for
+            # 416 samples; coverage was 48s of 383s. OCR overlaps
+            # ASR/translation/TTS, so give it 0.9x before truncating.
+            'ocr_background': dur * 0.9, 'total': dur * 1.5}
 
 
 def _source_fingerprint(path):

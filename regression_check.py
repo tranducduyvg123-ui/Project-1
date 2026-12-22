@@ -674,8 +674,8 @@ def check_performance_pipeline_regressions():
     assert P._ocr_sample_interval(30) == 0.8
     assert P._ocr_sample_interval(74) == 0.8
     assert P._ocr_sample_interval(300) == 0.8
-    assert P._ocr_sample_interval(406) == 1.0
-    assert P._ocr_sample_interval(646) == 1.0
+    assert P._ocr_sample_interval(406) == 1.25
+    assert P._ocr_sample_interval(646) == 1.25
     # Bilingual capacity: Chinese+English lines every ~2s on a 646s video
     # need >512 tracked boxes; the old cap dropped short lines.
     assert P._ocr_max_boxes(646) >= 700
