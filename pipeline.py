@@ -4643,25 +4643,75 @@ def _boundary_score(cv2, np, roi, mask):
                         roi[inner].astype(np.int16).mean(0)).mean())
 
 
-def _fragment_cleanup(cv2, np, roi):
-    """Remove small bright outline fragments left after glyph inpaint.
+def _fragment_cleanup(cv2, np, roi, zone=None):
+    """Remove small outline fragments left after glyph inpaint.
 
     Dense CJK lines (370s frame) left tiny white outline shards the
     strict glyph seed missed; dilating the whole mask turned the line
-    into a thick band.  Only small bright components are re-inpainted.
+    into a thick band.  Only small components are re-inpainted, and
+    when the segment mask is known (``zone``) only inside its dilation:
+    bright clothing texture elsewhere in the ROI is background,
+    not a glyph shard, and erasing it was collateral smear.  (Dark
+    shards were tried and removed: same final residual, slower.)
     """
-    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    # Crop to the zone bbox: full-ROI component labelling with a 15px
+    # zone dilation measured 5.7ms/frame (46s over a long video).
+    ox = oy = 0
+    work, work_zone = roi, zone
+    if isinstance(zone, tuple):  # cached (allowed, bbox) from the segment
+        allowed_full, (ox, oy, x1, y1) = zone
+        work = roi[oy:y1, ox:x1]
+        work_zone = allowed_full[oy:y1, ox:x1]
+    elif zone is not None:
+        ys, xs = np.where(zone > 0)
+        if len(xs) == 0:
+            return roi
+        ox, oy = max(0, int(xs.min()) - 10), max(0, int(ys.min()) - 10)
+        x1 = min(roi.shape[1], int(xs.max()) + 11)
+        y1 = min(roi.shape[0], int(ys.max()) + 11)
+        work, work_zone = roi[oy:y1, ox:x1], zone[oy:y1, ox:x1]
+    gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
     seed = cv2.inRange(gray, 200, 255)
     count, labels, stats, _cent = cv2.connectedComponentsWithStats(seed, 8)
-    mask = np.zeros(seed.shape, np.uint8)
-    for i in range(1, count):
-        _x, _y, w, h, area = stats[i]
-        if area <= 80 and w <= 24 and h <= 16:
-            mask[labels == i] = 255
+    keep = np.zeros(count, bool)
+    if count > 1:
+        s = stats[1:]
+        keep[1:] = (s[:, cv2.CC_STAT_AREA] <= 80) & \
+            (s[:, cv2.CC_STAT_WIDTH] <= 24) & (s[:, cv2.CC_STAT_HEIGHT] <= 16)
+    mask = np.where(keep[labels], 255, 0).astype(np.uint8)
+    if work_zone is not None:
+        # Tuple zone arrives pre-dilated; raw mask zone dilates here.
+        allowed = work_zone if isinstance(zone, tuple) else \
+            cv2.dilate(work_zone, np.ones((15, 15), np.uint8))
+        mask = cv2.bitwise_and(mask, allowed)
     if int((mask > 0).sum()) <= 20:
         return roi
     mask = cv2.dilate(mask, np.ones((5, 5), np.uint8))
-    return _inpaint_roi(cv2, np, roi, mask)
+    fixed = _inpaint_roi(cv2, np, work, mask)
+    if ox or oy or work.shape != roi.shape:
+        out = roi.copy()
+        out[oy:oy + work.shape[0], ox:ox + work.shape[1]] = fixed
+        return out
+    return fixed
+
+
+def _frag_zone(cv2, np, seg):
+    """Cached (dilated zone, bbox) for a segment's fragment cleanup."""
+    if not seg or seg.get('mask') is None:
+        return None
+    cached = seg.get('_frag_zone')
+    if cached is not None and cached[2] is seg['mask']:
+        return cached[:2]
+    mask = seg['mask']
+    ys, xs = np.where(mask > 0)
+    if len(xs) == 0:
+        return None
+    bbox = (max(0, int(xs.min()) - 10), max(0, int(ys.min()) - 10),
+            min(mask.shape[1], int(xs.max()) + 11),
+            min(mask.shape[0], int(ys.max()) + 11))
+    allowed = cv2.dilate(mask, np.ones((15, 15), np.uint8))
+    seg['_frag_zone'] = (allowed, bbox, mask)
+    return allowed, bbox
 
 
 def _blur_roi(cv2, np, roi, mask=None):
@@ -4822,6 +4872,8 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             used += 1
             continue
         fixed = None
+        seg = None
+        frag_zone = None
         for plate in plates.get(_plate_key(box), []):
             if t is not None and not (plate['a'] - 0.3 <= t <= plate['b'] + 0.3):
                 continue
@@ -4833,6 +4885,7 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                 if float(diff[outside].mean()) <= 20.0:
                     fixed = _composite_mask(cv2, np, roi, plate['clean'],
                                             plate['mask'], dilate=5)
+                    frag_zone = plate['mask']
                     quality['lama'] += 1
             break
         if fixed is not None and gate:
@@ -4875,8 +4928,17 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     quality['mask_coverage_total'] += float(np.mean(mask > 0))
                     quality['mask_count'] += 1
                 if mask is None:
-                    seg = {'rect': (x0, y0, x1, y1), 'mask': None,
-                           'strategy': 'band'}
+                    # Glyph mask rejected (too dense / no seed) must not
+                    # drop straight to a blur band: the filled glyph
+                    # boxes have a far higher coverage cap and inpaint
+                    # reconstructs background instead of smearing it.
+                    fill = _text_glyph_mask(cv2, np, roi, fill_boxes=True)
+                    if fill is not None:
+                        seg = {'rect': (x0, y0, x1, y1), 'mask': fill,
+                               'strategy': 'fill'}
+                    else:
+                        seg = {'rect': (x0, y0, x1, y1), 'mask': None,
+                               'strategy': 'band'}
                 elif _inpaint_backend_policy(
                         float(np.mean(mask > 0)), roi.shape,
                         lama_available=bool(plates)) in ('lama_plate', 'telea_fill'):
@@ -4916,26 +4978,34 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     quality['telea_fill' if seg['strategy'] == 'fill'
                             else 'telea_glyph'] += 1
                 else:
-                    fixed = (_edge_fill_roi(cv2, np, roi, seg['mask']) if seg['strategy'] == 'edge' else _inpaint_roi(cv2, np, roi, seg['mask']))
+                    fixed = (_edge_fill_roi(cv2, np, roi, seg['mask']) if seg['strategy'] == 'edge' else _inpaint_roi_ns(cv2, np, roi, seg['mask']) if seg['strategy'] == 'ns' else _inpaint_roi(cv2, np, roi, seg['mask']))
                     quality['telea_fill' if seg['strategy'] == 'fill'
                             else 'telea_glyph'] += 1
             else:
-                fixed = (_edge_fill_roi(cv2, np, roi, seg['mask']) if seg['strategy'] == 'edge' else _inpaint_roi(cv2, np, roi, seg['mask']))
+                fixed = (_edge_fill_roi(cv2, np, roi, seg['mask']) if seg['strategy'] == 'edge' else _inpaint_roi_ns(cv2, np, roi, seg['mask']) if seg['strategy'] == 'ns' else _inpaint_roi(cv2, np, roi, seg['mask']))
                 quality['telea_fill' if seg['strategy'] == 'fill'
                         else 'telea_glyph'] += 1
             if gate:
                 quality['checked'] += 1
                 before = _glyph_residual(cv2, np, roi)
+                # Judge the frame that actually ships: fragment cleanup
+                # runs after this gate, and escalation below redoes the
+                # same frame.  Counting the pre-escalation residual as
+                # failed understated real cover (82.7% reported vs
+                # 91.6% final-residual on Luis's 383s video).
+                fixed = _fragment_cleanup(cv2, np, fixed, _frag_zone(cv2, np, seg))
                 after = _glyph_residual(cv2, np, fixed)
-                if after > 0.012 and after > 0.25 * max(before, 1e-9):
-                    quality['failed'] += 1
+                attempts = 0
+                while (after > 0.012 and after > 0.25 * max(before, 1e-9)
+                       and attempts < 2):
+                    attempts += 1
                     if seg['strategy'] == 'glyph':
-                        # Escalate this segment only, from the next frame.
                         fill = _text_glyph_mask(cv2, np, roi, fill_boxes=True)
-                        if fill is not None:
-                            seg['mask'], seg['strategy'] = fill, 'fill'
-                            fixed = _inpaint_roi(cv2, np, roi, fill)
-                            quality['telea_fill'] += 1
+                        if fill is None:
+                            break
+                        seg['mask'], seg['strategy'] = fill, 'fill'
+                        cand = _inpaint_roi(cv2, np, roi, fill)
+                        quality['telea_fill'] += 1
                     elif seg['strategy'] == 'fill':
                         # Never escalate a masked segment to a blur
                         # rectangle (370s band): edge-fill preserves
@@ -4945,13 +5015,30 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                         if glyph is not None:
                             seg['mask'] = glyph
                         seg['strategy'] = 'edge'
-                        fixed = _edge_fill_roi(cv2, np, roi, seg['mask'])
+                        cand = _edge_fill_roi(cv2, np, roi, seg['mask'])
                         quality['telea_glyph'] += 1
+                    elif seg['strategy'] == 'edge' and seg.get('mask') is not None:
+                        # Last candidate: Navier-Stokes on the fill mask
+                        # reconstructs structured backgrounds edge-fill
+                        # streaks; keep whichever residual is lower.
+                        seg['strategy'] = 'ns_done'  # gate-frame only; NS per frame is too slow
+                        cand = _inpaint_roi_ns(cv2, np, roi, seg['mask'])
+                        quality['telea_glyph'] += 1
+                    else:
+                        break
+                    cand = _fragment_cleanup(cv2, np, cand, _frag_zone(cv2, np, seg))
+                    cand_after = _glyph_residual(cv2, np, cand)
+                    if cand_after < after:
+                        fixed, after = cand, cand_after
+                if after > 0.012 and after > 0.25 * max(before, 1e-9):
+                    quality['failed'] += 1
             if t is not None and seg.get('mask') is not None \
                     and not seg.pop('_reused', False):
                 seg['last_fixed'], seg['last_ref'], seg['last_t'] = \
                     fixed.copy(), roi.copy(), t
-        frame[y0:y1, x0:x1] = _fragment_cleanup(cv2, np, fixed)
+        if seg is not None and seg.get('mask') is not None:
+            frag_zone = _frag_zone(cv2, np, seg)
+        frame[y0:y1, x0:x1] = _fragment_cleanup(cv2, np, fixed, frag_zone)
         used += 1
     return frame, used
 
@@ -4993,7 +5080,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v18-fragment-cleanup'}
+               'version': 'segment-plate-v19-gate-retry'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
