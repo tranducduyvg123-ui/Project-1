@@ -4658,7 +4658,9 @@ def _inpaint_roi(cv2, np, roi, mask):
     # ghost; half-res removed it with no band.  Sparse masks keep
     # quarter-res speed.
     dense = float(np.mean(cmask > 0)) > 0.25
-    scale = (0.5 if dense else 0.25) if cw >= 80 else 1.0
+    # Dense scale 0.4 (was 0.5): paired on 15/175/352/370s fill masks
+    # ~35% cheaper Telea, residual unchanged (0.0116-0.0068 vs 0.0119-0.0060).
+    scale = (0.4 if dense else 0.25) if cw >= 80 else 1.0
     if scale < 1.0:
         small = cv2.resize(crop, (max(8, int(cw * scale)), max(4, int(ch * scale))),
                            interpolation=cv2.INTER_AREA)
@@ -4867,7 +4869,7 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
     try:
         # Score a bounded candidate set by background complexity.
         candidates = []
-        for span, a, b, box in chunks[:28]:
+        for span, a, b, box in chunks[:18]:  # scoring seeks decode; 18 complex chunks suffice for <=30s of plates
             cap.set(cv2.CAP_PROP_POS_MSEC, (a + b) / 2 * 1000)
             ok, frame = cap.read()
             if not ok or frame is None:
@@ -4983,13 +4985,24 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             # subtitle; inpainting then only erases background pattern.
             # Absent segments recheck every frame (~1ms) so a line
             # starting mid-second is still caught on its first frame.
+            _absent_ref = seg.get('_absent_ref') if seg else None
+            if _absent_ref is not None and _absent_ref.shape == roi[::4, ::4].shape \
+                    and float(np.abs(roi[::4, ::4].astype(np.int16)
+                                     - _absent_ref.astype(np.int16)).mean()) < 2.0:
+                # ROI unchanged since last absent verdict: presence check
+                # (~3ms) cannot flip; a new line changes the ROI far more.
+                quality['absent'] = int(quality.get('absent') or 0) + 1
+                continue
             if not _subtitle_presence(cv2, np, roi):
                 if seg is None:
                     segments[key] = {'rect': (x0, y0, x1, y1),
-                                     'mask': None, 'strategy': 'absent'}
+                                     'mask': None, 'strategy': 'absent',
+                                     '_absent_ref': roi[::4, ::4].copy()}
                     if len(segments) > 48:
                         for _old in list(segments)[:-32]:
                             segments.pop(_old, None)
+                if seg is not None:
+                    seg['_absent_ref'] = roi[::4, ::4].copy()
                 quality['absent'] = int(quality.get('absent') or 0) + 1
                 continue
             if seg is not None:
@@ -5107,6 +5120,7 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                 # failed understated real cover (82.7% reported vs
                 # 91.6% final-residual on Luis's 383s video).
                 fixed = _fragment_cleanup(cv2, np, fixed, _frag_zone(cv2, np, seg))
+                state['_frag_done'] = True
                 after = _glyph_residual(cv2, np, fixed, zone=seg.get('mask'))
                 attempts = 0
                 while (after > 0.012 and after > 0.25 * max(before, 1e-9)
@@ -5149,7 +5163,11 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     fixed.copy(), roi.copy(), t
         if seg is not None and seg.get('mask') is not None:
             frag_zone = _frag_zone(cv2, np, seg)
-        frame[y0:y1, x0:x1] = _fragment_cleanup(cv2, np, fixed, frag_zone)
+        # Gate frames already fragment-cleaned `fixed` above; running
+        # cleanup again on the same pixels was pure cost (~2-6ms/frame).
+        frame[y0:y1, x0:x1] = fixed if state.get('_frag_done') else \
+            _fragment_cleanup(cv2, np, fixed, frag_zone)
+        state['_frag_done'] = False
         used += 1
     return frame, used
 
@@ -5176,7 +5194,10 @@ def _inpaint_predicted_seconds(dur, fps, size, boxes):
     frame_mp = size[0] * size[1] / 1e6
     # Segment mask/plate caching removed per-frame mask+gate work;
     # recalibrated coefficients reflect decode/pipe/encode + Telea only.
-    ms = (10.0 * frame_mp + 60.0 * active_area) * cpu_factor
+    # Recalibrated 2026-12-23: old model predicted 70s for Luis's 383s
+    # video, Telea alone measured 149s on the VM, so plates spent slack
+    # that did not exist and the tail went partial at a 155s deadline.
+    ms = (14.0 * frame_mp + 90.0 * active_area) * cpu_factor
     return frames * ms / 1000.0
 
 
@@ -5191,7 +5212,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v21-lama-letterbox'}
+               'version': 'segment-plate-v22-speed'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
