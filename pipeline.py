@@ -4568,7 +4568,7 @@ def _inpaint_roi(cv2, np, roi, mask):
     # Quarter-res Telea measured ~19x cheaper than half-res on the real
     # 383s video with equal glyph residual/collateral; half-res was the
     # deadline eater that forced the blur rectangle over the tail.
-    scale = 0.25 if cw >= 200 else 1.0
+    scale = 0.25 if cw >= 80 else 1.0
     if scale < 1.0:
         small = cv2.resize(crop, (max(8, int(cw * scale)), max(4, int(ch * scale))),
                            interpolation=cv2.INTER_AREA)
