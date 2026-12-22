@@ -4599,9 +4599,22 @@ def _lama_inpaint_roi(session, cv2, np, roi, mask):
     x1, y1 = min(w, x0 + side), min(h, y0 + side)
     crop = roi[y0:y1, x0:x1]
     cmask = mask[y0:y1, x0:x1]
-    image = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB), (512, 512),
-                       interpolation=cv2.INTER_LINEAR)
-    m512 = cv2.resize(cmask, (512, 512), interpolation=cv2.INTER_NEAREST)
+    # Letterbox, never squash: the fixed 512x512 graph distorted wide
+    # subtitle context (brick/paisley/robe frames) and the binary
+    # composite left a rectangular seam.  Aspect-preserving resize +
+    # reflect padding + feathered composite measured visibly cleaner
+    # on Luis's 15s/175s/352s/370s frames at equal residual.
+    ch, cw = crop.shape[:2]
+    scale = 512.0 / max(cw, ch)
+    nw, nh = max(8, round(cw * scale)), max(8, round(ch * scale))
+    ox, oy = (512 - nw) // 2, (512 - nh) // 2
+    image = cv2.copyMakeBorder(
+        cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB), (nw, nh),
+                   interpolation=cv2.INTER_LINEAR),
+        oy, 512 - nh - oy, ox, 512 - nw - ox, cv2.BORDER_REFLECT)
+    m512 = cv2.copyMakeBorder(
+        cv2.resize(cmask, (nw, nh), interpolation=cv2.INTER_NEAREST),
+        oy, 512 - nh - oy, ox, 512 - nw - ox, cv2.BORDER_CONSTANT, value=0)
     feeds = {}
     for inp in session.get_inputs():
         feeds[inp.name] = (m512[None, None].astype(np.float32) / 255.0
@@ -4611,11 +4624,13 @@ def _lama_inpaint_roi(session, cv2, np, roi, mask):
     if out.size and float(out.max()) <= 1.5:  # 0-1 or -1..1 graph output
         out = (out - float(out.min())) / max(1e-6, float(out.max() - out.min())) * 255.0
     filled = cv2.cvtColor(
-        cv2.resize(np.clip(out, 0, 255).astype(np.uint8),
-                   (x1 - x0, y1 - y0), interpolation=cv2.INTER_LINEAR),
+        cv2.resize(np.clip(out[oy:oy + nh, ox:ox + nw], 0, 255).astype(np.uint8),
+                   (cw, ch), interpolation=cv2.INTER_LINEAR),
         cv2.COLOR_RGB2BGR)
     result = roi.copy()
-    result[y0:y1, x0:x1] = _composite_mask(cv2, np, roi[y0:y1, x0:x1], filled, cmask, dilate=5)
+    result[y0:y1, x0:x1] = _alpha_blend_mask(
+        cv2, np, crop, filled,
+        cv2.dilate(cmask, np.ones((5, 5), np.uint8)))
     return result
 
 
@@ -4807,12 +4822,17 @@ def _plate_key(box):
             tuple((round(a, 2), round(b, 2)) for a, b in _box_intervals(box)))
 
 
-def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None, deadline=None):
-    """One LaMa clean plate per tracked segment, within time budget.
+def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
+                       deadline=None, predicted=None):
+    """LaMa clean plates for complex-background chunks, within budget.
 
-    Plates are prioritised by covered duration; segments beyond the
-    plate budget still get per-frame Telea/blur, so total time stays
-    inside the background overlap window.
+    Telea smears exactly where the background is textured (brick,
+    paisley, robe folds); LaMa reconstructs texture but costs seconds
+    per plate, so plates go to the chunks where they matter: intervals
+    split to <=5s (one plate cannot match a 19s merged interval across
+    scenes), scored by duration x background complexity.  The plate
+    window is the budget slack after a conservative inpaint estimate,
+    not a fixed 12s that bought only 1-3 plates per long video.
     """
     session = _lama_session(log=log, allow_download=True)
     if session is None:
@@ -4822,35 +4842,32 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None, dead
         import numpy as np
     except Exception:
         return {}
-    segments = []
+    if predicted:
+        plate_window = max(0.0, min(30.0, budget * 0.30,
+                                    budget - predicted * 1.9))
+    else:
+        plate_window = min(12.0, budget * 0.10)
+    if deadline is not None:
+        plate_window = min(plate_window,
+                           max(0.0, deadline - time.monotonic()) * 0.30)
+    if plate_window < LAMA_SECONDS_PER_PLATE:
+        return {}
+    chunks = []
     for box in boxes:
         for a, b in _box_intervals(box):
-            if b - a >= 0.4:
-                segments.append((b - a, a, b, box))
-    segments.sort(key=lambda item: -item[0])
-    # One plate measured 18s on the weak VM for 48 frame uses; cap the
-    # plate window hard so plates never eat the inpaint deadline.
-    plate_window = min(12.0, budget * 0.10)
-    if deadline is not None:
-        plate_window = min(plate_window, max(0.0, deadline - time.monotonic()) * 0.10)
-    max_plates = max(0, int(plate_window / LAMA_SECONDS_PER_PLATE))
-    segments = segments[:max_plates]
-    if not segments:
-        return {}
+            start = a
+            while b - start >= 0.4:
+                end = min(b, start + 5.0)
+                chunks.append((end - start, start, end, box))
+                start = end
+    chunks.sort(key=lambda item: -item[0])
     cap = cv2.VideoCapture(str(Path(job_dir) / source_name))
     plates = {}
     started = time.monotonic()
     try:
-        per_plate = LAMA_SECONDS_PER_PLATE
-        for _span, a, b, box in segments:
-            # Adaptive: measured plate cost on this machine (CPU contention
-            # with ASR/TTS makes the 1.8s estimate optimistic) decides
-            # whether another plate fits before the hard deadline.
-            if time.monotonic() - started + per_plate > plate_window:
-                break
-            if deadline is not None and time.monotonic() + per_plate > deadline:
-                break
-            plate_started = time.monotonic()
+        # Score a bounded candidate set by background complexity.
+        candidates = []
+        for span, a, b, box in chunks[:28]:
             cap.set(cv2.CAP_PROP_POS_MSEC, (a + b) / 2 * 1000)
             ok, frame = cap.read()
             if not ok or frame is None:
@@ -4859,9 +4876,28 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None, dead
                 frame = cv2.resize(frame, size)
             x0, y0, x1, y1 = _roi_rect(box, size)
             roi = frame[y0:y1, x0:x1]
+            if not _subtitle_presence(cv2, np, roi):
+                continue
             mask = _text_glyph_mask(cv2, np, roi, fill_boxes=True)
             if mask is None:
                 continue
+            gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+            grad = float(cv2.Laplacian(gray, cv2.CV_32F).var()) ** 0.5
+            coverage = float(np.mean(mask > 0))
+            score = span * (0.5 + min(2.0, grad / 25.0) + coverage)
+            candidates.append((score, a, b, box, frame, (x0, y0, x1, y1),
+                               roi, mask))
+        candidates.sort(key=lambda item: -item[0])
+        per_plate = LAMA_SECONDS_PER_PLATE
+        for _score, a, b, box, frame, (x0, y0, x1, y1), roi, mask in candidates:
+            # Adaptive: measured plate cost on this machine (CPU
+            # contention with ASR/TTS) decides whether another plate
+            # fits before the hard deadline.
+            if time.monotonic() - started + per_plate > plate_window:
+                break
+            if deadline is not None and time.monotonic() + per_plate > deadline:
+                break
+            plate_started = time.monotonic()
             try:
                 # True square context crop from the full frame, then crop
                 # the result back to the shared ROI rect plates are keyed by.
@@ -4970,8 +5006,9 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             if outside.sum() >= 50:
                 diff = np.abs(roi.astype(np.int16) - plate['ref'].astype(np.int16))
                 if float(diff[outside].mean()) <= 20.0:
-                    fixed = _composite_mask(cv2, np, roi, plate['clean'],
-                                            plate['mask'], dilate=5)
+                    fixed = _alpha_blend_mask(
+                        cv2, np, roi, plate['clean'],
+                        cv2.dilate(plate['mask'], np.ones((5, 5), np.uint8)))
                     frag_zone = plate['mask']
                     quality['lama'] += 1
             break
@@ -5154,7 +5191,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v20-presence'}
+               'version': 'segment-plate-v21-lama-letterbox'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -5256,7 +5293,7 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
     try:
         plates = {} if force_blur_from_start else _build_lama_plates(
             job_dir, source_name, boxes, (w, h), budget, log=log,
-            deadline=deadline)
+            deadline=deadline, predicted=predicted)
     except Exception:
         plates = {}
     state = {'lama_plates': {} if force_blur_from_start else plates,
