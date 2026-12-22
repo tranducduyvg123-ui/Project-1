@@ -1761,10 +1761,19 @@ def translate(segs, target_code, log, progress=None):
             # Indexes in the payload are local to this batch; parser also
             # repairs 1-based/global numbering.
             parsed = _parse_translation_output(raw, len(batch), first)
+            if set(parsed) == set(indexes):
+                return {i: parsed[i] for i in indexes}
+            # Repair subsets are often renumbered 0..k-1 / 1..k.  That
+            # must be detected BEFORE trusting an accidental intersection
+            # (indexes=[1,5] renumbered to {0,1} previously assigned the
+            # second line's translation to line 1 -- voice/subtitle drift
+            # appearing only in later repaired batches).
+            subset = _parse_translation_output(raw, len(indexes))
+            if len(indexes) < len(batch) and len(subset) == len(indexes):
+                return {indexes[k]: v for k, v in subset.items()
+                        if k < len(indexes)}
             if set(parsed) & set(indexes):
                 return {i: parsed[i] for i in indexes if i in parsed}
-            # Some models renumber a repair subset from 0/1.
-            subset = _parse_translation_output(raw, len(indexes))
             return {indexes[k]: v for k, v in subset.items() if k < len(indexes)}
 
         def issues_for(i):
@@ -1910,8 +1919,17 @@ def write_srt(segs, path):
     lines = []
     segs = normalize_segments(segs, resplit=False)
     for i, s in enumerate(segs):
-        readable = max(0.8, min(SEG_MAX_SECONDS, len(str(s['text'])) / 13.0))
-        end = min(float(s['end']) + 0.25, float(s['start']) + readable)
+        # Keep subtitle on screen for the whole voice slot (segment end
+        # plus the same 0.4s gap build_dub may borrow), capped only by
+        # the next line.  The old readable-length cap hid long lines
+        # while the voice was still speaking them.
+        readable = max(0.8, len(str(s['text'])) / 13.0)
+        seg_dur = float(s['end']) - float(s['start'])
+        # Absurd ASR span for a short line: readable cap (no stuck sub).
+        # Normal line: stay for the full voice slot.
+        hold = readable if seg_dur > max(6.0, readable * 2) else min(seg_dur + 0.4, 6.0)
+        end = float(s['start']) + max(readable if seg_dur <= 6.0 else 0.8, hold)
+        end = min(end, float(s['end']) + 0.4) if seg_dur <= 6.0 else end
         end = max(end, s['start'] + 0.8)
         if i + 1 < len(segs):
             end = min(end, segs[i + 1]['start'] - 0.04)
@@ -2405,10 +2423,23 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
             parts, used = [], candidates[0]
             for ci, clause in enumerate(plan['clauses']):
                 part = clip.with_name(f'{clip.stem}.clause{ci}.mp3')
+                part_voice_file = part.with_name(part.name + '.voice')
+                part_cached_voice = (part_voice_file.read_text('utf-8').strip()
+                                     if part_voice_file.is_file() else '')
+                if part_cached_voice and part_cached_voice not in candidates \
+                        and part_cached_voice != _gtts_marker(lang, gender):
+                    part.unlink(missing_ok=True)
+                    part_voice_file.unlink(missing_ok=True)
+                    part_cached_voice = ''
                 used = synth(clause, candidates[0], part, voices=candidates, log=log,
                              label=f'Lồng tiếng câu {i + 1} đoạn {ci + 1}', lang=lang,
                              prefer_gtts=tts_state, tuning=(plan.get('clause_tunings') or [plan['tuning']])[ci],
+                             cached_voice=part_cached_voice or None,
                              gender=gender)
+                try:
+                    part_voice_file.write_text(used, encoding='utf-8')
+                except OSError:
+                    pass
                 parts.append(part)
                 if ci < len(plan['clauses']) - 1:
                     silence = clip.with_name(f"{clip.stem}.silence{ci}-{plan['clause_pause_ms']}.mp3")
@@ -2481,6 +2512,42 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         except RuntimeError:
             log('Video không có âm thanh gốc, chỉ dùng giọng đọc.')
         bg_pool.shutdown(wait=False)
+    # Voice-consistency gate: Edge can fail mid-video after early lines
+    # already succeeded (or early lines came from Edge cache), leaving
+    # Edge voice at the start and gTTS later -- Luis's 2026-12-22 report.
+    # If both backends appear, re-synthesize the Edge lines as gTTS so
+    # the whole video uses ONE voice.
+    _used_voices = {u for _c, u in results.values() if u}
+    if any(str(u).startswith('gtts-') for u in _used_voices) and \
+            any(not str(u).startswith('gtts-') for u in _used_voices):
+        log('Phát hiện lẫn giọng Edge/gTTS trong cùng video; tạo lại các '
+            'câu Edge bằng gTTS để thống nhất một giọng từ đầu tới cuối.')
+        tts_state['prefer_gtts'] = True
+        _redo = {}
+        for item in items:
+            i, seg, text, clip, saved_voice, was_cached, plan = item
+            clip_now, used_now = results.get(i, (None, None))
+            if clip_now is None or not used_now or str(used_now).startswith('gtts-'):
+                continue
+            key = str(clip_now)
+            if key not in _redo:
+                gclip = clip_now.with_name(clip_now.stem + '-gtts.mp3')
+                gvoice_file = gclip.with_name(gclip.name + '.voice')
+                g_cached = gvoice_file.read_text('utf-8').strip() \
+                    if gvoice_file.is_file() else ''
+                if g_cached and not g_cached.startswith('gtts-'):
+                    gclip.unlink(missing_ok=True); g_cached = ''
+                used_g = synth(text, candidates[0], gclip, voices=candidates,
+                               log=log, label=f'Lồng tiếng câu {i + 1}/{len(segs)}',
+                               lang=lang, prefer_gtts=tts_state,
+                               tuning=(plan or {}).get('tuning', tuning),
+                               cached_voice=g_cached or None, gender=gender)
+                try:
+                    gvoice_file.write_text(used_g, encoding='utf-8')
+                except OSError:
+                    pass
+                _redo[key] = (gclip, used_g)
+            results[i] = _redo[key]
     if reused:
         log(f'Đã dùng lại {reused}/{len(segs)} câu giọng đọc từ cache.')
     # Sequential mix keeps memory bounded and timing deterministic.
@@ -2495,7 +2562,7 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         dur = len(a) / SR
         slot = max(0.5, min(nxt - 0.05, max(float(seg['end']) + 0.4, seg['start'] + dur)) - seg['start'])
         if dur > slot:
-            a = decode(clip, min(dur / slot, 1.3))
+            a = decode(clip, min(dur / slot, 1.5))  # avoid cutting words off
         # Per-clip loudness normalize so Edge/gTTS clips match in level.
         rms = float(np.sqrt(np.mean(np.square(a)))) if len(a) else 0.0
         if rms > 1e-4:
@@ -4561,6 +4628,14 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
         roi = frame[y0:y1, x0:x1]
         if roi.size == 0:
             continue
+        if state.get('force_exact_blur'):
+            # Deadline fallback: exact-box blur is fast and still covers
+            # the text; leaving the rest of the video untouched (cover
+            # only the first second) is the reported failure.
+            frame[y0:y1, x0:x1] = _blur_roi(cv2, np, roi, None)
+            quality['blurred'] += 1
+            used += 1
+            continue
         fixed = None
         for plate in plates.get(_plate_key(box), []):
             if t is not None and not (plate['a'] - 0.3 <= t <= plate['b'] + 0.3):
@@ -4585,7 +4660,14 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                 quality['failed'] += 1
                 fixed = None
         if fixed is None:
-            key = _plate_key(box)
+            # Mask/strategy are per tracked INTERVAL: the same geometry
+            # reused minutes later has different glyphs/background, and
+            # reusing the first segment's mask left later text uncovered.
+            _interval = next(((a, b) for a, b in _box_intervals(box)
+                              if t is None or a - 0.3 <= t <= b + 0.3),
+                             _box_intervals(box)[0] if _box_intervals(box) else (0, 0))
+            key = (_plate_key(box)[0], round(_interval[0], 2),
+                   round(_interval[1], 2))
             seg = segments.get(key)
             if seg is None or seg['rect'] != (x0, y0, x1, y1):
                 # First frame of this segment: decide mask + strategy once.
@@ -4684,7 +4766,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v10-bilingual-adaptive'}
+               'version': 'segment-plate-v11-sync-fix'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -4729,11 +4811,10 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
         # Hard wall-clock cap for OCR+inpaint combined, counted from job
         # start by the caller -- plates/download included, not after them.
         budget = min(budget, max(0.0, deadline - entry_started))
-    if budget < 8:
-        if log:
-            log('OCR nền đã dùng gần hết ngân sách thời gian; bỏ qua inpaint '
-                'để giữ mục tiêu 5 phút, không thay bằng dải mờ.')
-        return None
+    force_blur_from_start = budget < 20
+    if force_blur_from_start and log:
+        log('Ngân sách che text còn ít; dùng mờ đúng hộp chữ cho toàn bộ '
+            'video thay vì bỏ che hoặc chỉ che đoạn đầu.')
     predicted = _inpaint_predicted_seconds(dur, fps, size, boxes)
     if predicted > budget and log:
         # Never pre-reject into a blur band on a cost estimate: run with
@@ -4784,11 +4865,13 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
     total_frames = max(1, int(dur * fps))
     plates = {}
     try:
-        plates = _build_lama_plates(job_dir, source_name, boxes, (w, h),
-                                    budget, log=log, deadline=deadline)
+        plates = {} if force_blur_from_start else _build_lama_plates(
+            job_dir, source_name, boxes, (w, h), budget, log=log,
+            deadline=deadline)
     except Exception:
         plates = {}
-    state = {'lama_plates': plates}
+    state = {'lama_plates': {} if force_blur_from_start else plates,
+             'force_exact_blur': force_blur_from_start}
     done, inpainted, started = 0, 0, entry_started  # budget counts plates too
     partial_until = None  # set when the deadline stops inpainting
     try:
@@ -4800,9 +4883,10 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
                 partial_until = done / fps
                 if log:
                     log(f'Che text tự nhiên chạm hạn chót tại {partial_until:.0f} giây; '
-                        'giữ phần đã che, phần còn lại giữ nguyên hình (không dải mờ).')
+                        'phần còn lại chuyển sang mờ đúng hộp chữ (không bỏ che, không dải mờ rộng).')
             t = done / fps
-            active = [] if partial_until is not None else _active_ocr_boxes(boxes, t, tolerance=0.25)
+            active = _active_ocr_boxes(boxes, t, tolerance=0.25)
+            state['force_exact_blur'] = force_blur_from_start or partial_until is not None
             if active:
                 frame = np.frombuffer(raw, np.uint8).reshape(h, w, 3).copy()
                 state['gate_frame'] = (done % max(1, int(fps / 4)) == 0)
@@ -4975,7 +5059,7 @@ def _ocr_cache_key(job_dir, source_name, o):
         'cover_sensitivity', 'cover_padding',
         'ocr_include_regions', 'ocr_exclude_regions')}
     return hashlib.sha256(json.dumps(
-        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v10-bilingual-adaptive'},
+        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v11-sync-fix'},
         sort_keys=True).encode('utf-8')).hexdigest()
 
 
@@ -4993,6 +5077,12 @@ def ocr_segments_cached(job_dir, source_name, options=None, log=None, deadline=N
     except Exception:
         pass
     boxes = _ocr_segments(job_dir, source_name, o, log=log, deadline=deadline)
+    if deadline is not None and time.monotonic() > deadline:
+        # Deadline-truncated detection must not poison the cache: a retry
+        # would reuse early-only boxes and never cover the rest.
+        if log:
+            log('OCR chạm hạn chót nên không lưu cache vùng che lần này.')
+        return boxes
     if boxes:
         try:
             tmp = cache.with_suffix('.tmp')

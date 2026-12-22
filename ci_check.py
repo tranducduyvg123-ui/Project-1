@@ -147,7 +147,7 @@ def _cover95_guards():
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
         assert '_inpaint_roi_ns' in pipe and 'INPAINT_NS' in pipe
-        assert 'segment-plate-v10-bilingual-adaptive' in pipe and "('detailed', 'ocr_bbox'" not in pipe
+        assert 'segment-plate-v11-sync-fix' in pipe and "('detailed', 'ocr_bbox'" not in pipe
 _cover95_guards()
 
 # translation-fidelity guards: no hallucinated/changed facts in subtitles

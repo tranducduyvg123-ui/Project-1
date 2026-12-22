@@ -395,7 +395,7 @@ def check_voice_ocr_aspect_subtitle_regressions():
     assert P.INPAINT_MAX_MASK_COVERAGE <= 0.62
     pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
     for needle in ('inpaint_ocr_source', '_text_glyph_mask', 'INPAINT_TELEA',
-                   'segment-plate-v10-bilingual-adaptive', "('inpaint', 'none', cleaned)"):
+                   'segment-plate-v11-sync-fix', "('inpaint', 'none', cleaned)"):
         assert needle in pipe_src, needle
     assert 'opencv-python-headless' in (ROOT / 'requirements.txt').read_text(encoding='utf-8')
     # Speed: detector-only OCR (no cls/rec), parallel engines, learned
@@ -886,7 +886,7 @@ def check_segment_sync_regressions():
     src = (ROOT / 'pipeline.py').read_text('utf-8')
     for needle in ('word_timestamps=True', 'context_before', 'max_chars',
                    'Hard no-overlap guard', 'Strided order',
-                   'residual quality gate runs only on sampled frames', 'segment-plate-v10-bilingual-adaptive'):
+                   'residual quality gate runs only on sampled frames', 'segment-plate-v11-sync-fix'):
         assert needle in src, needle
     assert 'state.clear()' not in src
 
@@ -1007,7 +1007,7 @@ def check_core_reset_acceptance():
     assert "('detailed', 'ocr_bbox'" not in pipe_src
     assert "('simple', 'ocr_bbox'" not in pipe_src
     assert "tag='ocrsimple'" not in pipe_src and "tag='ocr', use_enable" not in pipe_src
-    assert 'segment-plate-v10-bilingual-adaptive' in pipe_src and 'partial_until' in pipe_src
+    assert 'segment-plate-v11-sync-fix' in pipe_src and 'partial_until' in pipe_src
     # Defaults agree: OCR inpaint everywhere, reset preset included.
     assert "'cover_mode': 'ocr_bbox'" in pipe_src
     assert "= 'ocr_bbox'" in main_src
@@ -1307,6 +1307,50 @@ def check_translation_fidelity_regressions():
     assert 'không lưu cache dịch' in jobs_src
 
 
+def check_late_segment_sync_regressions():
+    """Luis 2026-12-22: good start, voice/subtitle mixed later; OCR ~1s."""
+    # Repair subset renumbered 0..k-1 must map to requested indexes,
+    # never shift onto an accidentally intersecting line.
+    calls = {'n': 0}
+    orig = P.provider_generate
+    def fake(system, payload, max_tokens=4096):
+        calls['n'] += 1
+        data = json.loads(payload)
+        if calls['n'] == 1:
+            out = []
+            for x in data['lines']:
+                t = 'Bine.' if x['i'] not in (1, 5) else 'Are 99 de ani.'
+                out.append({'i': x['i'], 't': t})
+            return json.dumps(out, ensure_ascii=False)
+        # Model renumbers repair subset from 0.
+        return json.dumps([{'i': 0, 't': 'Are doi ani.'},
+                           {'i': 1, 't': 'Are șase ani.'}],
+                          ensure_ascii=False)
+    P.provider_generate = fake
+    try:
+        segs = [{'start': i * 2, 'end': i * 2 + 2,
+                 'text': ('他两岁' if i == 1 else '她六岁' if i == 5 else '好')}
+                for i in range(10)]
+        out = P.translate(segs, 'ro', lambda _m: None)
+    finally:
+        P.provider_generate = orig
+    assert out[1]['text'] == 'Are doi ani.', out
+    assert out[5]['text'] == 'Are șase ani.', out
+    # Subtitle stays for whole voice slot.
+    with tempfile.TemporaryDirectory() as td:
+        srt = pathlib.Path(td) / 'x.srt'
+        P.write_srt([{'start': 0, 'end': 4.5,
+                      'text': 'O propoziție foarte lungă care trebuie să rămână pe ecran cât vorbește vocea.'},
+                     {'start': 6, 'end': 8, 'text': 'Următoarea.'}], srt)
+        body = srt.read_text('utf-8')
+        assert '00:00:00,000 --> 00:00:04,900' in body, body
+    src = (ROOT / 'pipeline.py').read_text('utf-8')
+    assert 'Voice-consistency gate' in src
+    assert 'force_exact_blur' in src
+    assert 'không lưu cache vùng che' in src
+    assert 'ocr-cache-v11-sync-fix' in src
+
+
 CHECKS = (
     ('provider test-key contract (6 providers)', check_provider_generate_and_test_key_contract),
     ('provider translation integration (6 providers)', check_provider_translation_all_providers),
@@ -1328,6 +1372,8 @@ CHECKS = (
      check_local_ocr_optimization_spec),
     ('translation fidelity: numbers/names/negation/glossary/repair',
      check_translation_fidelity_regressions),
+    ('late sync: repair mapping/voice unify/OCR deadline',
+     check_late_segment_sync_regressions),
 )
 
 
@@ -1374,7 +1420,7 @@ def _cover95_guards():
     import pathlib as _pl
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
-        assert 'segment-plate-v10-bilingual-adaptive' in pipe and 'partial_until' in pipe
+        assert 'segment-plate-v11-sync-fix' in pipe and 'partial_until' in pipe
         assert "('detailed', 'ocr_bbox'" not in pipe
         assert "('simple', 'ocr_bbox'" not in pipe
 _cover95_guards()
