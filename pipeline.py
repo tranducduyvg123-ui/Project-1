@@ -1377,15 +1377,25 @@ def _cn_number_value(text):
     text = str(text or '')
     if '点' in text or '點' in text:
         whole, _, frac = text.replace('點', '点').partition('点')
+        # 三点五万 = 3.5万: a unit after the decimal digits multiplies
+        # the whole decimal, it is not part of the fraction.
+        multiplier = 1
+        while frac and frac[-1] in _CN_UNITS:
+            multiplier *= _CN_UNITS[frac[-1]]
+            frac = frac[:-1]
         digits = ''.join(str(_CN_DIGITS.get(ch, '')) for ch in frac)
         if not digits:
             return None
-        return (_cn_number_value(whole) or 0) + int(digits) / (10 ** len(digits))
+        return ((_cn_number_value(whole) or 0)
+                + int(digits) / (10 ** len(digits))) * multiplier
     total = section = number = 0
     seen = False
+    last_unit = 0
+    prev_was_zero = False
     for ch in text:
         if ch in _CN_DIGITS:
             number = _CN_DIGITS[ch]; seen = True
+            prev_was_zero = number == 0
         elif ch in _CN_UNITS:
             unit = _CN_UNITS[ch]; seen = True
             if unit >= 10000:
@@ -1394,8 +1404,16 @@ def _cn_number_value(text):
             else:
                 section += (number or 1) * unit
             number = 0
+            last_unit = unit
+            prev_was_zero = False
         else:
             return None
+    # Abbreviated trailing digit: 一万五/三千五/两百五 mean 15000/3500/250
+    # (the digit carries the next lower unit).  An explicit 零 before it
+    # (一百零五 = 105, 一千零五 = 1005) keeps the plain reading.
+    if number and last_unit >= 100 \
+            and len(text) >= 2 and text[-2] in _CN_UNITS:
+        number = number * (last_unit // 10)
     return float(total + section + number) if seen else None
 
 
@@ -1411,6 +1429,20 @@ def _number_values(text):
     values = []
     # Chinese percent: 百分之六点五 = 6.5 (the % itself is checked apart).
     consumed = []
+    # Year read digit by digit: 二零二六年 = 2026, not 6.  Fractions:
+    # 三分之二 = 2/3 (denominator first).  Both consumed before the
+    # generic numeral scan can misread their parts.
+    for m in re.finditer(r'([零〇一二三四五六七八九]{4})年', src):
+        values.append(float(int(''.join(str(_CN_DIGITS[ch])
+                                         for ch in m.group(1)))))
+        consumed.append(m.span(1))
+    for m in re.finditer(r'([零〇一二两兩三四五六七八九十百千万萬亿億]+)分之'
+                         r'([零〇一二两兩三四五六七八九十百千万萬亿億点點]+)', src):
+        if any(a <= m.start() < b for a, b in consumed) or m.group(1) == '百':
+            continue  # 百分之X is percent, handled below, not X/100 here
+        den, num = _cn_number_value(m.group(1)), _cn_number_value(m.group(2))
+        if den and num is not None:
+            values.append(round(num / den, 4)); consumed.append(m.span())
     for m in re.finditer(r'百分之([零〇一二两兩三四五六七八九十百千万萬亿億点點]+)', src):
         value = _cn_number_value(m.group(1))
         if value is not None:
@@ -1426,7 +1458,7 @@ def _number_values(text):
         if run == '一' and after in '个個下起点儿些样樣边邊':
             continue
         factual = (before == '第' or after in '岁歲年个月個月日号號天小时時分钟分鐘秒元块塊钱錢'
-                   '人次倍公里米厘米斤公斤克升毫升%％' or
+                   '人次倍公里米厘米斤公斤克升毫升楼樓层層%％' or
                    any(ch in run for ch in '十百千万萬亿億点點') or
                    (len(run) >= 2 and after in '，。！？!?；;：:、 '))
         if not factual:
@@ -1440,8 +1472,26 @@ def _number_values(text):
     # Standalone 半 before a time unit is a fact (半小时 = 0.5h); 半夜 is not.
     for _m in re.finditer(r'(?<![零〇一二两兩三四五六七八九十百千万萬亿億0-9个個])半(?=小时|小時|天|年|个月|個月)', src):
         values.append(0.5)
+    # Written fractions: 2/3, două treimi, trei sferturi, một nửa handled
+    # by the half-word logic below.  Consumed so parts are not recounted.
+    _den_words = {'treimi': 3, 'sferturi': 4, 'cincimi': 5, 'șesimi': 6,
+                  'sesimi': 6, 'șeptimi': 7, 'septimi': 7, 'optimi': 8,
+                  'noimi': 9, 'zecimi': 10, 'thirds': 3, 'quarters': 4}
+    for m in re.finditer(r'(\d+)\s*/\s*(\d+)', src):
+        if int(m.group(2)):
+            values.append(round(int(m.group(1)) / int(m.group(2)), 4))
+            consumed.append(m.span())
+    for m in re.finditer(r'\b([^\W\d_]+)\s+(' + '|'.join(_den_words) + r')\b',
+                         src.casefold(), flags=re.UNICODE):
+        num = _WORD_NUMBERS.get(m.group(1))
+        if num:
+            values.append(round(num / _den_words[m.group(2)], 4))
+            consumed.append(m.span())
     # Arabic digits, Romanian/Vietnamese decimal comma and thousand dots.
-    for raw in re.findall(r'\d+(?:[.,]\d+)*', src):
+    for m in re.finditer(r'\d+(?:[.,]\d+)*', src):
+        if any(a <= m.start() < b for a, b in consumed):
+            continue
+        raw = m.group(0)
         try:
             if re.fullmatch(r'\d{1,3}(?:[.,]\d{3})+', raw):
                 value = float(re.sub(r'[.,]', '', raw))
@@ -1452,7 +1502,11 @@ def _number_values(text):
         values.append(round(value, 4))
     # Number words with simple compounds (douăzeci și unu, hai mươi mốt,
     # twenty-one, două sute).  Connectors only join number words.
-    tokens = re.findall(r"[^\W\d_]+(?:-[^\W\d_]+)?", src.casefold(), flags=re.UNICODE)
+    _word_src = list(src.casefold())
+    for a, b in consumed:
+        for i in range(max(0, a), min(len(_word_src), b)):
+            _word_src[i] = ' '
+    tokens = re.findall(r"[^\W\d_]+(?:-[^\W\d_]+)?", ''.join(_word_src), flags=re.UNICODE)
     flat = []
     for tok in tokens:
         flat.extend(tok.split('-'))
@@ -1539,10 +1593,15 @@ def _translation_glossary(segs):
     return sorted(terms, key=lambda t: (-counts[t], t))[:60]
 
 
+_NEGATION_IDIOMS = ('不过', '不但', '不管', '不错', '不仅', '非常', '非要',
+                    '未来', '未必', '别人', '别墅', '无聊', '无论', '无所谓',
+                    '没关系', '没事', '莫名')
+
+
 def _negation_present(text):
     src = str(text or '')
     # Chinese: 不过/不但/不管/不错 are not negation of the main clause.
-    zh = re.sub(r'不过|不但|不管|不错|不仅|非常|非要|未来|未必|别人|别墅|无聊|无论|无所谓|没关系|没事|莫名', '', src)
+    zh = re.sub('|'.join(_NEGATION_IDIOMS), '', src)
     if re.search(r'[不没沒别別无無未勿莫非]', zh):
         return True
     low = ' ' + src.casefold() + ' '
@@ -1586,7 +1645,15 @@ def _translation_issues(source, translated, target_code='ro'):
         if term.casefold() not in text.casefold():
             hard.append('name_or_brand_changed')
             break
-    if _negation_present(src) != _negation_present(text):
+    # Idioms like 未必/无所谓/没关系/不错 carry no main-clause negation in
+    # Chinese, yet their natural Romanian rendering uses "nu"
+    # ("Nu neapărat", "Nu contează", "Nu e nimic", "Nu e rău").
+    # Flagging that burned repairs and could degrade a correct line, so
+    # when the only negation-like token is such an idiom, either target
+    # form is accepted; a real negation elsewhere still must survive.
+    _idiom_only = (any(i in src for i in _NEGATION_IDIOMS)
+                   and not _negation_present(src))
+    if not _idiom_only and _negation_present(src) != _negation_present(text):
         hard.append('negation_changed')
     if ('?' in src or '？' in src or '吗' in src or '嗎' in src) and '?' not in text:
         hard.append('question_changed')
@@ -3489,6 +3556,21 @@ def _ocr_engine_call(engine, image):
 
 def _make_ocr_engine(intra_threads=0):
     from rapidocr_onnxruntime import RapidOCR
+    # RapidOCR defaults det_limit_type='min', limit 736: a 960x540 frame
+    # is upscaled to 1308x736 and a 960x242 caption crop to ~2920x736,
+    # which is why full-frame cost ~0.55s and each zone pass 1.5-5s on
+    # the real 383s video (deadline ate the scan, cover stopped early).
+    # 'max'/960 keeps native geometry: measured same bottom-subtitle
+    # hits (26/48 sampled frames) at 0.30s/frame full-frame and
+    # 0.10s/frame for the caption crop, with fewer false positives.
+    kwargs = {'det_limit_type': 'max', 'det_limit_side_len': 960}
+    if intra_threads:
+        kwargs.update(det_intra_op_num_threads=intra_threads,
+                      det_inter_op_num_threads=1)
+    try:
+        return RapidOCR(**kwargs)
+    except Exception:
+        pass
     if intra_threads:
         try:
             return RapidOCR(det_intra_op_num_threads=intra_threads,
@@ -3609,19 +3691,24 @@ def _dedupe_detections(dets, iou_min=0.6):
 
 
 def _rapidocr_detect_frame(engine, frame, sensitivity=50, t0=0.0, t1=0.0,
-                           zones=('top', 'bottom')):
-    """Detector-only OCR: full frame + upscaled caption zones when needed.
+                           zones=('top', 'bottom'), crop_only=None):
+    """Detector-only OCR: full frame + caption zones when needed.
 
-    Zone passes are the expensive part; they run only when the full-frame
-    pass found no confident caption-zone line, and only for zones the
-    caller has not already ruled out from earlier frames.
+    ``crop_only='bottom'|'top'`` runs only that caption-zone crop
+    (exact per-frame boxes, ~0.10s vs ~0.30s full-frame measured on the
+    real 383s video, same subtitle hits 26/48 sampled frames).  The
+    caller enables it only after probe frames prove subtitles live in
+    one zone, and still full-scans periodically for zone changes.
     """
     from PIL import Image
     with Image.open(frame) as image:
         fw, fh = image.size
         rgb = image.convert('RGB')
-    result, _ = _ocr_engine_call(engine, str(frame))
-    dets = _ocr_detections_from_result(result, fw, fh, sensitivity=sensitivity, t0=t0, t1=t1)
+    if crop_only in ('top', 'bottom'):
+        dets, zones = [], (crop_only,)
+    else:
+        result, _ = _ocr_engine_call(engine, str(frame))
+        dets = _ocr_detections_from_result(result, fw, fh, sensitivity=sensitivity, t0=t0, t1=t1)
     # Bilingual burned-in subtitles (large Chinese + smaller English, or
     # vice versa) are two distinct baselines in the same zone.  The old
     # early return on ONE confident line skipped the upscaled zone pass
@@ -3650,10 +3737,12 @@ def _rapidocr_detect_frame(engine, frame, sensitivity=50, t0=0.0, t1=0.0,
             y0, y1 = int(fh * y0f), int(fh * y1f)
             crop = rgb.crop((0, y0, fw, y1))
             # Wide frames: crop alone enlarges text relative to the
-            # detector input, so run the zone pass even at scale <= 1
-            # (downscaling the crop to 1280 wide). Skipping it left the
-            # small second bilingual line undetected on landscape video.
-            scale = min(2.0, 1280 / max(fw, 1))
+            # detector input, so run the zone pass even at scale <= 1.
+            # Skipping it left the small second bilingual line
+            # undetected on landscape video.  Cap at the detector's
+            # 960 max side: upscaling beyond it only gets downscaled
+            # back inside RapidOCR and burns the deadline.
+            scale = min(1.5, 960 / max(fw, 1))
             crop = crop.resize((int(fw * scale), int((y1 - y0) * scale)))
             zresult, _ = _ocr_engine_call(engine, np.asarray(crop))
             for item in zresult or []:
@@ -3778,9 +3867,13 @@ def _cluster_ocr_detections(raw, interval, duration, max_boxes=None,
             tall_caption = _is_tall_caption_box(
                 geometry[0], geometry[1], geometry[2], geometry[3],
                 score=max_score)
+            # Short CJK lines (河南的: w0.14 h0.089, aspect <3 so not a
+            # "tall caption") were dropped here: detector-only score is
+            # a fixed 0.91, never >=0.92, and a 1-second line has <3
+            # observations.  That left the original text fully visible.
             if geometry[3] > 0.085 and not tall_caption and not (
-                    (len(distinct_times) >= 3 and max_score >= 0.82)
-                    or max_score >= 0.92):
+                    (len(distinct_times) >= 2 and max_score >= 0.82)
+                    or max_score >= 0.90):
                 continue
             # Never persist across a scene cut or a detection gap: a box
             # only lives where this exact line was actually seen.
@@ -3845,16 +3938,17 @@ def _cluster_ocr_detections(raw, interval, duration, max_boxes=None,
         padded = []
         for a, b in _box_intervals(box):
             start, end = max(0.0, a - pad), min(float(duration or b + pad), b + pad)
-            # Padding/merge coalescing must never bridge a scene cut.
-            for cut in cuts_all:
-                if a < cut <= b:
-                    end = min(end, cut)
-                if a < cut and b <= cut:
-                    end = min(end, cut)
-                if cut <= a < cut + pad:
-                    start = max(start, cut)
-            if end > start:
-                padded.append((start, end))
+            # Split at scene cuts instead of truncating at the first
+            # one: a merged interval spanning a (often false) cut at
+            # 239.72 lost its whole 240-242.5s tail, leaving that
+            # subtitle line uncovered.  Padding still must not bridge
+            # a cut, so each piece is clamped to its own scene.
+            points = [start] + [c for c in cuts_all if start < c < end] + [end]
+            for seg_a, seg_b in zip(points, points[1:]):
+                # Keep only pieces overlapping the observed interval;
+                # pure-pad pieces across a cut are dropped.
+                if seg_b > a and seg_a < b and seg_b > seg_a:
+                    padded.append((seg_a, seg_b))
         intervals = tuple(padded or _box_intervals(box))
         metadata = _ocr_box_metadata(box)
         metadata.setdefault('observations', 0)
@@ -3929,7 +4023,7 @@ def ocr_preview_image(path, sensitivity=50, padding=100):
     global _OCR_PREVIEW_ENGINE
     with _OCR_PREVIEW_LOCK:
         if _OCR_PREVIEW_ENGINE is None:
-            _OCR_PREVIEW_ENGINE = RapidOCR()
+            _OCR_PREVIEW_ENGINE = _make_ocr_engine()
         engine = _OCR_PREVIEW_ENGINE
         # A single frame has no persistence evidence, so keep a floor.
         detections = _rapidocr_detect_frame(
@@ -4098,7 +4192,10 @@ INPAINT_MIN_MASK_COVERAGE = 0.004
 LAMA_MODEL_URL = 'https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx'
 LAMA_MODEL_BYTES = 208044816
 LAMA_MODEL_SHA256 = '1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6'
-LAMA_SECONDS_PER_PLATE = 1.8
+# Measured 9.5s/plate on the weak VM, ~2-4s expected on Luis's i7;
+# the old 1.8s estimate let plates eat 57s of a 155s inpaint budget
+# for only 6 segments.  Plate share is capped below as well.
+LAMA_SECONDS_PER_PLATE = 3.5
 _LAMA_SESSION = None
 _LAMA_SESSION_TRIED = False
 _LAMA_DOWNLOAD_THREAD = None
@@ -4231,7 +4328,11 @@ def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
             cv2.rectangle(mask, (0, inset_y), (w - 1, h - 1 - inset_y), 255, -1)
         cap = 0.95
     else:
-        dil = max(3, min(15, round(h * 0.25)))
+        # Dilation must swallow the outline without pushing coverage
+        # over the cap: at h=86 the old 15px kernel took a real line's
+        # mask to 0.646 > 0.62, the mask was rejected, and the segment
+        # fell back to a visible blur rectangle.  11px keeps 0.589.
+        dil = max(3, min(11, round(h * 0.14)))
         mask = cv2.dilate(seed, np.ones((dil, dil), np.uint8))
         cap = INPAINT_MAX_MASK_COVERAGE
     if not _validate_inpaint_mask(mask, roi.shape, max_coverage=cap):
@@ -4493,7 +4594,9 @@ def _boundary_score(cv2, np, roi, mask):
 
 def _blur_roi(cv2, np, roi, mask=None):
     """Last-resort exact-box blur: text must not survive a failed mask."""
-    k = max(15, min(71, (roi.shape[0] * 3 // 4) | 1))
+    # The 1/16 downscale already destroys glyphs; a 71px Gaussian on
+    # top cost ~2.3ms/frame for no extra illegibility.
+    k = max(15, min(31, (roi.shape[0] * 3 // 8) | 1))
     small = cv2.resize(roi, (max(4, roi.shape[1] // 16), max(4, roi.shape[0] // 8)), interpolation=cv2.INTER_AREA)
     blurred = cv2.resize(small, (roi.shape[1], roi.shape[0]), interpolation=cv2.INTER_LINEAR)
     blurred = cv2.GaussianBlur(blurred, (k, k), 0)
@@ -4540,9 +4643,9 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None, dead
             if b - a >= 0.4:
                 segments.append((b - a, a, b, box))
     segments.sort(key=lambda item: -item[0])
-    plate_window = budget * 0.45
+    plate_window = budget * 0.25
     if deadline is not None:
-        plate_window = min(plate_window, max(0.0, deadline - time.monotonic()) * 0.45)
+        plate_window = min(plate_window, max(0.0, deadline - time.monotonic()) * 0.25)
     max_plates = max(0, int(plate_window / LAMA_SECONDS_PER_PLATE))
     segments = segments[:max_plates]
     if not segments:
@@ -4674,8 +4777,13 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             _interval = next(((a, b) for a, b in _box_intervals(box)
                               if t is None or a - 0.3 <= t <= b + 0.3),
                              _box_intervals(box)[0] if _box_intervals(box) else (0, 0))
+            # Refresh the mask every ~2s: merged boxes can span many
+            # successive lines/scenes, and the first line's glyph mask
+            # applied minutes later left glyphs uncovered and then
+            # escalated the whole segment to a blur rectangle.
+            _bucket = int(t // 2) if t is not None else 0
             key = (_plate_key(box)[0], round(_interval[0], 2),
-                   round(_interval[1], 2))
+                   round(_interval[1], 2), _bucket)
             seg = segments.get(key)
             if seg is None or seg['rect'] != (x0, y0, x1, y1):
                 # First frame of this segment: decide mask + strategy once.
@@ -4701,9 +4809,11 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     # Dense CJK line: filled glyph band reconstructs
                     # deterministically; stroke Telea drags white cores.
                     fill = _text_glyph_mask(cv2, np, roi, fill_boxes=True)
+                    # Fill mask rejected (band too dense) must not
+                    # degrade a valid glyph mask into a blur rectangle.
                     seg = {'rect': (x0, y0, x1, y1),
                            'mask': fill if fill is not None else mask,
-                           'strategy': 'fill' if fill is not None else 'band'}
+                           'strategy': 'fill' if fill is not None else 'glyph'}
                 else:
                     seg = {'rect': (x0, y0, x1, y1), 'mask': mask,
                            'strategy': 'glyph'}
@@ -4774,7 +4884,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v11-sync-fix'}
+               'version': 'segment-plate-v12-det-max960'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -4894,10 +5004,31 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
                         'phần còn lại chuyển sang mờ đúng hộp chữ (không bỏ che, không dải mờ rộng).')
             t = done / fps
             active = _active_ocr_boxes(boxes, t, tolerance=0.25)
+            if len(active) > 1:
+                # Drop a box almost entirely contained in a larger
+                # active box: inpainting both wastes ~20% of region-
+                # frames on the real video and double-blurs the area.
+                kept = []
+                for box in sorted(active, key=lambda b: -b[4] * b[5]):
+                    contained = False
+                    for other in kept:
+                        ix = max(0.0, min(box[2] + box[4], other[2] + other[4])
+                                 - max(box[2], other[2]))
+                        iy = max(0.0, min(box[3] + box[5], other[3] + other[5])
+                                 - max(box[3], other[3]))
+                        if ix * iy >= 0.85 * box[4] * box[5]:
+                            contained = True
+                            break
+                    if not contained:
+                        kept.append(box)
+                active = kept
             state['force_exact_blur'] = force_blur_from_start or partial_until is not None
             if active:
                 frame = np.frombuffer(raw, np.uint8).reshape(h, w, 3).copy()
-                state['gate_frame'] = (done % max(1, int(fps / 4)) == 0)
+                # Residual gate costs ~13ms/checked frame on the VM;
+                # 1 check/second still escalates a bad segment quickly
+                # without eating the inpaint budget (was 4/second).
+                state['gate_frame'] = (done % max(1, int(fps)) == 0)
                 frame, used = inpaint_frame_boxes(frame, active, (w, h), o, state, t=t)
                 inpainted += used
                 raw = frame.tobytes()
@@ -5028,12 +5159,12 @@ def _ocr_sample_interval(duration_seconds):
     if dur <= 300:
         return 0.8
     if dur <= 900:
-        # 383s real video: 1.0s base + change frames = 550 samples,
-        # far beyond the 115s detect deadline at ~0.6s/frame full-frame.
-        # 1.25s base + capped change frames fits and cluster padding
-        # (gap bridge 1.8x interval) still covers line durations.
-        return 1.25
-    return min(1.25, max(1.0, dur / 720.0))
+        # 383s real video: 1.25s sampling left whole lines uncovered
+        # (frame at 5s and 240s still showed the original subtitle).
+        # With the det max-960 engine + learned-zone crop (~0.10s/
+        # frame) 0.8s sampling fits the detect deadline again.
+        return 0.8
+    return min(1.25, max(0.8, dur / 720.0))
 
 
 def _shared_cache_dir():
@@ -5071,7 +5202,7 @@ def _ocr_cache_key(job_dir, source_name, o):
         'cover_sensitivity', 'cover_padding',
         'ocr_include_regions', 'ocr_exclude_regions')}
     return hashlib.sha256(json.dumps(
-        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v11-sync-fix'},
+        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v14-cluster-fix'},
         sort_keys=True).encode('utf-8')).hexdigest()
 
 
@@ -5139,7 +5270,7 @@ def _select_ocr_sample_frames(frames, probe_interval, base_interval, duration, m
         positive = sorted(d for d in diffs if d > 0)
         median = positive[len(positive) // 2] if positive else 0.0
         threshold = max(1.2, median * 2.5)
-        cap = max_frames or int(float(duration or total * probe_interval) / 0.9) + 16
+        cap = max_frames or int(float(duration or total * probe_interval) / 0.65) + 16
         candidates = sorted((i for i in range(1, total)
                              if diffs[i] >= threshold),
                             key=lambda i: -diffs[i])
@@ -5185,7 +5316,7 @@ def _ocr_segments(job_dir, source_name, o, log=None, deadline=None):
             raw = _detect_ocr_raw(frames, interval, dur, o, log=log,
                                   deadline=deadline, times=times)
             cuts = cuts_future.result()
-        boxes = _cluster_ocr_detections(raw, 0.65, dur, max_boxes=_ocr_max_boxes(dur),
+        boxes = _cluster_ocr_detections(raw, interval, dur, max_boxes=_ocr_max_boxes(dur),
                                         scene_cuts=cuts, options=o)
         if log:
             log(f'OCR: {len(frames)} khung mẫu, {len(raw)} phát hiện thô, '
@@ -5338,21 +5469,27 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
             remaining = deadline - time.monotonic()
             # Cover every frame full-frame rather than zone passes on
             # early frames and nothing at the end.
-            # Measured on a real 383s video (2026-12-22): full-frame
-            # det ~0.6s, each upscaled zone pass +1.5-5s. The old 0.30
-            # factor kept zone passes until the deadline was nearly
-            # gone: 550 samples -> 45 raw detections, 24s covered of
-            # 383s, whole minutes with no cover at all. Project with
-            # the real full-frame cost so zone passes only run when
+            # Measured on a real 383s video (2026-12-22): with the
+            # det max-960 engine, full-frame ~0.30s and caption crop
+            # ~0.10s on the weak VM (before: 0.55s and 1.5-5s, which
+            # ate the deadline and left whole minutes uncovered).
+            # Project at 0.55s/frame so zone passes only run when
             # every remaining frame still fits before the deadline.
-            if remaining < max(5.0, (total - len(raw_by_index)) * 1.1
+            if remaining < max(5.0, (total - len(raw_by_index)) * 0.55
                                / max(1, workers)):
                 use_zones = ()
+        # Single learned caption zone: crop-only per frame (exact
+        # boxes, ~3x faster, and mid-frame in-scene text/posters are
+        # not covered as false positives).  Every 24th frame still
+        # full-scans so a zone change or top title is not missed for
+        # the whole video.
+        crop_only = zones[0] if len(zones) == 1 and i % 24 else None
         try:
             return i, _rapidocr_detect_frame(
                 engines[i % workers], frames[i],
                 sensitivity=o['cover_sensitivity'],
-                t0=t0, t1=min(dur, t0 + max(0.9, interval)), zones=use_zones)
+                t0=t0, t1=min(dur, t0 + max(0.9, interval)),
+                zones=use_zones, crop_only=crop_only)
         except OcrScanTimeout:
             raise
         except Exception:
@@ -5360,12 +5497,14 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
 
     if probe < total:
         done = probe
-        # Strided order: if the hard deadline cuts scanning, detections
-        # still span the whole video instead of stopping before the end
-        # (late original subtitles were the visible residual in e1).
+        # Bit-reversal (van der Corput) order: any prefix of the scan
+        # is spread uniformly over the whole timeline, so a deadline
+        # cut leaves small even gaps instead of the periodic 20s holes
+        # the old strided order left on the real 383s video.
         order = list(range(probe, total))
-        stride = max(1, len(order) // 24)
-        order.sort(key=lambda i: ((i - probe) % stride, i))
+        span = max(1, total - probe)
+        bits = max(1, span.bit_length())
+        order.sort(key=lambda i: int(format(i - probe, f'0{bits}b')[::-1], 2))
         with ThreadPoolExecutor(max_workers=workers,
                                 thread_name_prefix='vdt-ocr-det') as pool:
             for i, dets in pool.map(detect, order):
@@ -5559,7 +5698,7 @@ def ocr_scan_video(source, work_dir, options=None, progress=None, timeout=None,
     emit('tracking', 75, 'Đang theo dõi dòng chữ theo cảnh…')
     cuts = _scene_cut_times(work, str(source),
                             timeout=max(10.0, deadline - time.monotonic()))
-    boxes = _cluster_ocr_detections(raw, 0.65, dur, max_boxes=_ocr_max_boxes(dur),
+    boxes = _cluster_ocr_detections(raw, interval, dur, max_boxes=_ocr_max_boxes(dur),
                                     scene_cuts=cuts, options=o)
     validation = _validate_ocr_scan_boxes(boxes)
     if not validation['ok']:

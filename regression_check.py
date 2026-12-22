@@ -395,7 +395,7 @@ def check_voice_ocr_aspect_subtitle_regressions():
     assert P.INPAINT_MAX_MASK_COVERAGE <= 0.62
     pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
     for needle in ('inpaint_ocr_source', '_text_glyph_mask', 'INPAINT_TELEA',
-                   'segment-plate-v11-sync-fix', "('inpaint', 'none', cleaned)"):
+                   'segment-plate-v12-det-max960', "('inpaint', 'none', cleaned)"):
         assert needle in pipe_src, needle
     assert 'opencv-python-headless' in (ROOT / 'requirements.txt').read_text(encoding='utf-8')
     # Speed: detector-only OCR (no cls/rec), parallel engines, learned
@@ -674,8 +674,8 @@ def check_performance_pipeline_regressions():
     assert P._ocr_sample_interval(30) == 0.8
     assert P._ocr_sample_interval(74) == 0.8
     assert P._ocr_sample_interval(300) == 0.8
-    assert P._ocr_sample_interval(406) == 1.25
-    assert P._ocr_sample_interval(646) == 1.25
+    assert P._ocr_sample_interval(406) == 0.8
+    assert P._ocr_sample_interval(646) == 0.8
     # Bilingual capacity: Chinese+English lines every ~2s on a 646s video
     # need >512 tracked boxes; the old cap dropped short lines.
     assert P._ocr_max_boxes(646) >= 700
@@ -695,6 +695,17 @@ def check_performance_pipeline_regressions():
         interval=0.65, duration=10)
     assert len(pair) == 2, pair
     assert len(P._active_ocr_boxes(pair, 0.5)) == 2
+    # Real 383s video: short CJK line (w.14 h.089, one observation,
+    # detector-only score .91) must survive clustering, and a merged
+    # interval spanning a scene cut must keep its post-cut tail.
+    short = P._cluster_ocr_detections(
+        [_det(4.8, .43, .878, .139, .089)], interval=0.8, duration=20)
+    assert short and P._active_ocr_boxes(short, 5.0), short
+    spanning = P._cluster_ocr_detections(
+        [_det(239.6, .39, .88, .22, .084), _det(240.0, .39, .88, .22, .084),
+         _det(241.6, .39, .88, .22, .084)],
+        interval=0.8, duration=300, scene_cuts=(239.72,))
+    assert spanning and P._active_ocr_boxes(spanning, 241.0), spanning
     # Adaptive sampling picks the frame where a short subtitle appears
     # between base samples.
     try:
@@ -885,8 +896,8 @@ def check_segment_sync_regressions():
     assert [x['text'].split()[0] for x in names] == ['Qiu', 'Qiu', 'Qiu'], names
     src = (ROOT / 'pipeline.py').read_text('utf-8')
     for needle in ('word_timestamps=True', 'context_before', 'max_chars',
-                   'Hard no-overlap guard', 'Strided order',
-                   'residual quality gate runs only on sampled frames', 'segment-plate-v11-sync-fix'):
+                   'Hard no-overlap guard', 'Bit-reversal',
+                   'residual quality gate runs only on sampled frames', 'segment-plate-v12-det-max960'):
         assert needle in src, needle
     assert 'state.clear()' not in src
 
@@ -1007,7 +1018,7 @@ def check_core_reset_acceptance():
     assert "('detailed', 'ocr_bbox'" not in pipe_src
     assert "('simple', 'ocr_bbox'" not in pipe_src
     assert "tag='ocrsimple'" not in pipe_src and "tag='ocr', use_enable" not in pipe_src
-    assert 'segment-plate-v11-sync-fix' in pipe_src and 'partial_until' in pipe_src
+    assert 'segment-plate-v12-det-max960' in pipe_src and 'partial_until' in pipe_src
     # Defaults agree: OCR inpaint everywhere, reset preset included.
     assert "'cover_mode': 'ocr_bbox'" in pipe_src
     assert "= 'ocr_bbox'" in main_src
@@ -1109,10 +1120,10 @@ def check_local_ocr_optimization_spec():
     assert 'subtitle_text' in categories, serialized
     assert 'ui_logo_watermark' in categories, serialized
     assert any(b['review'] for b in serialized), serialized
-    # No interval may bridge the scene cut (stale-track guard).
-    for box in boxes:
-        for start, end in P._box_intervals(box):
-            assert not (start < 2.5 < end), box
+    # A line observed on both sides of a scene cut keeps coverage on
+    # both sides (splitting at the cut must not truncate the tail).
+    assert any(start < 2.5 < end for box in boxes
+               for start, end in P._box_intervals(box)), boxes
     # Explicit exclude wins; explicit include overrides heuristics.
     excluded = P._cluster_ocr_detections(
         deduped, 1, 4, scene_cuts=(2.5,),
@@ -1234,6 +1245,24 @@ def check_translation_fidelity_regressions():
                       ('他等了半小时。', 'A așteptat o jumătate de oră.'),
                       ('第一名', 'locul întâi')):
         assert not P._translation_issues(seg(src), good)[0], (src, good)
+    # Adversarial (real-video follow-up): idioms whose natural Romanian
+    # rendering uses "nu", digit-by-digit years, abbreviated numerals,
+    # decimal+unit and fractions must not burn repairs; a real negation
+    # next to an idiom still must survive.
+    for src, good in (('未必是他。', 'Nu neapărat el.'),
+                      ('无所谓。', 'Nu contează.'),
+                      ('没关系。', 'Nu e nimic.'),
+                      ('不错。', 'Nu e rău.'),
+                      ('二零二六年见。', 'Ne vedem în 2026.'),
+                      ('一万五', '15000'),
+                      ('三千五', '3500'),
+                      ('一百零五', '105'),
+                      ('三点五万', '35000'),
+                      ('三分之二', 'două treimi'),
+                      ('他住三楼。', 'Locuiește la etajul trei.')):
+        assert not P._translation_issues(seg(src), good)[0], (src, good)
+    assert 'negation_changed' in P._translation_issues(
+        seg('他来了，不过我没来。'), 'El a venit, dar eu am venit.')[0]
     # Glossary: one spelling per name across the whole video/batches.
     glossary = P._translation_glossary([
         {'text': 'Qiu Shui vine. Xiaohong pleacă.'},
@@ -1302,7 +1331,7 @@ def check_translation_fidelity_regressions():
     # Unresolved fidelity errors are never cached as a good translation,
     # and the cache key moved so pre-fidelity translations are not reused.
     jobs_src = (ROOT / 'jobs.py').read_text('utf-8')
-    assert 'fidelity-glossary-v4' in jobs_src
+    assert 'fidelity-glossary-v5' in jobs_src
     assert '_translation_issues(_a, _b.get' in jobs_src
     assert 'không lưu cache dịch' in jobs_src
 
@@ -1348,7 +1377,13 @@ def check_late_segment_sync_regressions():
     assert 'Voice-consistency gate' in src
     assert 'force_exact_blur' in src
     assert 'không lưu cache vùng che' in src
-    assert 'ocr-cache-v11-sync-fix' in src
+    assert 'ocr-cache-v14-cluster-fix' in src
+    # Detector must not upscale crops (RapidOCR default limit_type=min
+    # turned a caption crop into ~2920x736 and ate the deadline), the
+    # learned-zone crop-only path and uniform-prefix scan order stay.
+    assert "'det_limit_type': 'max'" in src
+    assert 'crop_only=crop_only' in src
+    assert 'Bit-reversal' in src
 
 
 CHECKS = (
@@ -1420,7 +1455,7 @@ def _cover95_guards():
     import pathlib as _pl
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
-        assert 'segment-plate-v11-sync-fix' in pipe and 'partial_until' in pipe
+        assert 'segment-plate-v12-det-max960' in pipe and 'partial_until' in pipe
         assert "('detailed', 'ocr_bbox'" not in pipe
         assert "('simple', 'ocr_bbox'" not in pipe
 _cover95_guards()
