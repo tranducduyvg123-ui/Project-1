@@ -4260,7 +4260,7 @@ def _inpaint_backend_policy(mask_coverage, roi_shape, lama_available=False):
     h, w = [int(v) for v in roi_shape[:2]]
     if lama_available and mask_coverage >= 0.15:
         return 'lama_plate'
-    if mask_coverage > 0.40 or w * h > 1_200_000:
+    if mask_coverage > 0.55 or w * h > 1_200_000:
         return 'telea_fill'
     return 'telea_glyph'
 
@@ -4347,8 +4347,16 @@ def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
         # over the cap: at h=86 the old 15px kernel took a real line's
         # mask to 0.646 > 0.62, the mask was rejected, and the segment
         # fell back to a visible blur rectangle.  11px keeps 0.589.
-        dil = max(5, min(11, round(h * 0.16)))
+        dil = max(5, min(11, round(h * 0.16))) | 1  # odd kernel: even dilate anchors off-centre
         mask = cv2.dilate(seed, np.ones((dil, dil), np.uint8))
+        # Dense CJK line (370s acceptance frame): 11px dilation merged
+        # 12 glyphs + white robe into 61% coverage, the backend policy
+        # then chose an 80% fill mask and Telea painted a rectangular
+        # band.  Shrink dilation until coverage is glyph-like again;
+        # 5px still swallows the outline (residual 0.0036 vs 0.021).
+        while dil > 5 and float(np.mean(mask > 0)) > 0.45:
+            dil -= 2
+            mask = cv2.dilate(seed, np.ones((dil, dil), np.uint8))
         cap = INPAINT_MAX_MASK_COVERAGE
     if not _validate_inpaint_mask(mask, roi.shape, max_coverage=cap):
         return None
@@ -4568,7 +4576,11 @@ def _inpaint_roi(cv2, np, roi, mask):
     # Quarter-res Telea measured ~19x cheaper than half-res on the real
     # 383s video with equal glyph residual/collateral; half-res was the
     # deadline eater that forced the blur rectangle over the tail.
-    scale = 0.25 if cw >= 80 else 1.0
+    # Dense mask (370s): quarter-res Telea left a readable outline
+    # ghost; half-res removed it with no band.  Sparse masks keep
+    # quarter-res speed.
+    dense = float(np.mean(cmask > 0)) > 0.25
+    scale = (0.5 if dense else 0.25) if cw >= 80 else 1.0
     if scale < 1.0:
         small = cv2.resize(crop, (max(8, int(cw * scale)), max(4, int(ch * scale))),
                            interpolation=cv2.INTER_AREA)
@@ -4580,7 +4592,9 @@ def _inpaint_roi(cv2, np, roi, mask):
     else:
         fixed = cv2.inpaint(crop, cmask, max(2, min(9, round(h / 10))), cv2.INPAINT_TELEA)
     out = roi.copy()
-    out[y0:y1, x0:x1] = _alpha_blend_mask(cv2, np, crop, fixed, cmask)
+    # Binary composite: alpha feathering let the dark outline ghost
+    # through at mask edges (370s); fixed has no glyphs inside mask.
+    out[y0:y1, x0:x1] = _composite_mask(cv2, np, crop, fixed, cmask, dilate=3)
     return out
 
 
@@ -4820,7 +4834,7 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             # successive lines/scenes, and the first line's glyph mask
             # applied minutes later left glyphs uncovered and then
             # escalated the whole segment to a blur rectangle.
-            _bucket = int(t // 2) if t is not None else 0
+            _bucket = int(t) if t is not None else 0  # 1s: 2s bucket reused prior line's mask -> 370s band
             key = (_plate_key(box)[0], round(_interval[0], 2),
                    round(_interval[1], 2), _bucket)
             seg = segments.get(key)
@@ -4834,7 +4848,7 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     # Polygon constrains damage only if it still contains
                     # most glyph evidence; otherwise keep the glyph mask.
                     if float(np.mean(constrained > 0)) >= \
-                            0.65 * float(np.mean(mask > 0)):
+                            0.88 * float(np.mean(mask > 0)):
                         mask = constrained
                 if mask is not None:
                     quality['mask_coverage_total'] += float(np.mean(mask > 0))
@@ -4857,11 +4871,14 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     seg = {'rect': (x0, y0, x1, y1), 'mask': mask,
                            'strategy': 'glyph'}
                 segments[key] = seg
+                if len(segments) > 48:  # prune stale masks/copies (RAM)
+                    for _old in list(segments)[:-32]:
+                        segments.pop(_old, None)
             if seg['strategy'] == 'band' or seg['mask'] is None:
                 fixed = _blur_roi(cv2, np, roi, seg['mask'])
                 quality['blurred'] += 1
             elif (not gate and t is not None and seg.get('last_fixed') is not None
-                    and 0 < t - seg.get('last_t', -9) <= (0.21 if state.get('cheap_deadline') else 0.13)
+                    and 0 < t - seg.get('last_t', -9) <= (0.21 if state.get('cheap_deadline') else 0.09)
                     and seg['last_fixed'].shape == roi.shape):
                 # Alternate-frame reuse: subtitle glyphs are static and
                 # the background inside the mask barely moves in 40 ms.
@@ -4871,18 +4888,18 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                 outside = seg['mask'][::2, ::2] == 0
                 diff = np.abs(roi[::2, ::2].astype(np.int16)
                               - seg['last_ref'][::2, ::2].astype(np.int16))
-                if float(diff[outside].mean()) <= (15.0 if state.get('cheap_deadline') else 8.0):
+                if float(diff[outside].mean()) <= (15.0 if state.get('cheap_deadline') else 3.0):  # 8.0 reused stale robe -> 370s band
                     fixed = _composite_mask(cv2, np, roi, seg['last_fixed'],
                                             seg['mask'], dilate=3)
                     seg['_reused'] = True
                     quality['telea_fill' if seg['strategy'] == 'fill'
                             else 'telea_glyph'] += 1
                 else:
-                    fixed = _inpaint_roi(cv2, np, roi, seg['mask'])
+                    fixed = (_edge_fill_roi(cv2, np, roi, seg['mask']) if seg['strategy'] == 'edge' else _inpaint_roi(cv2, np, roi, seg['mask']))
                     quality['telea_fill' if seg['strategy'] == 'fill'
                             else 'telea_glyph'] += 1
             else:
-                fixed = _inpaint_roi(cv2, np, roi, seg['mask'])
+                fixed = (_edge_fill_roi(cv2, np, roi, seg['mask']) if seg['strategy'] == 'edge' else _inpaint_roi(cv2, np, roi, seg['mask']))
                 quality['telea_fill' if seg['strategy'] == 'fill'
                         else 'telea_glyph'] += 1
             if gate:
@@ -4899,9 +4916,16 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                             fixed = _inpaint_roi(cv2, np, roi, fill)
                             quality['telea_fill'] += 1
                     elif seg['strategy'] == 'fill':
-                        seg['strategy'] = 'band'
-                        fixed = _blur_roi(cv2, np, roi, seg['mask'])
-                        quality['blurred'] += 1
+                        # Never escalate a masked segment to a blur
+                        # rectangle (370s band): edge-fill preserves
+                        # vertical structure Telea smears, and the
+                        # glyph mask keeps damage off the background.
+                        glyph = _text_glyph_mask(cv2, np, roi)
+                        if glyph is not None:
+                            seg['mask'] = glyph
+                        seg['strategy'] = 'edge'
+                        fixed = _edge_fill_roi(cv2, np, roi, seg['mask'])
+                        quality['telea_glyph'] += 1
             if t is not None and seg.get('mask') is not None \
                     and not seg.pop('_reused', False):
                 seg['last_fixed'], seg['last_ref'], seg['last_t'] = \
@@ -4948,7 +4972,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v14-cheap-deadline'}
+               'version': 'segment-plate-v17-reuse-guard'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -5057,10 +5081,40 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
              'cheap_deadline': force_blur_from_start}
     done, inpainted, started = 0, 0, entry_started  # budget counts plates too
     partial_until = None  # set when the deadline stops inpainting
+    # Reader/writer threads: single-threaded decode->inpaint->encode
+    # left ffmpeg idle during Telea and Python idle during pipe I/O;
+    # bounded queues overlap all three without unbounded RAM.
+    import queue as _queue
+    import threading as _threading
+    _in_q, _out_q = _queue.Queue(maxsize=8), _queue.Queue(maxsize=8)
+    _io_error = []
+    def _reader():
+        try:
+            while True:
+                raw = decode.stdout.read(frame_bytes)
+                if len(raw) < frame_bytes:
+                    break
+                _in_q.put(raw)
+        except Exception as exc:  # noqa: BLE001
+            _io_error.append(exc)
+        finally:
+            _in_q.put(None)
+    def _writer():
+        try:
+            while True:
+                raw = _out_q.get()
+                if raw is None:
+                    break
+                encode.stdin.write(raw)
+        except Exception as exc:  # noqa: BLE001
+            _io_error.append(exc)
+    _rt = _threading.Thread(target=_reader, daemon=True, name='vdt-reader')
+    _wt = _threading.Thread(target=_writer, daemon=True, name='vdt-writer')
+    _rt.start(); _wt.start()
     try:
         while True:
-            raw = decode.stdout.read(frame_bytes)
-            if len(raw) < frame_bytes:
+            raw = _in_q.get()
+            if raw is None:
                 break
             if partial_until is None and time.monotonic() - started > budget:
                 partial_until = done / fps
@@ -5094,11 +5148,11 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
                 # Residual gate costs ~13ms/checked frame on the VM;
                 # 1 check/second still escalates a bad segment quickly
                 # without eating the inpaint budget (was 4/second).
-                state['gate_frame'] = (partial_until is None and done % max(1, int(fps * 2)) == 0)
+                state['gate_frame'] = (partial_until is None and done % max(1, int(fps)) == 0)
                 frame, used = inpaint_frame_boxes(frame, active, (w, h), o, state, t=t)
                 inpainted += used
                 raw = buf
-            encode.stdin.write(raw)
+            _out_q.put(raw)
             done += 1
             if progress and done % max(1, int(fps)) == 0:
                 progress(min(0.98, done / total_frames))
@@ -5116,6 +5170,8 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
             log(f'Che text tự nhiên gặp lỗi {type(e).__name__}: {e}; không thay bằng dải mờ.')
         return None
     finally:
+        _out_q.put(None)
+        _wt.join(timeout=120)
         try:
             decode.stdout.close()
         except Exception:
@@ -5126,6 +5182,8 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
     except Exception:
         pass
     encode.wait(timeout=120)
+    if _io_error and log:
+        log(f'Che text tự nhiên lỗi pipe: {_io_error[0]}')
     tmp = job / (out_name + '.tmp.mp4')
     if encode.returncode or not tmp.is_file() or tmp.stat().st_size == 0 or not inpainted:
         tmp.unlink(missing_ok=True)

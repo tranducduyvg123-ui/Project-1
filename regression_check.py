@@ -395,7 +395,7 @@ def check_voice_ocr_aspect_subtitle_regressions():
     assert P.INPAINT_MAX_MASK_COVERAGE <= 0.62
     pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
     for needle in ('inpaint_ocr_source', '_text_glyph_mask', 'INPAINT_TELEA',
-                   'segment-plate-v14-cheap-deadline', "('inpaint', 'none', cleaned)"):
+                   'segment-plate-v17-reuse-guard', "('inpaint', 'none', cleaned)"):
         assert needle in pipe_src, needle
     assert 'opencv-python-headless' in (ROOT / 'requirements.txt').read_text(encoding='utf-8')
     # Speed: detector-only OCR (no cls/rec), parallel engines, learned
@@ -897,7 +897,7 @@ def check_segment_sync_regressions():
     src = (ROOT / 'pipeline.py').read_text('utf-8')
     for needle in ('word_timestamps=True', 'context_before', 'max_chars',
                    'Hard no-overlap guard', 'Bit-reversal',
-                   'residual quality gate runs only on sampled frames', 'segment-plate-v14-cheap-deadline'):
+                   'residual quality gate runs only on sampled frames', 'segment-plate-v17-reuse-guard'):
         assert needle in src, needle
     assert 'state.clear()' not in src
 
@@ -1018,7 +1018,7 @@ def check_core_reset_acceptance():
     assert "('detailed', 'ocr_bbox'" not in pipe_src
     assert "('simple', 'ocr_bbox'" not in pipe_src
     assert "tag='ocrsimple'" not in pipe_src and "tag='ocr', use_enable" not in pipe_src
-    assert 'segment-plate-v14-cheap-deadline' in pipe_src and 'partial_until' in pipe_src
+    assert 'segment-plate-v17-reuse-guard' in pipe_src and 'partial_until' in pipe_src
     # Defaults agree: OCR inpaint everywhere, reset preset included.
     assert "'cover_mode': 'ocr_bbox'" in pipe_src
     assert "= 'ocr_bbox'" in main_src
@@ -1144,7 +1144,7 @@ def check_local_ocr_optimization_spec():
         [([[0, 0], [10, 0], [10, 10]], '', .91)], 960, 720) == []
     # Backend policy is deterministic and mask validation is strict.
     assert P._inpaint_backend_policy(.05, (50, 600)) == 'telea_glyph'
-    assert P._inpaint_backend_policy(.5, (50, 600)) == 'telea_fill'
+    assert P._inpaint_backend_policy(.6, (50, 600)) == 'telea_fill'  # dense-mask threshold raised: 370s glyph mask 0.48 must not fill-band
     assert P._inpaint_backend_policy(.5, (50, 600), True) == 'lama_plate'
     try:
         import numpy as np
@@ -1455,7 +1455,7 @@ def _cover95_guards():
     import pathlib as _pl
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
-        assert 'segment-plate-v14-cheap-deadline' in pipe and 'partial_until' in pipe
+        assert 'segment-plate-v17-reuse-guard' in pipe and 'partial_until' in pipe
         assert "('detailed', 'ocr_bbox'" not in pipe
         assert "('simple', 'ocr_bbox'" not in pipe
 _cover95_guards()
