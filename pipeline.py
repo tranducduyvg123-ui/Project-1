@@ -4201,7 +4201,7 @@ _LAMA_SESSION_TRIED = False
 _LAMA_DOWNLOAD_THREAD = None
 
 
-def _glyph_components(cv2, np, cand, h, w):
+def _glyph_components(cv2, np, cand, h, w, strict=False):
     """Glyph-like connected components of a candidate mask.
 
     Returns (seed_mask, score, components).  Components touching the ROI
@@ -4216,9 +4216,19 @@ def _glyph_components(cv2, np, cand, h, w):
     comps = []
     for i in range(1, count):
         x, y, cw, ch, area = [int(v) for v in stats[i]]
-        if not (0.20 * h <= ch <= 1.08 * h and cw <= max(2.8 * h, 24)
+        if not ((0.10 * h if strict else 0.20 * h) <= ch <= 1.08 * h
+                and cw <= max(2.8 * h, 24)
                 and max(4, 0.0012 * w * h) <= area <= 0.18 * w * h
                 and area / max(1, cw * ch) <= 0.92):
+            continue
+        if strict and not (y >= 0.08 * h and y + ch <= 0.96 * h
+                           and ch <= 0.82 * h and cw <= 1.15 * h):
+            # Real subtitle glyphs sit on a baseline inside the padded
+            # ROI; bright/dark background masses touching the ROI top
+            # or spanning its full height are clothing/walls, and
+            # including them made the mask cover ~59% of the ROI --
+            # Telea then painted a flat rectangular smear (and cost
+            # ~28 ms/frame).  Strict geometry keeps only glyph cores.
             continue
         keep[i] = True
         comps.append((x, y, cw, ch, area))
@@ -4290,11 +4300,17 @@ def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
     candidates = [cv2.inRange(gray, t, 255) for t in (165, 195, 220)]
     candidates += [cv2.inRange(gray, 0, t) for t in (45, 70, 95)]
-    scored = [_glyph_components(cv2, np, c, h, w) for c in candidates]
-    seed, score, comps = max(scored, key=lambda item: item[1])
-    # Union the opposite polarity too: white core + black outline are both
-    # glyph; single-polarity masks leave the other half readable.
-    for other_seed, other_score, other_comps in scored:
+    scored = [_glyph_components(cv2, np, c, h, w, strict=True)
+              for c in candidates]
+    # Pick the winning polarity group (bright cores vs dark cores) and
+    # union only within it.  Unioning the opposite polarity pulled in
+    # dark clothing / bright walls behind the line, inflating coverage
+    # to ~0.59 and producing the rectangular smear; the outline around
+    # the winning core is swallowed by dilation instead.
+    groups = (scored[:3], scored[3:])
+    group = max(groups, key=lambda g: max(item[1] for item in g))
+    seed, score, comps = max(group, key=lambda item: item[1])
+    for other_seed, other_score, other_comps in group:
         if other_score > 0.25 * score:
             seed = cv2.bitwise_or(seed, other_seed)
             comps = comps + other_comps
@@ -4313,16 +4329,15 @@ def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
         # the OCR box geometry is more reliable than stroke colour.
         mask = np.zeros((h, w), np.uint8)
         if comps:
-            pad = max(2, round(h * 0.18))
+            pad = max(2, round(h * 0.10))
             for (cx, cy, cw, ch, _a) in comps:
                 cv2.rectangle(mask, (max(0, cx - pad), max(0, cy - pad)),
                               (min(w - 1, cx + cw + pad), min(h - 1, cy + ch + pad)), 255, -1)
-            # Bridge glyph boxes on the same line so inter-glyph outline
-            # fragments are covered too, without masking the full ROI width.
-            ys, xs = np.where(mask > 0)
-            if len(xs):
-                cv2.rectangle(mask, (int(xs.min()), int(ys.min())),
-                              (int(xs.max()), int(ys.max())), 255, -1)
+            # No full-line bridge rectangle: it turned the whole line
+            # into one flat block.  A small horizontal dilation covers
+            # inter-glyph outline fragments while keeping background
+            # texture between glyphs.
+            mask = cv2.dilate(mask, np.ones((3, 7), np.uint8))
         else:
             inset_y = max(1, round(h * 0.06))
             cv2.rectangle(mask, (0, inset_y), (w - 1, h - 1 - inset_y), 255, -1)
@@ -4332,7 +4347,7 @@ def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
         # over the cap: at h=86 the old 15px kernel took a real line's
         # mask to 0.646 > 0.62, the mask was rejected, and the segment
         # fell back to a visible blur rectangle.  11px keeps 0.589.
-        dil = max(3, min(11, round(h * 0.14)))
+        dil = max(5, min(11, round(h * 0.16)))
         mask = cv2.dilate(seed, np.ones((dil, dil), np.uint8))
         cap = INPAINT_MAX_MASK_COVERAGE
     if not _validate_inpaint_mask(mask, roi.shape, max_coverage=cap):
@@ -4349,7 +4364,7 @@ def _glyph_residual(cv2, np, roi):
     best = 0.0
     for cand in [cv2.inRange(gray, t, 255) for t in (180, 210)] + \
             [cv2.inRange(gray, 0, t) for t in (55, 85)]:
-        seed, _score, comps = _glyph_components(cv2, np, cand, h, w)
+        seed, _score, comps = _glyph_components(cv2, np, cand, h, w, strict=True)
         if comps:
             best = max(best, float(np.mean(seed > 0)))
     return best
@@ -4487,7 +4502,11 @@ def _composite_mask(cv2, np, dst, src, mask, dilate=0):
 def _alpha_blend_mask(cv2, np, dst, src, mask):
     """True alpha feather; only for src with no glyphs (blurred ROI)."""
     alpha = cv2.GaussianBlur(mask, (0, 0), 1.5).astype(np.float32) / 255.0
-    alpha = np.maximum(alpha, (mask > 0).astype(np.float32))
+    # Full strength only in the eroded core; the outer ~2px feather
+    # into the original frame so the patch edge does not read as a
+    # rectangle outline.  (src has no glyphs, so feathering is safe.)
+    core = cv2.erode(mask, np.ones((5, 5), np.uint8)) > 0
+    alpha = np.maximum(alpha, core.astype(np.float32))
     return (src.astype(np.float32) * alpha[:, :, None]
             + dst.astype(np.float32) * (1.0 - alpha[:, :, None])).astype(np.uint8)
 
@@ -4530,21 +4549,36 @@ def _lama_inpaint_roi(session, cv2, np, roi, mask):
 
 
 def _inpaint_roi(cv2, np, roi, mask):
-    """Half-resolution Telea on the glyph mask, feather-blended back."""
+    """Half-resolution Telea on the glyph mask, feather-blended back.
+
+    Works on the mask bounding box (+context margin) instead of the
+    whole padded ROI, and does not dilate again -- the mask builder
+    already swallowed the outline.  The extra 5px dilation plus
+    full-ROI float blending were pure cost and widened the smear.
+    """
     h, w = roi.shape[:2]
-    mask = cv2.dilate(mask, np.ones((5, 5), np.uint8))
-    scale = 0.5 if w >= 480 else 1.0
+    ys, xs = np.where(mask > 0)
+    if len(xs) == 0:
+        return roi
+    mx, my = 16, 10
+    x0, x1 = max(0, int(xs.min()) - mx), min(w, int(xs.max()) + mx + 1)
+    y0, y1 = max(0, int(ys.min()) - my), min(h, int(ys.max()) + my + 1)
+    crop, cmask = roi[y0:y1, x0:x1], mask[y0:y1, x0:x1]
+    ch, cw = crop.shape[:2]
+    scale = 0.5 if cw >= 200 else 1.0
     if scale < 1.0:
-        small = cv2.resize(roi, (max(8, w // 2), max(4, h // 2)),
+        small = cv2.resize(crop, (max(8, cw // 2), max(4, ch // 2)),
                            interpolation=cv2.INTER_AREA)
-        smask = cv2.resize(mask, (small.shape[1], small.shape[0]),
+        smask = cv2.resize(cmask, (small.shape[1], small.shape[0]),
                            interpolation=cv2.INTER_NEAREST)
         smask = cv2.dilate(smask, np.ones((3, 3), np.uint8))
         fixed = cv2.resize(cv2.inpaint(small, smask, max(2, min(7, round(h / 12))), cv2.INPAINT_TELEA),
-                           (w, h), interpolation=cv2.INTER_LINEAR)
+                           (cw, ch), interpolation=cv2.INTER_LINEAR)
     else:
-        fixed = cv2.inpaint(roi, mask, max(2, min(9, round(h / 10))), cv2.INPAINT_TELEA)
-    return _alpha_blend_mask(cv2, np, roi, fixed, mask)  # feather outside dilated mask only
+        fixed = cv2.inpaint(crop, cmask, max(2, min(9, round(h / 10))), cv2.INPAINT_TELEA)
+    out = roi.copy()
+    out[y0:y1, x0:x1] = _alpha_blend_mask(cv2, np, crop, fixed, cmask)
+    return out
 
 
 def _inpaint_roi_ns(cv2, np, roi, mask):
@@ -4821,6 +4855,27 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             if seg['strategy'] == 'band' or seg['mask'] is None:
                 fixed = _blur_roi(cv2, np, roi, seg['mask'])
                 quality['blurred'] += 1
+            elif (not gate and t is not None and seg.get('last_fixed') is not None
+                    and 0 < t - seg.get('last_t', -9) <= 0.09
+                    and seg['last_fixed'].shape == roi.shape):
+                # Alternate-frame reuse: subtitle glyphs are static and
+                # the background inside the mask barely moves in 40 ms.
+                # Reuse only when the visible background outside the
+                # mask is near-identical; motion/scene change forces a
+                # fresh inpaint.  Halves Telea cost on long videos.
+                outside = seg['mask'] == 0
+                diff = np.abs(roi.astype(np.int16)
+                              - seg['last_ref'].astype(np.int16))
+                if float(diff[outside].mean()) <= 8.0:
+                    fixed = _composite_mask(cv2, np, roi, seg['last_fixed'],
+                                            seg['mask'], dilate=3)
+                    seg['_reused'] = True
+                    quality['telea_fill' if seg['strategy'] == 'fill'
+                            else 'telea_glyph'] += 1
+                else:
+                    fixed = _inpaint_roi(cv2, np, roi, seg['mask'])
+                    quality['telea_fill' if seg['strategy'] == 'fill'
+                            else 'telea_glyph'] += 1
             else:
                 fixed = _inpaint_roi(cv2, np, roi, seg['mask'])
                 quality['telea_fill' if seg['strategy'] == 'fill'
@@ -4842,6 +4897,10 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                         seg['strategy'] = 'band'
                         fixed = _blur_roi(cv2, np, roi, seg['mask'])
                         quality['blurred'] += 1
+            if t is not None and seg.get('mask') is not None \
+                    and not seg.pop('_reused', False):
+                seg['last_fixed'], seg['last_ref'], seg['last_t'] = \
+                    fixed.copy(), roi.copy(), t
         frame[y0:y1, x0:x1] = fixed
         used += 1
     return frame, used
@@ -4884,7 +4943,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v12-det-max960'}
+               'version': 'segment-plate-v13-strict-glyph'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
