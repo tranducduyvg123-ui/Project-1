@@ -4643,6 +4643,27 @@ def _boundary_score(cv2, np, roi, mask):
                         roi[inner].astype(np.int16).mean(0)).mean())
 
 
+def _fragment_cleanup(cv2, np, roi):
+    """Remove small bright outline fragments left after glyph inpaint.
+
+    Dense CJK lines (370s frame) left tiny white outline shards the
+    strict glyph seed missed; dilating the whole mask turned the line
+    into a thick band.  Only small bright components are re-inpainted.
+    """
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    seed = cv2.inRange(gray, 200, 255)
+    count, labels, stats, _cent = cv2.connectedComponentsWithStats(seed, 8)
+    mask = np.zeros(seed.shape, np.uint8)
+    for i in range(1, count):
+        _x, _y, w, h, area = stats[i]
+        if area <= 80 and w <= 24 and h <= 16:
+            mask[labels == i] = 255
+    if int((mask > 0).sum()) <= 20:
+        return roi
+    mask = cv2.dilate(mask, np.ones((5, 5), np.uint8))
+    return _inpaint_roi(cv2, np, roi, mask)
+
+
 def _blur_roi(cv2, np, roi, mask=None):
     """Last-resort exact-box blur: text must not survive a failed mask."""
     # The 1/16 downscale already destroys glyphs; a 71px Gaussian on
@@ -4930,7 +4951,7 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     and not seg.pop('_reused', False):
                 seg['last_fixed'], seg['last_ref'], seg['last_t'] = \
                     fixed.copy(), roi.copy(), t
-        frame[y0:y1, x0:x1] = fixed
+        frame[y0:y1, x0:x1] = _fragment_cleanup(cv2, np, fixed)
         used += 1
     return frame, used
 
@@ -4972,7 +4993,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v17-reuse-guard'}
+               'version': 'segment-plate-v18-fragment-cleanup'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -5108,6 +5129,11 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
                 encode.stdin.write(raw)
         except Exception as exc:  # noqa: BLE001
             _io_error.append(exc)
+            # Encoder died (e.g. disk full): drain the queue so the
+            # main loop never deadlocks on a full _out_q.put().
+            while True:
+                if _out_q.get() is None:
+                    break
     _rt = _threading.Thread(target=_reader, daemon=True, name='vdt-reader')
     _wt = _threading.Thread(target=_writer, daemon=True, name='vdt-writer')
     _rt.start(); _wt.start()
@@ -5152,6 +5178,8 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
                 frame, used = inpaint_frame_boxes(frame, active, (w, h), o, state, t=t)
                 inpainted += used
                 raw = buf
+            if _io_error:
+                raise RuntimeError(f'pipe che text lỗi: {_io_error[0]}')
             _out_q.put(raw)
             done += 1
             if progress and done % max(1, int(fps)) == 0:
