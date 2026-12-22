@@ -4363,17 +4363,80 @@ def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
     return mask
 
 
-def _glyph_residual(cv2, np, roi):
-    """Fraction of ROI still covered by glyph-like seed components."""
+def _subtitle_presence(cv2, np, roi):
+    """True when the ROI really contains outlined subtitle glyphs.
+
+    Tracked OCR intervals over-merge successive lines/scenes: on Luis's
+    383s video ~1/3 of active box-seconds had no subtitle at all, yet
+    the mask erased clothing patterns (palm-tree shorts, paisley) and
+    the residual gate counted that background as leftover glyphs.
+    Burned-in subtitles are a bright core with a dark outline (or the
+    reverse); require glyph-like strict components whose surrounding
+    ring is mostly the opposite polarity.  Half-resolution keeps the
+    check ~1ms so absent segments can recheck every frame and catch a
+    line that starts mid-second.
+    """
+    if roi.shape[0] < 12 or roi.shape[1] < 24:
+        return True  # too small to judge: never skip cover
+    small = cv2.resize(roi, (max(32, roi.shape[1] // 2),
+                             max(16, roi.shape[0] // 2)),
+                       interpolation=cv2.INTER_AREA)
+    h, w = small.shape[:2]
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    for cand, bright in ((cv2.inRange(gray, 195, 255), True),
+                         (cv2.inRange(gray, 0, 70), False)):
+        seed, _score, comps = _glyph_components(cv2, np, cand, h, w,
+                                                strict=True)
+        if not comps:
+            continue
+        frac = float(np.mean(seed > 0))
+        if frac < 0.006:
+            continue
+        ring = (cv2.dilate(seed, np.ones((5, 5), np.uint8)) > 0) & (seed == 0)
+        if int(ring.sum()) < 20:
+            continue
+        ring_frac = float(np.mean(gray[ring] < 90)) if bright else \
+            float(np.mean(gray[ring] > 180))
+        if (frac >= 0.008 and ring_frac >= 0.08) or \
+                (frac >= 0.03 and ring_frac >= 0.03):
+            return True
+        # Thin-outline text: half-res dilutes the outline ring to
+        # background grey, but glyph bottoms still share one baseline
+        # (background motifs scatter: bottom std 0.4-1.3x glyph height
+        # vs <=0.2x for real lines on Luis's video).
+        if frac >= 0.015 and len(comps) >= 4:
+            bottoms = np.array([y + ch for _x, y, _w, ch, _a in comps],
+                               dtype=np.float64)
+            heights = np.array([ch for _x, _y, _w, ch, _a in comps],
+                               dtype=np.float64)
+            if float(bottoms.std()) <= max(2.0, 0.22 * float(np.median(heights))):
+                return True
+    return False
+
+
+def _glyph_residual(cv2, np, roi, zone=None):
+    """Fraction of ROI still covered by glyph-like seed components.
+
+    With ``zone`` (the segment mask) only residual inside its dilation
+    counts: striped walls / packaging print elsewhere in the ROI are
+    background, and counting them made the gate escalate segments
+    whose glyphs were already gone (identical residual for every
+    strategy at 36s/134s on Luis's video).
+    """
     h, w = roi.shape[:2]
     if h < 8 or w < 16:
         return 0.0
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    allowed = None
+    if zone is not None and zone.shape[:2] == (h, w):
+        allowed = cv2.dilate(zone, np.ones((15, 15), np.uint8)) > 0
     best = 0.0
     for cand in [cv2.inRange(gray, t, 255) for t in (180, 210)] + \
             [cv2.inRange(gray, 0, t) for t in (55, 85)]:
         seed, _score, comps = _glyph_components(cv2, np, cand, h, w, strict=True)
         if comps:
+            if allowed is not None:
+                seed = np.where(allowed, seed, 0)
             best = max(best, float(np.mean(seed > 0)))
     return best
 
@@ -4871,8 +4934,32 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             quality['blurred'] += 1
             used += 1
             continue
+        # Segment key first: presence gate needs it before plates.
+        _interval = next(((a, b) for a, b in _box_intervals(box)
+                          if t is None or a - 0.3 <= t <= b + 0.3),
+                         _box_intervals(box)[0] if _box_intervals(box) else (0, 0))
+        _bucket = int(t) if t is not None else 0  # 1s mask refresh
+        key = (_plate_key(box)[0], round(_interval[0], 2),
+               round(_interval[1], 2), _bucket)
+        seg = segments.get(key)
+        if seg is None or seg.get('strategy') == 'absent':
+            # Over-merged intervals stay active through scenes with no
+            # subtitle; inpainting then only erases background pattern.
+            # Absent segments recheck every frame (~1ms) so a line
+            # starting mid-second is still caught on its first frame.
+            if not _subtitle_presence(cv2, np, roi):
+                if seg is None:
+                    segments[key] = {'rect': (x0, y0, x1, y1),
+                                     'mask': None, 'strategy': 'absent'}
+                    if len(segments) > 48:
+                        for _old in list(segments)[:-32]:
+                            segments.pop(_old, None)
+                quality['absent'] = int(quality.get('absent') or 0) + 1
+                continue
+            if seg is not None:
+                segments.pop(key, None)
+                seg = None
         fixed = None
-        seg = None
         frag_zone = None
         for plate in plates.get(_plate_key(box), []):
             if t is not None and not (plate['a'] - 0.3 <= t <= plate['b'] + 0.3):
@@ -4892,26 +4979,15 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             # Plate composites are quality-checked on sampled frames too;
             # a plate that leaves glyph residual falls through to Telea.
             quality['checked'] += 1
-            before = _glyph_residual(cv2, np, roi)
-            after = _glyph_residual(cv2, np, fixed)
+            before = _glyph_residual(cv2, np, roi, zone=frag_zone)
+            after = _glyph_residual(cv2, np, fixed, zone=frag_zone)
             if after > 0.012 and after > 0.25 * max(before, 1e-9):
                 quality['failed'] += 1
                 fixed = None
         if fixed is None:
-            # Mask/strategy are per tracked INTERVAL: the same geometry
-            # reused minutes later has different glyphs/background, and
-            # reusing the first segment's mask left later text uncovered.
-            _interval = next(((a, b) for a, b in _box_intervals(box)
-                              if t is None or a - 0.3 <= t <= b + 0.3),
-                             _box_intervals(box)[0] if _box_intervals(box) else (0, 0))
-            # Refresh the mask every ~2s: merged boxes can span many
-            # successive lines/scenes, and the first line's glyph mask
-            # applied minutes later left glyphs uncovered and then
-            # escalated the whole segment to a blur rectangle.
-            _bucket = int(t) if t is not None else 0  # 1s: 2s bucket reused prior line's mask -> 370s band
-            key = (_plate_key(box)[0], round(_interval[0], 2),
-                   round(_interval[1], 2), _bucket)
-            seg = segments.get(key)
+            # Mask/strategy per tracked interval + 1s bucket: merged
+            # boxes span successive lines/scenes, and reusing an old
+            # line's mask left glyphs uncovered / escalated to blur.
             if seg is None or seg['rect'] != (x0, y0, x1, y1):
                 # First frame of this segment: decide mask + strategy once.
                 mask = _text_glyph_mask(cv2, np, roi)
@@ -4987,14 +5063,14 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                         else 'telea_glyph'] += 1
             if gate:
                 quality['checked'] += 1
-                before = _glyph_residual(cv2, np, roi)
+                before = _glyph_residual(cv2, np, roi, zone=seg.get('mask'))
                 # Judge the frame that actually ships: fragment cleanup
                 # runs after this gate, and escalation below redoes the
                 # same frame.  Counting the pre-escalation residual as
                 # failed understated real cover (82.7% reported vs
                 # 91.6% final-residual on Luis's 383s video).
                 fixed = _fragment_cleanup(cv2, np, fixed, _frag_zone(cv2, np, seg))
-                after = _glyph_residual(cv2, np, fixed)
+                after = _glyph_residual(cv2, np, fixed, zone=seg.get('mask'))
                 attempts = 0
                 while (after > 0.012 and after > 0.25 * max(before, 1e-9)
                        and attempts < 2):
@@ -5008,12 +5084,10 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                         quality['telea_fill'] += 1
                     elif seg['strategy'] == 'fill':
                         # Never escalate a masked segment to a blur
-                        # rectangle (370s band): edge-fill preserves
-                        # vertical structure Telea smears, and the
-                        # glyph mask keeps damage off the background.
-                        glyph = _text_glyph_mask(cv2, np, roi)
-                        if glyph is not None:
-                            seg['mask'] = glyph
+                        # rectangle (370s band): edge-fill on the fill
+                        # mask preserves vertical structure Telea
+                        # smears (fill-edge residual 0.003-0.005 vs
+                        # glyph-edge 0.015-0.030 at 32s/352s).
                         seg['strategy'] = 'edge'
                         cand = _edge_fill_roi(cv2, np, roi, seg['mask'])
                         quality['telea_glyph'] += 1
@@ -5027,7 +5101,7 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     else:
                         break
                     cand = _fragment_cleanup(cv2, np, cand, _frag_zone(cv2, np, seg))
-                    cand_after = _glyph_residual(cv2, np, cand)
+                    cand_after = _glyph_residual(cv2, np, cand, zone=seg.get('mask'))
                     if cand_after < after:
                         fixed, after = cand, cand_after
                 if after > 0.012 and after > 0.25 * max(before, 1e-9):
@@ -5080,7 +5154,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v19-gate-retry'}
+               'version': 'segment-plate-v20-presence'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -5367,6 +5441,20 @@ def _inpaint_unit_check():
     # A solid block filling the box is not glyphs: mask rejected.
     block = np.full((90, 560, 3), (240, 240, 240), np.uint8)
     assert _text_glyph_mask(cv2, np, block) is None
+    # Presence gate: outlined subtitle present, plain/patterned
+    # background absent (over-merged intervals must not erase it).
+    assert _subtitle_presence(cv2, np, roi)
+    assert not _subtitle_presence(cv2, np, block)
+    pattern = np.full((90, 560, 3), (235, 235, 230), np.uint8)
+    for px in range(30, 560, 70):  # palm-tree-like dark motifs, no outline pair
+        cv2.circle(pattern, (px, 45), 16, (40, 110, 70), -1)
+    assert not _subtitle_presence(cv2, np, pattern)
+    dark_text = np.full((90, 560, 3), (230, 230, 225), np.uint8)
+    cv2.putText(dark_text, 'HELLO', (180, 60),
+                cv2.FONT_HERSHEY_SIMPLEX, 1.4, (255, 255, 255), 8, cv2.LINE_AA)
+    cv2.putText(dark_text, 'HELLO', (180, 60),
+                cv2.FONT_HERSHEY_SIMPLEX, 1.4, (10, 10, 10), 3, cv2.LINE_AA)
+    assert _subtitle_presence(cv2, np, dark_text)
     # Regression (2026-12-21 render): white CJK-style glyphs with black
     # outline over a dark suit background.  The old white+black union
     # mask merged into the suit and was rejected, leaving text visible.
