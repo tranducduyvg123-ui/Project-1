@@ -224,3 +224,50 @@ plate cost ~2-4s expected but unmeasured), moving-text decay and
 busy-background word leftovers from the diverse audit remain open,
 Acer Nitro speed/NVENC/real API/TTS/batch evidence still required.
 Do not send a non-final build to Luis.
+
+## 9. Release-gate follow-up from f1db760 (2026-12-23, not final)
+
+Three independent audits (speed, cover, adversarial) on f1db760 found:
+LaMa plates stale/rejected (3s chunks, diff gate 40) shipping Telea
+smudge under a readability-only gate; LaMa batching identical-output
+speed win; and reproduced fake-COMPLETED paths (ASR silent drops +
+partial word timestamps, translation cache exact-count bypass, OCR
+zone-only exception swallowed to zero boxes, sampled-fingerprint cache
+collisions, inpaint reuse duration-only, 1/1 quality-gate failure
+passing).
+
+Fixed in this round:
+- LaMa prepare/finish split + batched plates (batch 4 when >=2.5GB RAM available,
+  else 2; singles fallback), plate chunks 3s -> 2s, candidate pool
+  56 -> 72, composite stale-diff gate 40 -> 24.
+- ASR: dropped-segment accounting + relaxed re-pass when strict filter
+  eats >15% of speech duration; partial word timestamps (<70% text
+  coverage) fall back to full segment text; CJK script overrides a
+  non-CJK detected language so translation is not skipped.
+- OCR zone-only (or zero-evidence) engine failure raises instead of
+  returning zero boxes and exporting original text.
+- Full streaming content fingerprint (pipeline + jobs) replacing
+  sampled head/mid/tail; OCR/inpaint cache versions bumped.
+- Translation cache reuse requires exact translated line count, not
+  just aligned_src metadata.
+- Inpaint cache reuse requires duration within 1s both ways plus
+  matching size/fps; quality gate fails at 1 failed frame when >15%.
+
+Regression: 19/19 groups + ci_check OK (new f1 group: partial-word
+text retention, fingerprint collision, OCR zone raise, source guards).
+
+Full 383.5s real video after this round (VM, cached OCR boxes):
+22 LaMa plates in 119s plate window, inpaint 6825 region passes,
+LaMa 504 composites (fresher 2s plates + diff<=24 gate reject more
+stale plates; f1db760 had 1084 composites from 3s/diff<=40), internal
+gate 248/266 (93.2%, was 246/275=89.5%), absent-checked 156, wall
+303.0s (was 295.0s). Hard frames t2/t30/t366/t370 visually clean of
+readable text with small smudge remaining at t366/t370. This is a
+freshness-vs-coverage trade, not proven ~95% natural.
+
+Still NOT final: naturalness
+(~95%) denominator, sweep-plate class (t366), TTS content proof,
+translation language-ID, burned-subtitle pixel proof, deadlines/
+pause/cancel hardening, and all Acer Nitro evidence (NVENC, real
+API/TTS, UI, batch, Luis confirmation) remain open. Do not send a
+non-final build to Luis.

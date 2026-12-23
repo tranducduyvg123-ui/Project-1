@@ -183,19 +183,15 @@ def _stage_budgets(duration_seconds):
 
 
 def _source_fingerprint(path):
-    """Sampled content fingerprint for cross-job cache reuse.
+    """Full streaming content fingerprint for cross-job cache reuse.
 
-    Hashes size + head/middle/tail 1 MiB samples: the old version read the
-    whole file (hundreds of MB) on every job despite the 'sampled' claim.
-    Collision risk is negligible for cache keying with size included.
+    Sampled head/mid/tail hashing collided for files differing outside
+    the samples, reusing another video's transcript/translation cache.
     """
-    path = Path(path)
-    size = path.stat().st_size
-    digest = hashlib.sha256(str(size).encode())
-    with path.open('rb') as fh:
-        for offset in (0, max(0, size // 2 - 512 * 1024), max(0, size - 1024 * 1024)):
-            fh.seek(offset)
-            digest.update(fh.read(1024 * 1024))
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b''):
+            digest.update(chunk)
     return digest.hexdigest()
 
 
@@ -553,7 +549,8 @@ def process(jid):
                 tr = None
                 if isinstance(_tr_cached, dict) \
                         and _tr_cached.get('aligned_src') == len(segs) \
-                        and isinstance(_tr_cached.get('segs'), list):
+                        and isinstance(_tr_cached.get('segs'), list) \
+                        and len(_tr_cached['segs']) == len(segs):
                     tr = _tr_cached['segs']
                 elif isinstance(_tr_cached, list) \
                         and len(_tr_cached) == len(segs):

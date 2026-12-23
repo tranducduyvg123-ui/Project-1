@@ -484,7 +484,7 @@ def check_voice_ocr_aspect_subtitle_regressions():
     assert P.INPAINT_MAX_MASK_COVERAGE <= 0.62
     pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
     for needle in ('inpaint_ocr_source', '_text_glyph_mask', 'INPAINT_TELEA',
-                   'segment-plate-v36-color-presence-plate3s-ocr640', "('inpaint', 'none', cleaned)"):
+                   'segment-plate-v38-batch2s-fullhash', "('inpaint', 'none', cleaned)"):
         assert needle in pipe_src, needle
     assert 'opencv-python-headless' in (ROOT / 'requirements.txt').read_text(encoding='utf-8')
     # Speed: detector-only OCR (no cls/rec), parallel engines, learned
@@ -1014,7 +1014,7 @@ def check_segment_sync_regressions():
     src = (ROOT / 'pipeline.py').read_text('utf-8')
     for needle in ('word_timestamps=True', 'context_before', 'max_chars',
                    'Hard no-overlap guard', 'Bit-reversal',
-                   'residual quality gate runs only on sampled frames', 'segment-plate-v36-color-presence-plate3s-ocr640',
+                   'residual quality gate runs only on sampled frames', 'segment-plate-v38-batch2s-fullhash',
                    'Judge the frame that actually ships', '_frag_zone'):
         assert needle in src, needle
     assert 'state.clear()' not in src
@@ -1156,7 +1156,7 @@ def check_core_reset_acceptance():
     assert "('detailed', 'ocr_bbox'" not in pipe_src
     assert "('simple', 'ocr_bbox'" not in pipe_src
     assert "tag='ocrsimple'" not in pipe_src and "tag='ocr', use_enable" not in pipe_src
-    assert 'segment-plate-v36-color-presence-plate3s-ocr640' in pipe_src and 'partial_until' in pipe_src
+    assert 'segment-plate-v38-batch2s-fullhash' in pipe_src and 'partial_until' in pipe_src
     # Defaults agree: OCR inpaint everywhere, reset preset included.
     assert "'cover_mode': 'ocr_bbox'" in pipe_src
     assert "= 'ocr_bbox'" in main_src
@@ -1612,13 +1612,48 @@ def check_late_segment_sync_regressions():
     assert 'Voice-consistency gate' in src
     assert 'force_exact_blur' in src
     assert 'không lưu cache vùng che' in src
-    assert 'ocr-cache-v15-wide-geometry' in src
+    assert 'ocr-cache-v16-fullhash' in src
     # Detector must not upscale crops (RapidOCR default limit_type=min
     # turned a caption crop into ~2920x736 and ate the deadline), the
     # learned-zone crop-only path and uniform-prefix scan order stay.
     assert "'det_limit_type': 'max'" in src
     assert 'crop_only=crop_only' in src
     assert 'Bit-reversal' in src
+
+
+def check_release_gate_f1_regressions():
+    # Partial word timestamps keep full segment text.
+    segs = P.normalize_segments([{'start': 0, 'end': 4,
+        'text': 'alpha beta gamma delta epsilon zeta eta theta',
+        'words': [{'start': 0, 'end': .5, 'word': 'alpha'},
+                  {'start': .5, 'end': 1, 'word': 'beta'}]}])
+    assert 'theta' in ' '.join(x['text'] for x in segs), segs
+    # Full fingerprint: files differing outside old samples differ.
+    with tempfile.TemporaryDirectory() as td:
+        a = pathlib.Path(td) / 'a.bin'; b = pathlib.Path(td) / 'b.bin'
+        data = bytearray(b'x' * (3 * 1024 * 1024))
+        a.write_bytes(data); data[2 * 1024 * 1024] = 121; b.write_bytes(data)
+        assert P._content_fingerprint(a) != P._content_fingerprint(b)
+    # OCR zone-only engine failure must raise, not return zero boxes.
+    try:
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as td:
+            img = pathlib.Path(td) / 'f.png'
+            Image.new('RGB', (320, 180), 'white').save(img)
+            class Boom:
+                def text_det(self, _x): raise RuntimeError('zone boom')
+            try:
+                P._rapidocr_detect_frame(Boom(), img, crop_only='bottom')
+                raise AssertionError('zone failure swallowed')
+            except RuntimeError as exc:
+                assert 'zone boom' in str(exc)
+    except ImportError:
+        pass  # pre-dependency CI: source guard below still applies
+    src = (ROOT / 'pipeline.py').read_text('utf-8')
+    jobs = (ROOT / 'jobs.py').read_text('utf-8')
+    assert '_lama_inpaint_rois' in src and 'start + 2.0' in src
+    assert "len(_tr_cached['segs']) == len(segs)" in jobs
+    assert 'failed >= 1 and failed > 0.15 * checked' in src
 
 
 CHECKS = (
@@ -1646,6 +1681,8 @@ CHECKS = (
      check_late_segment_sync_regressions),
     ('quality gate: voice/subtitle/cover/output fail-closed (synthetic media)',
      lambda: __import__('qa_check').run_qa_checks()),
+    ('release gate f1: ASR/cache/OCR-zone/LaMa-batch fail-closed',
+     check_release_gate_f1_regressions),
 )
 
 
@@ -1692,7 +1729,7 @@ def _cover95_guards():
     import pathlib as _pl
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
-        assert 'segment-plate-v36-color-presence-plate3s-ocr640' in pipe and 'partial_until' in pipe
+        assert 'segment-plate-v38-batch2s-fullhash' in pipe and 'partial_until' in pipe
         assert "('detailed', 'ocr_bbox'" not in pipe
         assert "('simple', 'ocr_bbox'" not in pipe
 _cover95_guards()

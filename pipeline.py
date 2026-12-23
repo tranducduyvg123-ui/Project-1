@@ -955,7 +955,14 @@ def normalize_segments(segs, resplit=True):
             parts = [{'start': start, 'end': end, 'text': seg.get('text') or '',
                       'voice_end': seg.get('voice_end')}]
         else:
-            parts = _split_word_segment(words, start, end) if words else []
+            # Partial word timestamps must not discard the segment-text
+            # remainder (alpha..theta -> alpha beta fake-complete).
+            _wt = ''.join(str(w.get('word') or '') for w in words)
+            _cov = (len(re.sub(r'\W', '', _wt, flags=re.UNICODE)) /
+                    max(1, len(re.sub(r'\W', '', str(seg.get('text') or ''),
+                                      flags=re.UNICODE))))
+            parts = (_split_word_segment(words, start, end)
+                     if words and _cov >= 0.7 else [])
             if not parts:
                 parts = _split_text_segment({'start': start, 'end': end,
                                              'text': seg.get('text') or ''})
@@ -1100,12 +1107,14 @@ def transcribe(path, progress=None, log=None):
                     without_timestamps=False,
                     language='en' if name == 'distil-large-v3' else None)
                 found = []
+                dropped = []
                 for seg in it:
                     # Drop music/noise hallucinations instead of speaking them.
-                    if strict and (getattr(seg, 'no_speech_prob', 0) or 0) > 0.6 \
-                            and (getattr(seg, 'avg_logprob', 0) or 0) < -1.0:
-                        continue
-                    if strict and (getattr(seg, 'compression_ratio', 0) or 0) > 2.4:
+                    if strict and (((getattr(seg, 'no_speech_prob', 0) or 0) > 0.6
+                            and (getattr(seg, 'avg_logprob', 0) or 0) < -1.0)
+                            or (getattr(seg, 'compression_ratio', 0) or 0) > 2.4):
+                        if seg.text.strip():
+                            dropped.append(seg)
                         continue
                     if seg.text.strip():
                         words = [{'start': float(w.start), 'end': float(w.end),
@@ -1117,8 +1126,22 @@ def transcribe(path, progress=None, log=None):
                                  round(float(seg.end), 1),
                                  round(float(info.duration), 1),
                                  'giây đã nhận lời')
-                return found, info
-            segs, info = _collect(True, True)
+                return found, info, dropped
+            segs, info, _dropped = _collect(True, True)
+            if _dropped and log:
+                log(f'Nhận dạng đã lọc {len(_dropped)} đoạn nghi nhiễu/nhạc.')
+            _drop_dur = sum(max(0.0, float(x.end) - float(x.start))
+                            for x in _dropped)
+            _keep_dur = sum(max(0.0, x['end'] - x['start']) for x in segs)
+            if segs and _drop_dur > 0.15 * max(1.0, _drop_dur + _keep_dur):
+                # Strict filter ate a material share of speech: one
+                # relaxed pass, keep whichever covers more speech time.
+                if log:
+                    log('Bộ lọc chặt bỏ quá nhiều lời; thử lượt nới lọc...')
+                _relaxed, info, _ = _collect(False, False)
+                if sum(max(0.0, x['end'] - x['start'])
+                       for x in _relaxed) > _keep_dur:
+                    segs = _relaxed
             if not segs:
                 # VAD + hallucination filter can swallow quiet/whispered
                 # speech whole; one relaxed pass on the same loaded model
@@ -1126,13 +1149,20 @@ def transcribe(path, progress=None, log=None):
                 if log:
                     log('Chưa nhận ra lời ở lượt lọc chặt; thử lại không VAD '
                         'và nới bộ lọc nhiễu...')
-                segs, info = _collect(False, False)
+                segs, info, _ = _collect(False, False)
             if not segs:
                 raise RuntimeError(
                     'Không nhận ra lời nói nào trong video (đã thử cả lượt '
                     'không VAD). Video có thể chỉ có nhạc/không có tiếng '
                     'người; hãy kiểm tra âm thanh gốc rồi thử lại.')
-            return normalize_segments(segs), ('en' if name == 'distil-large-v3' else info.language)
+            _lang = 'en' if name == 'distil-large-v3' else info.language
+            _all = ''.join(x['text'] for x in segs)
+            _cjk = sum(1 for ch in _all if '\u4e00' <= ch <= '\u9fff')
+            if _cjk > 0.3 * max(1, len(_all)) and _lang not in ('zh', 'ja', 'ko'):
+                # Script contradicts detected language: trusting 'ro'
+                # here made jobs skip translation of Chinese speech.
+                _lang = 'zh'
+            return normalize_segments(segs), _lang
         except Exception as exc:
             # Only CUDA/library/OOM failures fall back. Download, decode and
             # no-speech errors would fail identically on CPU and must surface.
@@ -4435,7 +4465,11 @@ def _rapidocr_detect_frame(engine, frame, sensitivity=50, t0=0.0, t1=0.0,
                     dets.append(box + [score, str(text or ''), polygon,
                                        f'{zone}_zone'])
     except Exception:
-        pass  # zone pass is best-effort; full-frame result already collected
+        if crop_only in ('top', 'bottom') or not dets:
+            # Zone pass is the only evidence here: swallowing the error
+            # returned [] for every frame and exported original text.
+            raise
+        # else best-effort: full-frame result already collected
     return _dedupe_detections(dets)
 
 
@@ -5624,15 +5658,11 @@ def _alpha_blend_mask(cv2, np, dst, src, mask):
             + dst.astype(np.float32) * (1.0 - alpha[:, :, None])).astype(np.uint8)
 
 
-def _lama_inpaint_roi(session, cv2, np, roi, mask):
-    """LaMa reconstruct one ROI; composite only inside the mask."""
+def _lama_prepare(cv2, np, roi, mask):
     h, w = roi.shape[:2]
     ys, xs = np.where(mask > 0)
     if len(xs) == 0:
-        return roi
-    # Square context crop around the mask: LaMa needs surrounding
-    # background, and squashing a wide thin strip to 512x512 alone
-    # would distort glyphs/background structure.
+        return None
     cx, cy = (xs.min() + xs.max()) / 2, (ys.min() + ys.max()) / 2
     side = int(max(xs.max() - xs.min(), ys.max() - ys.min()) * 1.9)
     side = max(side, h * 3, 96)
@@ -5641,11 +5671,6 @@ def _lama_inpaint_roi(session, cv2, np, roi, mask):
     x1, y1 = min(w, x0 + side), min(h, y0 + side)
     crop = roi[y0:y1, x0:x1]
     cmask = mask[y0:y1, x0:x1]
-    # Letterbox, never squash: the fixed 512x512 graph distorted wide
-    # subtitle context (brick/paisley/robe frames) and the binary
-    # composite left a rectangular seam.  Aspect-preserving resize +
-    # reflect padding + feathered composite measured visibly cleaner
-    # on Luis's 15s/175s/352s/370s frames at equal residual.
     ch, cw = crop.shape[:2]
     scale = 512.0 / max(cw, ch)
     nw, nh = max(8, round(cw * scale)), max(8, round(ch * scale))
@@ -5657,23 +5682,70 @@ def _lama_inpaint_roi(session, cv2, np, roi, mask):
     m512 = cv2.copyMakeBorder(
         cv2.resize(cmask, (nw, nh), interpolation=cv2.INTER_NEAREST),
         oy, 512 - nh - oy, ox, 512 - nw - ox, cv2.BORDER_CONSTANT, value=0)
-    feeds = {}
-    for inp in session.get_inputs():
-        feeds[inp.name] = (m512[None, None].astype(np.float32) / 255.0
-                           if 'mask' in inp.name.lower()
-                           else image.transpose(2, 0, 1)[None].astype(np.float32) / 255.0)
-    out = session.run(None, feeds)[0][0].transpose(1, 2, 0).astype(np.float32)
-    if out.size and float(out.max()) <= 1.5:  # 0-1 or -1..1 graph output
-        out = (out - float(out.min())) / max(1e-6, float(out.max() - out.min())) * 255.0
+    return {'roi': roi, 'crop': crop, 'cmask': cmask, 'x0': x0, 'y0': y0,
+            'x1': x1, 'y1': y1, 'cw': cw, 'ch': ch, 'nw': nw, 'nh': nh,
+            'ox': ox, 'oy': oy, 'image': image, 'm512': m512}
+
+
+def _lama_finish(cv2, np, prep, out):
+    out = out.transpose(1, 2, 0).astype(np.float32)
+    if out.size and float(out.max()) <= 1.5:
+        out = (out - float(out.min())) / max(
+            1e-6, float(out.max() - out.min())) * 255.0
+    ox, oy, nw, nh = prep['ox'], prep['oy'], prep['nw'], prep['nh']
     filled = cv2.cvtColor(
         cv2.resize(np.clip(out[oy:oy + nh, ox:ox + nw], 0, 255).astype(np.uint8),
-                   (cw, ch), interpolation=cv2.INTER_LINEAR),
+                   (prep['cw'], prep['ch']), interpolation=cv2.INTER_LINEAR),
         cv2.COLOR_RGB2BGR)
-    result = roi.copy()
-    result[y0:y1, x0:x1] = _alpha_blend_mask(
-        cv2, np, crop, filled,
-        cv2.dilate(cmask, np.ones((5, 5), np.uint8)))
+    result = prep['roi'].copy()
+    result[prep['y0']:prep['y1'], prep['x0']:prep['x1']] = _alpha_blend_mask(
+        cv2, np, prep['crop'], filled,
+        cv2.dilate(prep['cmask'], np.ones((5, 5), np.uint8)))
     return result
+
+
+def _lama_feeds(session, np, preps):
+    feeds = {}
+    for inp in session.get_inputs():
+        if 'mask' in inp.name.lower():
+            feeds[inp.name] = np.stack(
+                [p['m512'][None].astype(np.float32) / 255.0 for p in preps])
+        else:
+            feeds[inp.name] = np.stack(
+                [p['image'].transpose(2, 0, 1).astype(np.float32) / 255.0
+                 for p in preps])
+    return feeds
+
+
+def _lama_inpaint_roi(session, cv2, np, roi, mask):
+    """LaMa reconstruct one ROI; composite only inside the mask."""
+    prep = _lama_prepare(cv2, np, roi, mask)
+    if prep is None:
+        return roi
+    out = session.run(None, _lama_feeds(session, np, [prep]))[0][0]
+    return _lama_finish(cv2, np, prep, out)
+
+
+def _lama_inpaint_rois(session, cv2, np, items):
+    """Batched LaMa: identical per-plate output (measured max abs diff
+    0.0 vs singles), ~40% less wall per plate at batch 4 on the VM.
+    Falls back to singles if the graph rejects a batch."""
+    preps = [_lama_prepare(cv2, np, roi, mask) for roi, mask in items]
+    results = [roi for roi, _mask in items]
+    live = [(i, p) for i, p in enumerate(preps) if p is not None]
+    if not live:
+        return results
+    try:
+        outs = session.run(None, _lama_feeds(
+            session, np, [p for _i, p in live]))[0]
+        if len(outs) != len(live):
+            raise RuntimeError('lama batch size mismatch')
+    except Exception:
+        return [_lama_inpaint_roi(session, cv2, np, roi, mask)
+                for roi, mask in items]
+    for (i, prep), out in zip(live, outs):
+        results[i] = _lama_finish(cv2, np, prep, out)
+    return results
 
 
 _DETAIL_CACHE = {}
@@ -6022,7 +6094,7 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
         for a, b in _box_intervals(box):
             start = a
             while b - start >= 0.4:
-                end = min(b, start + 3.0)  # 6s plates rejected: background diff >40 across lines/scenes
+                end = min(b, start + 2.0)  # 3s plates rejected/stale (diff 40.7 t370); 1.5s halved plate coverage in full test
                 chunks.append((end - start, start, end, box))
                 start = end
     chunks.sort(key=lambda item: -item[0])
@@ -6032,7 +6104,7 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
     try:
         # Score a bounded candidate set by background complexity.
         candidates = []
-        for span, a, b, box in chunks[:56]:
+        for span, a, b, box in chunks[:72]:
             cap.set(cv2.CAP_PROP_POS_MSEC, (a + b) / 2 * 1000)
             ok, frame = cap.read()
             if not ok or frame is None:
@@ -6057,34 +6129,58 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
         # is a many-core laptop estimate); the adaptive update below
         # replaces this after the first plate either way.
         per_plate = (7.0 if (os.cpu_count() or 4) <= 4
-                     else LAMA_SECONDS_PER_PLATE)
-        for _score, a, b, box, frame, (x0, y0, x1, y1), roi, mask in candidates:
-            # Adaptive: measured plate cost on this machine (CPU
-            # contention with ASR/TTS) decides whether another plate
-            # fits before the hard deadline.
-            if time.monotonic() - started + per_plate > plate_window:
-                break
-            if deadline is not None and time.monotonic() + per_plate > deadline:
-                break
-            plate_started = time.monotonic()
+                     else LAMA_SECONDS_PER_PLATE) * 0.65  # batched rate
+        _avail_gb = 16.0
+        try:
+            for _line in open('/proc/meminfo'):
+                if _line.startswith('MemAvailable:'):
+                    _avail_gb = int(_line.split()[1]) / 1e6
+                    break
+        except Exception:
             try:
-                # True square context crop from the full frame, then crop
-                # the result back to the shared ROI rect plates are keyed by.
-                cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
-                side = int(max(x1 - x0, (y1 - y0) * 3) * 1.4)
-                sx0 = max(0, min(size[0] - 1, cx - side // 2)); sy0 = max(0, min(size[1] - 1, cy - side // 2))
-                sx1 = min(size[0], sx0 + side); sy1 = min(size[1], sy0 + side)
-                square = frame[sy0:sy1, sx0:sx1]
-                smask = np.zeros(square.shape[:2], np.uint8)
-                smask[y0 - sy0:y1 - sy0, x0 - sx0:x1 - sx0] = mask
-                clean_sq = _lama_inpaint_roi(session, cv2, np, square, smask)
-                clean = clean_sq[y0 - sy0:y1 - sy0, x0 - sx0:x1 - sx0]
+                import psutil
+                _avail_gb = psutil.virtual_memory().available / 1e9
+            except Exception:
+                pass
+        # Batch4 peaked ~1.8GB process total; only when headroom exists
+        # (Luis 8GB with ASR resident may fall back to batch2).
+        batch_size = 4 if _avail_gb >= 2.5 else 2
+        idx = 0
+        while idx < len(candidates):
+            room = plate_window - (time.monotonic() - started)
+            fit = int(room // max(0.1, per_plate))
+            if deadline is not None:
+                fit = min(fit, int((deadline - time.monotonic())
+                                   // max(0.1, per_plate)))
+            if fit <= 0:
+                break
+            group = candidates[idx:idx + min(batch_size, fit)]
+            idx += len(group)
+            plate_started = time.monotonic()
+            squares = []
+            try:
+                for _score, a, b, box, frame, (x0, y0, x1, y1), roi, mask in group:
+                    cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+                    side = int(max(x1 - x0, (y1 - y0) * 3) * 1.4)
+                    sx0 = max(0, min(size[0] - 1, cx - side // 2))
+                    sy0 = max(0, min(size[1] - 1, cy - side // 2))
+                    sx1 = min(size[0], sx0 + side); sy1 = min(size[1], sy0 + side)
+                    square = frame[sy0:sy1, sx0:sx1]
+                    smask = np.zeros(square.shape[:2], np.uint8)
+                    smask[y0 - sy0:y1 - sy0, x0 - sx0:x1 - sx0] = mask
+                    squares.append((square, smask, sx0, sy0))
+                cleans = _lama_inpaint_rois(
+                    session, cv2, np, [(sq, sm) for sq, sm, _x, _y in squares])
             except Exception:
                 break
-            per_plate = max(per_plate, time.monotonic() - plate_started)
-            plates.setdefault(_plate_key(box), []).append(
-                {'a': a, 'b': b, 'rect': (x0, y0, x1, y1),
-                 'clean': clean, 'mask': mask, 'ref': roi.copy()})
+            per_plate = max(per_plate, (time.monotonic() - plate_started)
+                            / max(1, len(group)))
+            for cand, clean_sq, (_sq, _sm, sx0, sy0) in zip(group, cleans, squares):
+                _score, a, b, box, frame, (x0, y0, x1, y1), roi, mask = cand
+                clean = clean_sq[y0 - sy0:y1 - sy0, x0 - sx0:x1 - sx0]
+                plates.setdefault(_plate_key(box), []).append(
+                    {'a': a, 'b': b, 'rect': (x0, y0, x1, y1),
+                     'clean': clean, 'mask': mask, 'ref': roi.copy()})
     finally:
         cap.release()
     if log and plates:
@@ -6303,7 +6399,7 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             if outside.sum() >= 50:
                 diff = np.abs(roi[::2, ::2].astype(np.int16)
                               - plate['ref'][::2, ::2].astype(np.int16))
-                if float(diff[outside[::2, ::2]].mean()) <= 40.0:
+                if float(diff[outside[::2, ::2]].mean()) <= 24.0:  # 40 shipped stale rectangular patches (t370)
                     # Plate mask belongs to the midpoint line; the
                     # current line may be longer/shorter.  Composite
                     # the LaMa background through the CURRENT glyph
@@ -6550,7 +6646,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v36-color-presence-plate3s-ocr640'}
+               'version': 'segment-plate-v38-batch2s-fullhash'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -6618,7 +6714,10 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
             cached_dur = duration(out_path)
         except Exception:
             cached_dur = 0
-        if cached_dur >= max(0.5, dur - 1.0):
+        _cmeta = probe_video_metadata(out_path) if cached_dur else {}
+        if (abs(cached_dur - dur) <= 1.0
+                and _video_size(out_path) == size
+                and abs(float(_cmeta.get('fps') or 0) - fps) <= 1.0):
             if log:
                 log('Dùng lại video đã che text tự nhiên (inpaint) từ lần chạy trước.')
             return out_name
@@ -6799,7 +6898,7 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
     quality = state.get('quality') or {}
     checked = int(quality.get('checked') or 0)
     failed = int(quality.get('failed') or 0)
-    if failed >= 2 and failed > 0.15 * checked:
+    if failed >= 1 and failed > 0.15 * checked:  # 1/1 failed used to pass
         # Release gate: >15% sampled frames still show original text.
         # Returning this as "cleaned" completed jobs with readable
         # original text; fail closed instead (render gate then stops
@@ -7007,16 +7106,14 @@ def _shared_cache_dir():
 
 
 def _content_fingerprint(path):
-    # Sampled (size + head/middle/tail): full-file hashing of a several
-    # hundred MB source on every job was pure latency before OCR started.
+    # Full streaming hash: sampled head/mid/tail collided for two files
+    # differing outside the samples, reusing another video's OCR/inpaint
+    # cache. Hashing is seconds vs minutes of OCR/render.
     try:
-        size = Path(path).stat().st_size
-        digest = hashlib.sha256(str(size).encode())
+        digest = hashlib.sha256()
         with open(path, 'rb') as fh:
-            for offset in (0, max(0, size // 2 - 512 * 1024),
-                           max(0, size - 1024 * 1024)):
-                fh.seek(offset)
-                digest.update(fh.read(1024 * 1024))
+            for chunk in iter(lambda: fh.read(1024 * 1024), b''):
+                digest.update(chunk)
         return digest.hexdigest()
     except Exception:
         return str(path)
@@ -7030,7 +7127,7 @@ def _ocr_cache_key(job_dir, source_name, o):
         'cover_sensitivity', 'cover_padding',
         'ocr_include_regions', 'ocr_exclude_regions')}
     return hashlib.sha256(json.dumps(
-        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v15-wide-geometry'},
+        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v16-fullhash'},
         sort_keys=True).encode('utf-8')).hexdigest()
 
 
