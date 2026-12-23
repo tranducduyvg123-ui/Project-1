@@ -2066,6 +2066,37 @@ def translate(segs, target_code, log, progress=None):
                 last_err = exc
                 break
 
+        # Rescue: never burn untranslated CJK source into subtitle/voice
+        # when a bare single-line prompt can still get target text. The
+        # constrained JSON/plain prompts above can return empty for some
+        # lines on DeepSeek-like providers (Luis render 2026-12-23:
+        # 2-3/10 lines per batch kept Chinese). Accept any non-CJK
+        # result here; fidelity issues are logged, not fatal.
+        import re as _re
+        for i in range(len(batch)):
+            if best.get(i) and best_score.get(i, 99) < 5:
+                continue
+            src = str(batch[i].get('text') or '')
+            if not _re.search(r'[㐀-鿿]', src):
+                continue
+            for _try in range(2):
+                if not within_deadline():
+                    break
+                try:
+                    raw = provider_generate(
+                        'Bạn là biên dịch phụ đề.',
+                        f"Dịch câu sau sang {LANG_NAMES[target_code]}, chỉ trả bản dịch, "
+                        f"không giải thích, không giữ chữ Hán:\n{src}",
+                        max_tokens=200)
+                except Exception as exc:
+                    last_err = exc
+                    break
+                cand = _clean_translation_text(str(raw or '').strip().splitlines()[0] if str(raw or '').strip() else '')
+                if cand and not _re.search(r'[㐀-鿿]', cand):
+                    best[i] = cand
+                    best_score[i] = min(best_score.get(i, 4.0), 4.0)
+                    break
+
         fallback = 0
         translated = []
         for i, seg in enumerate(batch):
