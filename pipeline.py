@@ -540,12 +540,15 @@ def download(url, job_dir, progress=None):
         'outtmpl': str(Path(job_dir) / 'source.%(ext)s'),
         'format': 'bv*[height<=1080]+ba/b[height<=1080]/b',
         'merge_output_format': 'mp4',
-        'noplaylist': True, 'quiet': True, 'no_warnings': True,
+        'noplaylist': True, 'quiet': True, 'no_warnings': True, 'socket_timeout': 30, 'retries': 3, 'fragment_retries': 3,
         'progress_hooks': [lambda d: progress and progress(min(1,(d.get('downloaded_bytes') or 0)/max(1,d.get('total_bytes') or d.get('total_bytes_estimate') or 1)), d.get('downloaded_bytes'), d.get('total_bytes') or d.get('total_bytes_estimate'), 'byte đã tải')] if progress else [],
     }
     cookie = _cookie_opts()
     # Thử không cookie trước; nếu trang đòi cookie/đăng nhập thì tự thử lại
     # bằng nguồn cookie đã chọn trong Cài đặt (nếu có).
+    for _stale in Path(job_dir).glob('source.*'):
+        try: _stale.unlink()
+        except OSError: pass
     attempts = [{}] + ([cookie] if cookie else [])
     info = None
     for i, extra in enumerate(attempts):
@@ -553,6 +556,8 @@ def download(url, job_dir, progress=None):
             with yt_dlp.YoutubeDL({**base, **extra}) as y:
                 info = y.extract_info(url, download=True)
             break
+        except CancelledError:
+            raise
         except Exception as e:
             msg = str(e)
             last = i == len(attempts) - 1

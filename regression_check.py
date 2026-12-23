@@ -1416,6 +1416,7 @@ def check_late_segment_sync_regressions():
     assert '_collect(False, False)' in _pipe
     # gTTS has a hard timeout (requests stalls must not hang the job).
     assert "GTTS_TIMEOUT" in _pipe and "name='vdt-gtts'" in _pipe
+    assert "'socket_timeout': 30" in _pipe and "glob('source.*')" in _pipe
     # Functional: a hanging gTTS raises instead of blocking forever.
     import sys as _sys, types as _types, time as _time
     _fake = _types.ModuleType('gtts')
