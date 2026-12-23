@@ -3957,7 +3957,7 @@ def _sanitize_ocr_box(box, score=None, text=None, sensitivity=50, pad=True):
     # A wide band across the face/torso is not a subtitle line.  Rendered
     # evaluation showed such bands persisting over faces while the real
     # (small, bottom-zone) original subtitles stayed visible.
-    if 0.22 < cy < 0.62 and w > 0.55 and not (score is not None and float(score) >= 0.94 and h <= 0.055):
+    if 0.22 < cy < 0.62 and w > 0.55 and not (score is not None and float(score) >= 0.91 and h <= 0.055 and w / max(h, 1e-9) >= 8.0):
         return None
     if w > 0.86 and h > 0.085 and not (
             (cy >= 0.62 or cy <= 0.20) and h <= OCR_MAX_HEIGHT
@@ -4399,8 +4399,23 @@ def _rapidocr_detect_frame(engine, frame, sensitivity=50, t0=0.0, t1=0.0,
             # 960 max side: upscaling beyond it only gets downscaled
             # back inside RapidOCR and burns the deadline.
             scale = min(1.5, 960 / max(fw, 1))
-            crop = crop.resize((int(fw * scale), int((y1 - y0) * scale)))
-            zresult, _ = _ocr_engine_call(engine, np.asarray(crop))
+            # RapidOCR get_preprocess ignores det_limit_side_len for
+            # limit_type='max' (hardcoded 960/1500/2000), so the only
+            # way to shrink detector input is to downscale ourselves.
+            # 640-wide crop: same hits, IoU 0.905 vs 960 on Luis video.
+            if crop_only in ('top', 'bottom') and fw * scale > 640:
+                # Steady-state single-zone only: probe proved one caption
+                # zone.  Full/both-zone passes keep 960 so a small
+                # bilingual second line is not downscaled away.
+                scale = 640 / max(fw, 1)
+            from PIL import Image as _Im
+            crop = crop.resize((int(fw * scale), int((y1 - y0) * scale)), _Im.BILINEAR)
+            _det = getattr(engine, 'text_det', None)
+            if _det is not None:
+                _dt, _ = _det(np.asarray(crop))
+                zresult = _dt.tolist() if _dt is not None else []
+            else:
+                zresult, _ = _ocr_engine_call(engine, np.asarray(crop))
             for item in zresult or []:
                 try:
                     if item and isinstance(item[0], (list, tuple)) and item[0] and \
@@ -4519,6 +4534,13 @@ def _cluster_ocr_detections(raw, interval, duration, max_boxes=None,
             x1 = min(1.0, max(d[2] + d[4] for d in sub_items) + 0.006)
             y0 = max(0.0, min(d[3] for d in sub_items) - 0.004)
             y1 = min(1.0, max(d[3] + d[5] for d in sub_items) + 0.004)
+            if x1 - x0 > OCR_MAX_WIDTH:
+                # Expansion of a detected full-width line (w=.995) made
+                # w=1.0 and sanitize deleted the whole line.  Clamp the
+                # evidence box symmetrically; glyphs at the extreme edge
+                # are still inside the padded ROI/mask band.
+                _excess = (x1 - x0 - OCR_MAX_WIDTH + 1e-9) / 2
+                x0 += _excess; x1 -= _excess
             geometry = [x0, y0, x1 - x0, y1 - y0]
             tall_caption = _is_tall_caption_box(
                 geometry[0], geometry[1], geometry[2], geometry[3],
@@ -4910,7 +4932,7 @@ def _glyph_components(cv2, np, cand, h, w, strict=False):
     separates white subtitle cores from a dark suit filling the box.
     """
     count, labels, stats, _ = cv2.connectedComponentsWithStats(
-        (cand > 0).astype(np.uint8), 8)
+        cand if cand.dtype == np.uint8 else (cand > 0).astype(np.uint8), 8)
     keep = np.zeros(count, bool)
     score = 0.0
     comps = []
@@ -4938,7 +4960,8 @@ def _glyph_components(cv2, np, cand, h, w, strict=False):
         if cw > 1.8 * h:
             weight *= 0.5
         score += area * weight
-    seed = np.where(keep[labels], 255, 0).astype(np.uint8)
+    _lut = np.zeros(count, np.uint8); _lut[keep] = 255
+    seed = _lut[labels]
     return seed, score * (1.0 + min(len(comps), 14) / 14.0), comps
 
 
@@ -5243,7 +5266,7 @@ def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
     return mask
 
 
-def _subtitle_presence(cv2, np, roi, confirm=True):
+def _subtitle_presence(cv2, np, roi, confirm=True, ocr_evidence=False):
     """True when the ROI really contains outlined subtitle glyphs.
 
     Tracked OCR intervals over-merge successive lines/scenes: on Luis's
@@ -5286,6 +5309,28 @@ def _subtitle_presence(cv2, np, roi, confirm=True):
             cv2, np, _cand, _h, _w, strict=True)
         if _aligned_glyph_cluster(_comps, _h, _w, strict=True):
             return True
+    if ocr_evidence:
+        # OCR already found this line; presence must not veto coloured /
+        # mid-luma glyphs just because they lack a bright/dark luma core
+        # (red/cyan/gray-140 text shipped 100% visible while the glyph
+        # mask itself worked).  Saturation + local contrast candidates,
+        # loose aligned cluster (bold Latin fails strict fill<=0.50).
+        # Synthetic sweep keeps the strict bar above: no OCR evidence.
+        _hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        _small = cv2.resize(roi, (max(16, _w // 2), max(8, _h // 2)),
+                            interpolation=cv2.INTER_AREA)
+        _k = max(5, min(25, (_small.shape[0] // 2) | 1))
+        _dist = cv2.resize(
+            cv2.absdiff(_small, cv2.medianBlur(_small, _k)).max(axis=2),
+            (_w, _h), interpolation=cv2.INTER_NEAREST)
+        for _cand in (cv2.inRange(_gray, 140, 255),
+                      cv2.inRange(_hsv[:, :, 1], 100, 255),
+                      (_dist > 52).astype(np.uint8) * 255):
+            _seed, _score, _comps = _glyph_components(
+                cv2, np, _cand, _h, _w, strict=True)
+            if len(_comps) >= 4 and float(np.mean(_seed > 0)) >= 0.01 \
+                    and _aligned_glyph_cluster(_comps, _h, _w):
+                return True
     # Half-res absent is blind to short bright-background lines: the
     # mid-grey outline dilutes below the component thresholds and a
     # 2-glyph line (e.g. white robe/bedding frames at 328s/331s/341s/
@@ -5304,6 +5349,8 @@ def _presence_at_scale(cv2, np, small):
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     for cand, bright in ((cv2.inRange(gray, 195, 255), True),
                          (cv2.inRange(gray, 0, 70), False)):
+        if float(np.mean(cand > 0)) < 0.006:
+            continue  # seed fraction <= raw fraction: floor unreachable
         seed, _score, comps = _glyph_components(cv2, np, cand, h, w,
                                                 strict=True)
         if not comps:
@@ -5338,8 +5385,11 @@ def _presence_at_scale(cv2, np, small):
     # components sharing one baseline.  On 62 labelled present / 24
     # absent grid frames from that video this lifts presence recall
     # 56/62 -> 61/62 with no new absent false positives.
+    _cand140 = cv2.inRange(gray, 0, 140)
+    if float(np.mean(_cand140 > 0)) < 0.01:
+        return False
     seed, _score, comps = _glyph_components(
-        cv2, np, cv2.inRange(gray, 0, 140), h, w, strict=True)
+        cv2, np, _cand140, h, w, strict=True)
     if len(comps) >= 4 and float(np.mean(seed > 0)) >= 0.01:
         bottoms = np.array([y + ch for _x, y, _w, ch, _a in comps],
                            dtype=np.float64)
@@ -5520,7 +5570,7 @@ def _lama_session(log=None, allow_download=True):
     try:
         import onnxruntime as ort
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = max(1, min(8, os.cpu_count() or 4))
+        opts.intra_op_num_threads = max(2, min(4, (os.cpu_count() or 4) // 2))  # 8 oversubscribed: plate 8.0s vs 5.3s at 2 on VM
         opts.inter_op_num_threads = 1
         _LAMA_SESSION = ort.InferenceSession(
             str(model), sess_options=opts,
@@ -5626,6 +5676,9 @@ def _lama_inpaint_roi(session, cv2, np, roi, mask):
     return result
 
 
+_DETAIL_CACHE = {}
+
+
 def _detail_blend(cv2, np, roi, fixed, mask):
     """Feather-inside + detail restore for downscaled Telea output.
 
@@ -5640,13 +5693,23 @@ def _detail_blend(cv2, np, roi, fixed, mask):
     Outside the mask the original pixels are preserved exactly --
     the old binary composite replaced a 3px ring with upscaled blur.
     """
-    dist = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
+    _dc = _DETAIL_CACHE.get(id(mask))
+    if _dc is None or _dc[0] is not mask:
+        dist = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
+        _alpha = np.clip(dist / 1.2, 0, 1).astype(np.float32)
+        _inside = mask > 0
+        _ring = (cv2.dilate(mask, np.ones((15, 15), np.uint8)) > 0) & ~_inside
+        _gate = np.clip(dist / 3.0, 0, 1).astype(np.float32)
+        if len(_DETAIL_CACHE) > 4: _DETAIL_CACHE.clear()
+        _DETAIL_CACHE[id(mask)] = (mask, dist, _alpha, _inside, _ring, _gate)
+        _dc = _DETAIL_CACHE[id(mask)]
+    _, dist, _alpha_c, _inside_c, _ring_c, _gate_c = _dc
     # Alpha must reach 1 within ~1px of the mask edge: the old dist/2
     # ramp blended the original dark outline back in at the boundary
     # and the unsharp below embossed it into a readable ghost
     # (330s/370s).  Sharpen the inpainted result only, never the
     # blended output that still contains original outline pixels.
-    alpha = np.clip(dist / 1.2, 0, 1).astype(np.float32)
+    alpha = _alpha_c
     sharp = cv2.addWeighted(fixed, 2.0, cv2.GaussianBlur(fixed, (0, 0), 2),
                             -1.0, 0)
     out = cv2.blendLinear(roi, sharp, 1.0 - alpha, alpha)
@@ -5664,8 +5727,8 @@ def _detail_blend(cv2, np, roi, fixed, mask):
     out_f = out.astype(np.float32)
     gray = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY).astype(np.float32)
     lap = np.abs(cv2.Laplacian(gray, cv2.CV_32F, ksize=3))
-    inside = mask > 0
-    ring = (cv2.dilate(mask, np.ones((15, 15), np.uint8)) > 0) & ~inside
+    inside = _inside_c
+    ring = _ring_c
     if int(inside.sum()) >= 50 and int(ring.sum()) >= 50:
         deficit = float(lap[ring].mean() - lap[inside].mean())
         amp = min(2.6, deficit * 0.18)
@@ -5673,9 +5736,12 @@ def _detail_blend(cv2, np, roi, fixed, mask):
             seed = int(abs(float(roi.mean())) * 997) % 100000
             noise = np.random.default_rng(seed).standard_normal(
                 out.shape[:2], dtype=np.float32) * amp
-            gate = np.clip(dist / 3.0, 0, 1).astype(np.float32)
+            gate = _gate_c
             out_f += noise[:, :, None] * gate[:, :, None]
     return np.clip(out_f, 0, 255).astype(np.uint8)
+
+
+_BBOX_CACHE = {}
 
 
 def _inpaint_roi(cv2, np, roi, mask):
@@ -5687,12 +5753,17 @@ def _inpaint_roi(cv2, np, roi, mask):
     full-ROI float blending were pure cost and widened the smear.
     """
     h, w = roi.shape[:2]
-    ys, xs = np.where(mask > 0)
-    if len(xs) == 0:
-        return roi
+    _bc = _BBOX_CACHE.get(id(mask))
+    if _bc is None or _bc[0] is not mask:
+        ys, xs = np.where(mask > 0)
+        if len(xs) == 0:
+            return roi
+        _bc = (mask, int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max()))
+        if len(_BBOX_CACHE) > 8: _BBOX_CACHE.clear()
+        _BBOX_CACHE[id(mask)] = _bc
     mx, my = 16, 10
-    x0, x1 = max(0, int(xs.min()) - mx), min(w, int(xs.max()) + mx + 1)
-    y0, y1 = max(0, int(ys.min()) - my), min(h, int(ys.max()) + my + 1)
+    x0, x1 = max(0, _bc[1] - mx), min(w, _bc[2] + mx + 1)
+    y0, y1 = max(0, _bc[3] - my), min(h, _bc[4] + my + 1)
     crop, cmask = roi[y0:y1, x0:x1], mask[y0:y1, x0:x1]
     ch, cw = crop.shape[:2]
     # Quarter-res Telea measured ~19x cheaper than half-res on the real
@@ -5936,11 +6007,11 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
     # used.  Reserve the predicted frame-loop cost (plus margin) first;
     # plates are the luxury, the loop is the cover.  No predicted
     # estimate -> keep the old 62/38 split.
-    reserve = predicted * 1.25 if predicted else budget * 0.38
+    reserve = predicted * 1.35 if predicted else budget * 0.38
     # Cap the plate window by quality need, not by filling the budget:
     # filling 55% of a 330s budget spent 175s on 20 plates (8.75s each
     # on the VM) for diminishing returns past the most complex chunks.
-    plate_window = max(0.0, min(75.0, budget * 0.30, budget - reserve))
+    plate_window = max(0.0, min(120.0, budget * 0.40, budget - reserve))  # 75s cap left smudge chunks unplated with budget headroom
     if deadline is not None:
         plate_window = min(plate_window, max(
             0.0, deadline - time.monotonic() - reserve))
@@ -5951,7 +6022,7 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
         for a, b in _box_intervals(box):
             start = a
             while b - start >= 0.4:
-                end = min(b, start + 6.0)
+                end = min(b, start + 3.0)  # 6s plates rejected: background diff >40 across lines/scenes
                 chunks.append((end - start, start, end, box))
                 start = end
     chunks.sort(key=lambda item: -item[0])
@@ -5961,7 +6032,7 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
     try:
         # Score a bounded candidate set by background complexity.
         candidates = []
-        for span, a, b, box in chunks[:40]:
+        for span, a, b, box in chunks[:56]:
             cap.set(cv2.CAP_PROP_POS_MSEC, (a + b) / 2 * 1000)
             ok, frame = cap.read()
             if not ok or frame is None:
@@ -5978,7 +6049,7 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
             gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
             grad = float(cv2.Laplacian(gray, cv2.CV_32F).var()) ** 0.5
             coverage = float(np.mean(mask > 0))
-            score = span * (0.5 + min(2.0, grad / 25.0) + coverage)
+            score = (span ** 0.5) * (0.5 + min(1.5, grad / 60.0) + coverage)  # grad/25 saturated; span alone starved short smudge chunks
             candidates.append((score, a, b, box, frame, (x0, y0, x1, y1),
                                roi, mask))
         candidates.sort(key=lambda item: -item[0])
@@ -6126,8 +6197,12 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     _diff = np.abs(_cur.astype(np.int16)
                                    - _ref.astype(np.int16)).max(axis=2)
                     _gray = _cur.mean(axis=2)
-                    _outside = cv2.dilate(
-                        seg['mask'], np.ones((9, 9), np.uint8))[::2, ::2] == 0
+                    _outside = seg.get('_outside_half')
+                    if _outside is None or seg.get('_outside_src') is not seg['mask']:
+                        _outside = cv2.dilate(
+                            seg['mask'], np.ones((9, 9), np.uint8))[::2, ::2] == 0
+                        seg['_outside_half'] = _outside
+                        seg['_outside_src'] = seg['mask']
                     _new_seed = ((_diff > 40)
                                  & ((_gray > 180) | (_gray < 75))
                                  & _outside)
@@ -6187,7 +6262,8 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             if not _subtitle_presence(
                     cv2, np, roi,
                     confirm=(seg is None or _force_confirm
-                             or _absent_calls % 4 == 0)):
+                             or _absent_calls % 4 == 0),
+                    ocr_evidence=not _ocr_box_metadata(box).get('synthetic')):
                 if seg is None:
                     segments[key] = {'rect': (x0, y0, x1, y1),
                                      'mask': None, 'strategy': 'absent',
@@ -6350,7 +6426,11 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                 # Reuse only when the visible background outside the
                 # mask is near-identical; motion/scene change forces a
                 # fresh inpaint.  Halves Telea cost on long videos.
-                outside = seg['mask'][::2, ::2] == 0
+                outside = seg.get('_reuse_outside')
+                if outside is None or seg.get('_reuse_src') is not seg['mask']:
+                    outside = seg['mask'][::2, ::2] == 0
+                    seg['_reuse_outside'] = outside
+                    seg['_reuse_src'] = seg['mask']
                 diff = np.abs(roi[::2, ::2].astype(np.int16)
                               - seg['last_ref'][::2, ::2].astype(np.int16))
                 if float(diff[outside].mean()) <= (15.0 if state.get('cheap_deadline') else 3.0):  # 8.0 reused stale robe -> 370s band
@@ -6470,7 +6550,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v35-cluster-mask-outline-gate'}
+               'version': 'segment-plate-v36-color-presence-plate3s-ocr640'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -6863,6 +6943,20 @@ def _inpaint_unit_check():
     for gx in (300, 460):
         cv2.rectangle(shoes, (gx, 52), (gx + 44, 74), (245, 245, 245), -1)
     assert not _subtitle_presence(cv2, np, shoes)
+    # Coloured/mid-luma text with OCR evidence: presence must not veto
+    # glyphs the mask can cover (red/cyan/gray shipped 100% visible).
+    for _col in ((0, 0, 255), (255, 255, 0), (140, 140, 140)):
+        _cimg = np.full((90, 1000, 3), 120, np.uint8)
+        cv2.putText(_cimg, 'HELLO WORLD TEST', (100, 62),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.6, _col, 5, cv2.LINE_AA)
+        assert _subtitle_presence(cv2, np, _cimg, ocr_evidence=True), _col
+    # Full-width detected line survives clustering (expansion clamp).
+    def _fw(t):
+        return [t, t + 1, .002, .82, .995, .045, ((t, t + 1),), .91, 'line']
+    assert len(_cluster_ocr_detections([_fw(0), _fw(1)], 1, 2)) == 1
+    # Mid-frame karaoke line at detector-only score is coverable.
+    assert _sanitize_ocr_box((0, 1, .2, .45, .56, .05), score=.91,
+                             pad=False) is not None
     _comps = [(40 + i * 42, 26, 34, 38, 420) for i in range(8) if i != 3]
     _cluster = _aligned_glyph_cluster(_comps, 90, 560)
     assert _cluster is not None

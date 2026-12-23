@@ -172,3 +172,55 @@ blobs), internal gate 92.9% is not ~95% natural proof, Acer Nitro
 speed/NVENC/real API/TTS/UI/batch evidence still required, and
 Latin/vertical/other-resolution cover heuristics are untested.
 Do not send a non-final build to Luis.
+
+## 8. Smudge/cover-95/speed/diverse follow-up (2026-12-23, not final)
+
+Diverse synthetic audit found deterministic holes: coloured/mid-luma
+text (red/green/cyan/magenta/orange/gray140, no stroke) was
+presence-vetoed and shipped 100% visible despite a working glyph
+mask; a detected full-width line (w=.995) was deleted by cluster
+expansion to w=1.0; mid-frame wide karaoke lines could never pass
+(score>=0.94 required, detector-only score fixed 0.91). Fixed:
+presence gains saturation/local-contrast/gray>=140 candidates judged
+by loose aligned cluster only when OCR evidence exists (synthetic
+sweep keeps strict bar), cluster clamps full-width geometry,
+mid-frame exception is score>=0.91 + h<=0.055 + aspect>=8. Unit
+asserts added; plain/dot-pattern no-text still absent.
+
+Smudge root cause: dense glyph masks (coverage 0.36-0.46) force
+Telea to reconstruct structured backgrounds (paisley, robe folds,
+door frames) as flat blobs; detail-blend grain cannot restore
+structure. LaMa plates reconstruct it (texture ratio 0.90 vs 0.64,
+boundary discontinuity 3.6 vs 8.0 on 6 hard frames) but the 75s
+plate cap bought only 7 plates and 6s chunks were rejected at
+composite (background diff 58-124 > 40 across lines/scenes). Fixed:
+plate window cap 75->120s/40% budget, chunk 6->3s, candidate pool
+40->56, score sqrt(span) with unsaturated gradient term, reserve
+1.35x predicted. LaMa intra-op threads capped at cpu/2 (max 4):
+plate 8.0s -> 5.3s on VM (8 threads oversubscribed).
+
+Speed: RapidOCR ignores det_limit_side_len for limit_type='max', so
+zone crops are now pre-downscaled to 640 wide (BILINEAR, direct
+text_det) only in proven single-zone steady state: 109->69ms/frame
+interleaved on 185 real frames, no subtitle missed (2 misses were
+in-scene print), IoU 0.908. Full/both-zone passes keep 960 for
+small bilingual lines. Identical-output inpaint caches (detail-blend
+mask-static terms, mask bbox, segment outside masks, LUT seed,
+presence raw-fraction skip): ~3% wall, hash-identical frames.
+
+Full 383.5s real video after fix (VM): 22 LaMa plates (118s),
+inpaint 6808 region passes, LaMa 1084 composites (was 377), total
+inpaint 295.0s (was 248.3s; inside 330s budget, slower because more
+plates actually run), internal gate 246/275 sampled frames (89.5%;
+more frames checked than the 238 before, absent-checked 159),
+output 383.52s, no partial/blur band. Independent RapidOCR at 103
+points: only 1 frame >=2 CJK, the known in-scene carton print at
+131.5s; hard frames t2/t10/t16.8/t30/t68.6/t366 visually cleaner
+than e696331, small smudge remains (t370 robe edge, t366 blob).
+
+Still NOT final: internal gate 89.5% is not ~95% natural proof,
+inpaint wall rose on VM (plate quality bought with time; laptop
+plate cost ~2-4s expected but unmeasured), moving-text decay and
+busy-background word leftovers from the diverse audit remain open,
+Acer Nitro speed/NVENC/real API/TTS/batch evidence still required.
+Do not send a non-final build to Luis.
