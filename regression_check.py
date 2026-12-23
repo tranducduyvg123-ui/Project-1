@@ -1232,6 +1232,19 @@ def check_translation_fidelity_regressions():
         assert 'number_changed' in hard, (src, bad, hard)
     assert not P._translation_issues(seg('她今年六岁半了'),
                                      'Are șase ani și jumătate.')[0]
+    # Vietnamese homographs/dates are not facts (audit 2026-12-23):
+    # năm nay/ba mẹ/thứ hai must not burn repairs; 23/12 is a date.
+    for src, good in (('Ngày 23/12 anh ấy đến', 'A venit pe 23 decembrie.'),
+                      ('Năm nay cô ấy buồn', 'Anul acesta este tristă.'),
+                      ('Ba mẹ tôi ở nhà', 'Părinții mei sunt acasă.'),
+                      ('Thứ hai anh đến', 'Vine luni.'),
+                      ('Anh ấy có một ngôi nhà', 'Are o casă.'),
+                      ('Cô ấy ăn một nửa', 'Mănâncă jumătate.'),
+                      ('Hai phần ba số người', 'Două treimi dintre oameni.'),
+                      ('Tháng 12 trời lạnh', 'În decembrie este frig.')):
+        assert not P._translation_issues(seg(src), good)[0], (src, good)
+    assert 'number_changed' in P._translation_issues(
+        seg('Cô ấy sáu tuổi'), 'Are opt ani.')[0]
     # Negation both directions, name/brand, question.
     assert 'negation_changed' in P._translation_issues(seg('你不要去'), 'Du-te acolo.')[0]
     assert 'negation_changed' in P._translation_issues(seg('你去吧'), 'Nu te duce.')[0]
@@ -1334,7 +1347,7 @@ def check_translation_fidelity_regressions():
     # Unresolved fidelity errors are never cached as a good translation,
     # and the cache key moved so pre-fidelity translations are not reused.
     jobs_src = (ROOT / 'jobs.py').read_text('utf-8')
-    assert 'fidelity-glossary-v5' in jobs_src
+    assert 'fidelity-glossary-v6' in jobs_src
     assert '_translation_issues(_a, _b.get' in jobs_src
     assert 'không lưu cache dịch' in jobs_src
 

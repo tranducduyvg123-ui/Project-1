@@ -1442,6 +1442,21 @@ def _number_values(text):
     """
     from collections import Counter
     src = str(text or '')
+    # Vietnamese homographs that are not facts: năm nay (this year, not 5),
+    # ba mẹ (parents, not 3), thứ hai (Monday, not 2).  Masking them stops
+    # correct lines burning repair calls and being degraded by the repair.
+    src = re.sub(r'(?i)\bnăm\s+(nay|ngoái|trước|sau|kia|đó|ấy)\b', 'thời gian', src)
+    src = re.sub(r'(?i)\bba\s+(mẹ|bố|má|cha|mẹ chồng|mẹ vợ)\b', 'phụ huynh', src)
+    src = re.sub(r'(?i)\bthứ\s+(hai|ba|tư|năm|sáu|bảy)\b', 'thứ', src)
+    src = re.sub(r'(?i)\bmột\s+(khi|chút|ít|lúc|mình)\b', 'một ít', src)
+    _months = {'ianuarie':1,'februarie':2,'martie':3,'aprilie':4,'mai':5,
+               'iunie':6,'iulie':7,'august':8,'septembrie':9,'octombrie':10,
+               'noiembrie':11,'decembrie':12,'january':1,'february':2,
+               'march':3,'april':4,'june':6,'july':7,'september':9,
+               'october':10,'november':11,'december':12}
+    src = re.sub(r'(?i)\b(' + '|'.join(_months) + r')\b',
+                 lambda m: str(_months[m.group(1).casefold()]), src)
+    src = re.sub(r'(?i)\b(một|o|un)\s+(nửa|jumătate|jumatate)\b', '0,5', src)
     values = []
     # Chinese percent: 百分之六点五 = 6.5 (the % itself is checked apart).
     consumed = []
@@ -1490,10 +1505,20 @@ def _number_values(text):
         values.append(0.5)
     # Written fractions: 2/3, două treimi, trei sferturi, một nửa handled
     # by the half-word logic below.  Consumed so parts are not recounted.
+    for m in re.finditer(r'(?i)\b([^\W\d_]+|\d+)\s+phần\s+([^\W\d_]+|\d+)\b', src):
+        _n = float(m.group(1)) if m.group(1).isdigit() else _WORD_NUMBERS.get(m.group(1).casefold())
+        _d = float(m.group(2)) if m.group(2).isdigit() else _WORD_NUMBERS.get(m.group(2).casefold())
+        if _n and _d:
+            values.append(round(_n / _d, 4)); consumed.append(m.span())
     _den_words = {'treimi': 3, 'sferturi': 4, 'cincimi': 5, 'șesimi': 6,
                   'sesimi': 6, 'șeptimi': 7, 'septimi': 7, 'optimi': 8,
                   'noimi': 9, 'zecimi': 10, 'thirds': 3, 'quarters': 4}
     for m in re.finditer(r'(\d+)\s*/\s*(\d+)', src):
+        _a, _b = int(m.group(1)), int(m.group(2))
+        # 23/12 and 12/23 are dates, not fractions: both parts are facts.
+        if (_a <= 31 and _b <= 12 and _a > 12) or (_a <= 12 and 12 < _b <= 31) \
+                or re.search(r'(?i)(ngày|tháng)\s*$', src[:m.start()]):
+            values.extend([float(_a), float(_b)]); consumed.append(m.span()); continue
         if int(m.group(2)):
             values.append(round(int(m.group(1)) / int(m.group(2)), 4))
             consumed.append(m.span())
@@ -1652,7 +1677,11 @@ def _translation_issues(source, translated, target_code='ro'):
         # A lone spelled "một/one" is often just an article; do not burn a
         # repair on it when the source carried no number at all.
         extra = have - want
-        if not (not want and sum(extra.values()) == 1 and list(extra) == [1.0]):
+        missing = want - have
+        # Lone spelled "một" often renders as Romanian article o/un (not
+        # counted as a number word), so dropping it is not a fact change.
+        if not ((not want and sum(extra.values()) == 1 and list(extra) == [1.0])
+                or (not have and sum(missing.values()) == 1 and list(missing) == [1.0])):
             hard.append('number_changed')
     if re.search(r'百分|%|％', src) and not re.search(
             r'(?i)%|\b(procent|percent|phần trăm)\b', text):
