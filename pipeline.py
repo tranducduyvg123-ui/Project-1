@@ -7057,17 +7057,51 @@ def validate_voice_wav(path, segs=None, duration_seconds=0):
         raise QualityGateError(f'File giọng đọc không đọc được: {exc}')
     if rate <= 0 or frames <= 0 or width != 2:
         raise QualityGateError('File giọng đọc không có dữ liệu âm thanh hợp lệ.')
-    import numpy as np
-    audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    if channels > 1:
-        audio = audio.reshape(-1, channels).mean(axis=1)
-    wav_dur = len(audio) / float(rate)
+    # ci_check/qa_check run before dependencies are installed, so this
+    # gate must not hard-require numpy: use it when present (fast path
+    # on long dubs), otherwise fall back to stdlib PCM stats with the
+    # exact same thresholds. Skipping the voice gate in pre-dependency
+    # CI would leave the fail-closed contract untested there.
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+    if np is not None:
+        audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        if channels > 1:
+            audio = audio.reshape(-1, channels).mean(axis=1)
+        wav_dur = len(audio) / float(rate)
+        peak = float(np.abs(audio).max()) if len(audio) else 0.0
+        rms = float(np.sqrt(np.mean(np.square(audio)))) if len(audio) else 0.0
+        def _window_rms(a, b):
+            window = audio[a:max(b, a + 1)]
+            return (float(np.sqrt(np.mean(np.square(window))))
+                    if len(window) else 0.0)
+    else:
+        import array as _array
+        import math as _math
+        samples = _array.array('h')
+        samples.frombytes(raw[:len(raw) - (len(raw) % 2)])
+        if _array.array('h', [1]).tobytes() != b'\x01\x00':
+            samples.byteswap()  # WAV PCM is little-endian
+        if channels > 1:
+            frames_n = len(samples) // channels
+            audio = [sum(samples[i * channels:(i + 1) * channels])
+                     / (channels * 32768.0) for i in range(frames_n)]
+        else:
+            audio = [v / 32768.0 for v in samples]
+        wav_dur = len(audio) / float(rate)
+        peak = max((abs(v) for v in audio), default=0.0)
+        rms = (_math.sqrt(sum(v * v for v in audio) / len(audio))
+               if audio else 0.0)
+        def _window_rms(a, b):
+            window = audio[a:max(b, a + 1)]
+            return (_math.sqrt(sum(v * v for v in window) / len(window))
+                    if window else 0.0)
     if duration_seconds and abs(wav_dur - float(duration_seconds)) > max(2.0, 0.05 * float(duration_seconds)):
         raise QualityGateError(
             f'Thời lượng giọng đọc ({wav_dur:.1f}s) lệch video '
             f'({float(duration_seconds):.1f}s); không xuất lệch đồng bộ.')
-    peak = float(np.abs(audio).max()) if len(audio) else 0.0
-    rms = float(np.sqrt(np.mean(np.square(audio)))) if len(audio) else 0.0
     if peak < 0.01 or rms < 0.0005:
         raise QualityGateError('Giọng đọc gần như im lặng (không có tiếng thật); '
                                'không đánh dấu hoàn thành.')
@@ -7076,8 +7110,7 @@ def validate_voice_wav(path, segs=None, duration_seconds=0):
     for seg in speech:
         a = int(max(0.0, float(seg['start'])) * rate)
         b = int(min(wav_dur, float(seg.get('voice_end') or seg['end']) + 0.4) * rate)
-        window = audio[a:max(b, a + 1)]
-        if len(window) and float(np.sqrt(np.mean(np.square(window)))) > 0.003:
+        if _window_rms(a, b) > 0.003:
             audible += 1
     if speech and audible < len(speech):
         raise QualityGateError(

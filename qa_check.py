@@ -5,8 +5,9 @@ a requested feature (voiceover / subtitles / OCR cover / audio) that is
 missing, silent, partial or invalid must FAIL, never complete silently.
 
 Run: python qa_check.py   (also wired into regression_check.py)
-Skips media tests cleanly when ffmpeg/ffprobe/numpy are unavailable
-(pre-dependency CI), but always runs the pure-logic gate tests.
+Runs in pre-dependency CI (no numpy): the voice gate falls back to
+stdlib PCM stats there. Only the render/output media test skips, and
+only when ffmpeg/ffprobe are unavailable.
 """
 import math
 import os
