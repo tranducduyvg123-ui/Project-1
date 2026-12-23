@@ -1480,10 +1480,27 @@ def _number_values(text):
     # ba mẹ (parents, not 3), thứ hai (Monday, not 2).  Masking them stops
     # correct lines burning repair calls and being degraded by the repair.
     src = re.sub(r'(?i)\bnăm\s+(nay|ngoái|trước|sau|kia|đó|ấy)\b', 'thời gian', src)
+    # năm as the noun "year", not the digit 5: năm 2026, đầu/cuối/mỗi năm,
+    # năm mới/học, and durations (ba năm = 3 years, mười năm = 10,
+    # năm mươi năm = 50, 3 năm).  Without this the parser summed the
+    # digit into the duration (ba năm -> 8) and correct translations
+    # were flagged number_changed and sent to repair.  năm tuổi/người/
+    # giờ/ngày and tháng năm (May) keep the digit reading.
+    src = re.sub(r'(?i)\bnăm\s+(?=\d{4}\b)', 'thời gian ', src)
+    src = re.sub(r'(?i)\b(đầu|cuối|giữa|mỗi|cả|quanh|hằng|hàng|suốt|trong|vào)\s+năm\b',
+                 r'\1 thời gian', src)
+    src = re.sub(r'(?i)\bnăm\s+(mới|học)\b', 'thời gian', src)
+    src = re.sub(r'(?i)\b(không|một|mốt|hai|ba|bốn|năm|lăm|sáu|bảy|tám|chín|'
+                 r'mười|mươi|trăm|nghìn|ngàn|triệu|tỷ|nửa|\d+)\s+năm\b'
+                 r'(?!\s+(?:mươi|trăm|nghìn|ngàn|triệu|tỷ)\b)',
+                 r'\1 thời gian', src)
     src = re.sub(r'(?i)\bba\s+(mẹ|bố|má|cha|mẹ chồng|mẹ vợ)\b', 'phụ huynh', src)
     src = re.sub(r'(?i)\bthứ\s+(hai|ba|tư|năm|sáu|bảy)\b', 'thứ', src)
     src = re.sub(r'(?i)\bmột\s+(khi|chút|ít|lúc|mình)\b', 'một ít', src)
-    _months = {'ianuarie':1,'februarie':2,'martie':3,'aprilie':4,'mai':5,
+    # Romanian mai = May only in a date (5 mai, luna mai); mai târziu =
+    # later and mai mult = more are not the month, so handle it apart.
+    src = re.sub(r'(?i)(\d{1,2}\s+|luna\s+)mai\b', r'\g<1>5', src)
+    _months = {'ianuarie':1,'februarie':2,'martie':3,'aprilie':4,
                'iunie':6,'iulie':7,'august':8,'septembrie':9,'octombrie':10,
                'noiembrie':11,'decembrie':12,'january':1,'february':2,
                'march':3,'april':4,'june':6,'july':7,'september':9,
@@ -1588,27 +1605,36 @@ def _number_values(text):
     total = current = 0.0
     in_number = False
     half = False
+    last_digit = None  # unit digit just added, for the mươi tens fix
     def flush():
-        nonlocal total, current, in_number
+        nonlocal total, current, in_number, last_digit
         if in_number:
             values.append(round(total + current, 4))
-        total = current = 0.0; in_number = False
+        total = current = 0.0; in_number = False; last_digit = None
     for tok in flat:
-        if tok in _HALF_WORDS:
+        if tok in _HALF_WORDS or tok == 'rưỡi':
             half = True; flush(); continue
-        if tok in ('și', 'si', 'và', 'and') and in_number:
-            continue
+        if tok in ('și', 'si', 'và', 'and', 'lẻ', 'linh') and in_number:
+            continue  # một nghìn không trăm lẻ năm = 1005, one number
         if tok not in _WORD_NUMBERS:
             flush(); continue
         value = _WORD_NUMBERS[tok]
-        if tok in ('mươi',) and 0 < current < 10:
-            current *= 10  # hai mươi = 20, not 2 + 10
+        if tok == 'mươi' and last_digit:
+            # hai mươi = 20, bốn trăm năm mươi = 450: the digit before
+            # mươi is tens, not units (parser used to give 215/421).
+            current += last_digit * 9
+            last_digit = None
         elif value >= 100:
-            current = max(current, 1) * value
+            if current == 0 and in_number:
+                pass  # không trăm = 0 hundreds, not an implicit 100
+            else:
+                current = max(current, 1) * value
             if value >= 1000:
                 total += current; current = 0
+            last_digit = None
         else:
             current += value
+            last_digit = value if 0 < value < 10 else None
         in_number = True
     flush()
     if half:
@@ -1679,6 +1705,10 @@ def _negation_present(text):
     zh = re.sub('|'.join(_NEGATION_IDIOMS), '', src)
     if re.search(r'[不没沒别別无無未勿莫非]', zh):
         return True
+    # không as digit zero in compounds (không trăm lẻ năm = 1005,
+    # không giờ = 0 o'clock) is not negation.
+    src = re.sub(r'(?i)\bkhông\s+(trăm|mươi|mười|nghìn|ngàn|triệu|tỷ|giờ|phút)\b',
+                 'số', src)
     low = ' ' + src.casefold() + ' '
     return bool(re.search(
         r"\b(nu|nici|fără|fara|niciodată|niciodata|nimeni|nimic|n-am|n-ai|"
@@ -1748,6 +1778,13 @@ def _translation_issues(source, translated, target_code='ro'):
     if text.casefold() == src.strip().casefold() and len(text) > 3:
         soft.append('untranslated')
     if re.search(r'(?i)\b(json|translation|translated text|here is|as an ai)\b|[{}\[\]]', text):
+        hard.append('provider_artifact')
+    # Provider refusal/error text must never become subtitle/voice.
+    # Apology dialogue is exempt: source xin lỗi -> îmi pare rău is real.
+    if 'xin lỗi' not in src.casefold() and re.search(
+            r'(?i)\b(xin lỗi|tôi không thể|không thể dịch|'
+            r"i (?:cannot|can't|am unable)|unable to translate|"
+            r'rate limit|quota exceeded|invalid api key)\b', text):
         hard.append('provider_artifact')
     words = [w.casefold() for w in re.findall(r'[^\W\d_]+', text, flags=re.UNICODE)]
     if len(words) >= 6:

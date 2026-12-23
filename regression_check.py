@@ -1288,6 +1288,25 @@ def check_translation_fidelity_regressions():
         assert not P._translation_issues(seg(src), good)[0], (src, good)
     assert 'number_changed' in P._translation_issues(
         seg('Cô ấy sáu tuổi'), 'Are opt ani.')[0]
+    # năm = year noun in durations/dates (ba năm=3, not 8; năm 2026),
+    # mai târziu is not May, VN compounds hai trăm năm mươi=250,
+    # không trăm lẻ năm=1005, rưỡi = half.  năm tuổi/tháng năm keep 5.
+    for src, good in (('Ba năm sau anh quay lại', 'Trei ani mai târziu s-a întors.'),
+                      ('Cô ấy chờ mười năm', 'A așteptat zece ani.'),
+                      ('Năm 2026 họ gặp nhau', 'În 2026 s-au întâlnit.'),
+                      ('Đầu năm gia đình đoàn tụ', 'La începutul anului familia s-a reunit.'),
+                      ('Anh chờ hai trăm năm mươi ngày', 'A așteptat două sute cincizeci de zile.'),
+                      ('Một nghìn không trăm lẻ năm người', 'O mie cinci oameni.'),
+                      ('Hai năm rưỡi trôi qua', 'Au trecut doi ani și jumătate.'),
+                      ('Bé năm tuổi', 'Copilul are cinci ani.'),
+                      ('Ngày 5 tháng 5 họ cưới', 'Pe 5 mai s-au căsătorit.')):
+        assert not P._translation_issues(seg(src), good)[0], (src, good)
+    assert 'number_changed' in P._translation_issues(
+        seg('Ba năm sau'), 'Opt ani mai târziu.')[0]
+    assert 'provider_artifact' in P._translation_issues(
+        seg('Anh quay lại'), 'Xin lỗi, tôi không thể dịch câu này.')[0]
+    assert not P._translation_issues(
+        seg('Xin lỗi anh đến muộn'), 'Îmi pare rău că am întârziat.')[0]
     # Negation both directions, name/brand, question.
     assert 'negation_changed' in P._translation_issues(seg('你不要去'), 'Du-te acolo.')[0]
     assert 'negation_changed' in P._translation_issues(seg('你去吧'), 'Nu te duce.')[0]
@@ -1390,7 +1409,7 @@ def check_translation_fidelity_regressions():
     # Unresolved fidelity errors are never cached as a good translation,
     # and the cache key moved so pre-fidelity translations are not reused.
     jobs_src = (ROOT / 'jobs.py').read_text('utf-8')
-    assert 'fidelity-glossary-v6' in jobs_src
+    assert 'fidelity-glossary-v7' in jobs_src
     assert '_translation_issues(_a, _b.get' in jobs_src
     assert 'không lưu cache dịch' in jobs_src
 

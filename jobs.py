@@ -443,7 +443,7 @@ def process(jid):
                 model_key = '|'.join(os.environ.get(k, '') for k in (
                     'TRANSLATE_PROVIDER', 'CLAUDE_MODEL', 'GEMINI_MODEL', 'OPENAI_MODEL',
                     'DEEPSEEK_MODEL', 'OPENROUTER_MODEL', 'CUSTOM_MODEL', 'CUSTOM_BASE_URL'))
-                trkey = _digest({'segs': segs, 'lang': lang, 'models': model_key, 'sync': 'fidelity-glossary-v6'})
+                trkey = _digest({'segs': segs, 'lang': lang, 'models': model_key, 'sync': 'fidelity-glossary-v7'})
                 translation_cache = DATA / 'cache' / 'translation' / f'{trkey}.json'
                 tr = _cache_load(translation_cache, trkey) or _cache_load(d / f'translation-cache-{lang}.json', trkey)
                 if tr:

@@ -161,5 +161,5 @@ def _translation_fidelity_guards():
                        'TRUNG THỰC TUYỆT ĐỐI'):
             assert needle in pipe, f'translation fidelity guard lost: {needle}'
     if jobs:
-        assert 'fidelity-glossary-v6' in jobs
+        assert 'fidelity-glossary-v7' in jobs
 _translation_fidelity_guards()
