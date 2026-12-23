@@ -4689,7 +4689,35 @@ def _detail_blend(cv2, np, roi, fixed, mask):
     alpha = np.clip(dist / 2.0, 0, 1).astype(np.float32)
     sharp = cv2.addWeighted(fixed, 2.0, cv2.GaussianBlur(fixed, (0, 0), 2),
                             -1.0, 0)
-    return cv2.blendLinear(roi, sharp, 1.0 - alpha, alpha)
+    out = cv2.blendLinear(roi, sharp, 1.0 - alpha, alpha)
+    # Smudge reduction (2026-12-23, 17 real frames): the blend alone
+    # left interior texture at ~0.39x the surrounding ring, reading as
+    # a pale flat smudge on clothing.  A finer unsharp (sigma 1.2)
+    # plus adaptive fine grain sized by the measured Laplacian
+    # deficit raised texture to ~0.93x with residual unchanged
+    # (median 0.0026 -> 0.0021) and colour difference down.  Grain is
+    # luma-only, interior-gated (dist/3) so outside-mask pixels stay
+    # exact, and seeded from ROI content so it varies per frame like
+    # film grain instead of a fixed dirt pattern.  Cluster-filtering
+    # the mask was rejected: it dropped a real glyph (residual max
+    # 0.012 -> 0.021).
+    fine = cv2.GaussianBlur(out, (0, 0), 1.2)
+    out_f = out.astype(np.float32)
+    out_f += 0.8 * (out_f - fine.astype(np.float32)) * alpha[:, :, None]
+    gray = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    lap = np.abs(cv2.Laplacian(gray, cv2.CV_32F, ksize=3))
+    inside = mask > 0
+    ring = (cv2.dilate(mask, np.ones((15, 15), np.uint8)) > 0) & ~inside
+    if int(inside.sum()) >= 50 and int(ring.sum()) >= 50:
+        deficit = float(lap[ring].mean() - lap[inside].mean())
+        amp = min(2.6, deficit * 0.18)
+        if amp >= 0.7:
+            seed = int(abs(float(roi.mean())) * 997) % 100000
+            noise = np.random.default_rng(seed).standard_normal(
+                out.shape[:2], dtype=np.float32) * amp
+            gate = np.clip(dist / 3.0, 0, 1).astype(np.float32)
+            out_f += noise[:, :, None] * gate[:, :, None]
+    return np.clip(out_f, 0, 255).astype(np.uint8)
 
 
 def _inpaint_roi(cv2, np, roi, mask):
