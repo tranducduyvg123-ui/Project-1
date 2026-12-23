@@ -2513,8 +2513,15 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
                 unified.append((i, seg, text, clip, saved_voice, was_cached, plan))
         items = unified
 
-    def synth_item(item):
+    def synth_item(item, clip_override=None):
         i, seg, text, clip, saved_voice, was_cached, plan = item
+        if clip_override is not None:  # voice-unify redo: same clauses/pauses, gTTS backend
+            clip, was_cached, saved_voice = clip_override, False, ''
+            _vf = clip.with_name(clip.name + '.voice')
+            if _valid_audio(clip) and _vf.is_file():
+                _sv = _vf.read_text('utf-8').strip()
+                if _sv.startswith('gtts-'):
+                    was_cached, saved_voice = True, _sv
         if clip is None:
             return i, None, None, was_cached
         if was_cached and saved_voice:
@@ -2637,11 +2644,9 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
                     if gvoice_file.is_file() else ''
                 if g_cached and not g_cached.startswith('gtts-'):
                     gclip.unlink(missing_ok=True); g_cached = ''
-                used_g = synth(text, candidates[0], gclip, voices=candidates,
-                               log=log, label=f'Lồng tiếng câu {i + 1}/{len(segs)}',
-                               lang=lang, prefer_gtts=tts_state,
-                               tuning=(plan or {}).get('tuning', tuning),
-                               cached_voice=g_cached or None, gender=gender)
+                # Redo through synth_item so multi-clause lines keep their
+                # clause pauses/prosody instead of one flat gTTS read.
+                _gi, _gclip, used_g, _gw = synth_item(item, clip_override=gclip)
                 try:
                     gvoice_file.write_text(used_g, encoding='utf-8')
                 except OSError:

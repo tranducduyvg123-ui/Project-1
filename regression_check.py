@@ -1479,3 +1479,11 @@ def _cover95_guards():
         assert "('detailed', 'ocr_bbox'" not in pipe
         assert "('simple', 'ocr_bbox'" not in pipe
 _cover95_guards()
+
+# voice-unify redo must keep clause prosody (energetic preset rhythm)
+def _voice_unify_clause_guards():
+    import pathlib as _pl
+    pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
+    if pipe:
+        assert 'synth_item(item, clip_override=gclip)' in pipe
+_voice_unify_clause_guards()
