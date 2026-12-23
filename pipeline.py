@@ -5318,8 +5318,7 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
         _interval = next(((a, b) for a, b in _box_intervals(box)
                           if t is None or a - 0.3 <= t <= b + 0.3),
                          _box_intervals(box)[0] if _box_intervals(box) else (0, 0))
-        _bucket = (int(t * 4) if _ocr_box_metadata(box).get('synthetic')
-                   else int(t)) if t is not None else 0  # sweep mask 0.25s
+        _bucket = int(t * 4) if t is not None else 0  # mask refresh 0.25s
         key = (_plate_key(box)[0], round(_interval[0], 2),
                round(_interval[1], 2), _bucket)
         seg = segments.get(key)
@@ -5418,7 +5417,7 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                                'strategy': 'band'}
                 elif _inpaint_backend_policy(
                         float(np.mean(mask > 0)), roi.shape,
-                        lama_available=bool(plates)) in ('lama_plate', 'telea_fill'):
+                        lama_available=False) in ('lama_plate', 'telea_fill'):
                     # Dense CJK line: filled glyph band reconstructs
                     # deterministically; stroke Telea drags white cores.
                     fill = _text_glyph_mask(cv2, np, roi, fill_boxes=True)
@@ -5491,21 +5490,10 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                         cand = _inpaint_roi(cv2, np, roi, fill)
                         quality['telea_fill'] += 1
                     elif seg['strategy'] == 'fill':
-                        # Never escalate a masked segment to a blur
-                        # rectangle (370s band): edge-fill on the fill
-                        # mask preserves vertical structure Telea
-                        # smears (fill-edge residual 0.003-0.005 vs
-                        # glyph-edge 0.015-0.030 at 32s/352s).
-                        seg['strategy'] = 'edge'
-                        cand = _edge_fill_roi(cv2, np, roi, seg['mask'])
-                        quality['telea_glyph'] += 1
-                    elif seg['strategy'] == 'edge' and seg.get('mask') is not None:
-                        # Last candidate: Navier-Stokes on the fill mask
-                        # reconstructs structured backgrounds edge-fill
-                        # streaks; keep whichever residual is lower.
-                        seg['strategy'] = 'ns_done'  # gate-frame only; NS per frame is too slow
-                        cand = _inpaint_roi_ns(cv2, np, roi, seg['mask'])
-                        quality['telea_glyph'] += 1
+                        # Edge-fill residual is ~0 but creates the
+                        # two-tone horizontal streak Luis reported;
+                        # residual-only gate must not escalate to it.
+                        break
                     else:
                         break
                     cand = _fragment_cleanup(cv2, np, cand, _frag_zone(cv2, np, seg))
@@ -5569,7 +5557,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v31-lama-first'}
+               'version': 'segment-plate-v32-glyph-first'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
