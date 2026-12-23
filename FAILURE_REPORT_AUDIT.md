@@ -131,3 +131,44 @@ Residual: loud background mixed under a missing voice can still mask
 coverage (per-clip gate before mixing is the primary defense);
 music-only output at very low user volume can trip the mean floor.
 Real TTS/laptop evidence still required; not final.
+
+## 7. Full QA + adversarial + OCR fix follow-up (2026-12-23, not final)
+
+Independent QA on Luis's full 383.5s original initially FAILED cover:
+OCR 152.1s + inpaint 247.8s, LaMa 0 (predicted 388s x1.15 exceeded the
+330s budget), 5/59 subtitle frames with readable residual/ghost
+(t366 short line missed, t330/t370 ghost, t110/t154 fragments),
+smudge and false-cover (t74/t126); internal gate 256/259 did not
+reflect this. Voice/subtitle/sync/render QA passed 19/19 VM cases
+(easy/hard synthetic + real 200-230s segment, surrogate speech-like
+audio because Edge TTS was unreachable and gTTS returned 429 on the
+VM; real voice quality/gender/naturalness not proven).
+
+Adversarial review reproduced and fixed fake-COMPLETED holes: empty
+language list completing with no outputs; tail-truncated translation
+cache; video-stream-truncated output passing on container duration;
+punctuation-only segments passing voice/output gates; OCR deadline
+partial boxes and swallowed per-frame engine errors; short-video
+inpaint gate blind spot; cancel during export still marking done;
+retry/delete racing background OCR; partial-translation cache not
+bound to provider/model; speechless transcript cache; silent music /
+zero volume/opacity; mixed Edge voices in one video and env-snapshot
+leak into batch/OCR thread. New adversarial qa group covers these.
+
+OCR fix: sweep now passes presence with aligned-glyph-cluster
+scoring (short lines win over paisley), dilation preserved with an
+outline-residual gate, fragment/missing-cell/band-extension fixes,
+exact per-line geometry kept, predicted recalibrated (~141s) with
+plate window capped so LaMa actually runs, diff-triggered mask
+refresh. Full real video after fix (VM): OCR 107.8s, inpaint 248.3s
+(7 LaMa plates, 377 LaMa passes, internal gate 221/238, full
+383.52s output, no partial/blur band), total 356.1s. Independent
+RapidOCR at 103 points plus hard-time spot checks: no readable
+original line, ghost or false-cover remaining; only 1-char OCR noise
+at t154/t370. Regression 18/18, ci_check OK, qa gates pass.
+
+Still NOT final: smudge remains at t2/t10/t16.8/t30/t366 (small
+blobs), internal gate 92.9% is not ~95% natural proof, Acer Nitro
+speed/NVENC/real API/TTS/UI/batch evidence still required, and
+Latin/vertical/other-resolution cover heuristics are untested.
+Do not send a non-final build to Luis.

@@ -91,10 +91,15 @@ class Options(BaseModel):
 
 
 def check(o: Options):
+    o.langs = list(dict.fromkeys(o.langs or []))
     if not o.langs or any(l not in P.VOICES for l in o.langs):
         raise HTTPException(400, 'Hãy chọn ít nhất một ngôn ngữ hợp lệ.')
     if o.music_enabled and not o.music_id:
         raise HTTPException(400, 'Đã bật nhạc nền nhưng chưa chọn file nhạc.')
+    if o.music_enabled and o.music_volume <= 0:
+        raise HTTPException(400, 'Đã bật nhạc nền nhưng âm lượng nhạc bằng 0.')
+    if o.cover_mode == 'blur' and o.cover_opacity <= 0:
+        raise HTTPException(400, 'Đã bật che mờ thủ công nhưng độ đục bằng 0.')
     if not (o.dub or o.subs):
         raise HTTPException(400, 'Hãy bật lồng tiếng hoặc phụ đề.')
     if not shutil.which('ffmpeg'):
@@ -807,7 +812,7 @@ def delete(jid: str):
     j = jobs.store.get(jid)
     if not j:
         raise HTTPException(404)
-    if j['status'] == 'running':
+    if j['status'] == 'running' or jobs.ocr_active(jid):
         raise HTTPException(409, 'Video đang chạy, chờ xong rồi xóa.')
     jobs.store.delete(jid)
     return {'ok': True}

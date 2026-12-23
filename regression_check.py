@@ -327,7 +327,8 @@ def check_provider_errors_are_vietnamese_and_secret_free():
             except RuntimeError as exc:
                 assert 'checkpoint' in str(exc), exc
             saved = json.loads(pathlib.Path(cache).read_text('utf-8'))
-            assert len(saved) >= 20, saved  # per-sentence checkpoint
+            # Identity-bound checkpoint format: {'_key': ..., 'lines': {...}}
+            assert len(saved.get('lines') or {}) >= 20, saved
             # Retry with a healthy provider fills only the missing batch.
             asked = []
             def healthy(system, payload, max_tokens=4096, timeout=45):
@@ -483,7 +484,7 @@ def check_voice_ocr_aspect_subtitle_regressions():
     assert P.INPAINT_MAX_MASK_COVERAGE <= 0.62
     pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
     for needle in ('inpaint_ocr_source', '_text_glyph_mask', 'INPAINT_TELEA',
-                   'segment-plate-v34-absent-fullres-plate-reserve', "('inpaint', 'none', cleaned)"):
+                   'segment-plate-v35-cluster-mask-outline-gate', "('inpaint', 'none', cleaned)"):
         assert needle in pipe_src, needle
     assert 'opencv-python-headless' in (ROOT / 'requirements.txt').read_text(encoding='utf-8')
     # Speed: detector-only OCR (no cls/rec), parallel engines, learned
@@ -1013,7 +1014,7 @@ def check_segment_sync_regressions():
     src = (ROOT / 'pipeline.py').read_text('utf-8')
     for needle in ('word_timestamps=True', 'context_before', 'max_chars',
                    'Hard no-overlap guard', 'Bit-reversal',
-                   'residual quality gate runs only on sampled frames', 'segment-plate-v34-absent-fullres-plate-reserve',
+                   'residual quality gate runs only on sampled frames', 'segment-plate-v35-cluster-mask-outline-gate',
                    'Judge the frame that actually ships', '_frag_zone'):
         assert needle in src, needle
     assert 'state.clear()' not in src
@@ -1155,7 +1156,7 @@ def check_core_reset_acceptance():
     assert "('detailed', 'ocr_bbox'" not in pipe_src
     assert "('simple', 'ocr_bbox'" not in pipe_src
     assert "tag='ocrsimple'" not in pipe_src and "tag='ocr', use_enable" not in pipe_src
-    assert 'segment-plate-v34-absent-fullres-plate-reserve' in pipe_src and 'partial_until' in pipe_src
+    assert 'segment-plate-v35-cluster-mask-outline-gate' in pipe_src and 'partial_until' in pipe_src
     # Defaults agree: OCR inpaint everywhere, reset preset included.
     assert "'cover_mode': 'ocr_bbox'" in pipe_src
     assert "= 'ocr_bbox'" in main_src
@@ -1668,7 +1669,7 @@ def _ocr_deadline_guards():
     if pipe:
         assert '_LAMA_DOWNLOAD_THREAD' in pipe and 'tải nền 208 MB' in pipe
         assert 'entry_started' in pipe and 'deadline=deadline' in pipe
-        assert 'hard cap: keep partial detections' in pipe
+        assert 'partial scan must not complete' in pipe
     if jobs:
         assert "render_options['_disable_inpaint'] = True" in jobs
         assert 'ocr_deadline' in jobs
@@ -1691,7 +1692,7 @@ def _cover95_guards():
     import pathlib as _pl
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
-        assert 'segment-plate-v34-absent-fullres-plate-reserve' in pipe and 'partial_until' in pipe
+        assert 'segment-plate-v35-cluster-mask-outline-gate' in pipe and 'partial_until' in pipe
         assert "('detailed', 'ocr_bbox'" not in pipe
         assert "('simple', 'ocr_bbox'" not in pipe
 _cover95_guards()

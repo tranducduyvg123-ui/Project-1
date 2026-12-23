@@ -157,6 +157,10 @@ def check_voice_gate(td):
     crossed = [dict(SEGS[0], voice_end=2.5)] + SEGS[1:]
     _expect_gate(lambda: P.validate_voice_wav(wav, crossed, DUR),
                  'voice_end crosses next line')
+    # Punctuation-only segments + loud background must not pass as voice.
+    _expect_gate(lambda: P.validate_voice_wav(
+        wav, [{'start': 0, 'end': 2, 'text': '...'}], DUR),
+        'punctuation-only dub segments')
 
 
 def check_translation_gate():
@@ -258,6 +262,24 @@ def check_render_and_output_gate(td):
         'output duration over cap')
     assert P.validate_output_media(
         out, expected_duration=6.5, require_audio=True)['duration']
+    # Format duration is the longest stream: 2s picture + 6s audio
+    # must not pass as a 6s output.
+    vtrunc = td / 'vtrunc.mp4'
+    _ffmpeg(['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25:duration=2',
+             '-f', 'lavfi', '-i', 'sine=frequency=330:duration=6',
+             '-map', '0:v', '-map', '1:a', '-c:v', 'libx264',
+             '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+             '-c:a', 'aac', str(vtrunc)])
+    _expect_gate(lambda: P.validate_output_media(
+        vtrunc, expected_duration=DUR, require_audio=True, segs=SEGS),
+        'video stream truncated, audio full')
+    # Silent background-music file must fail even though a loud dub
+    # would cover the output mean-volume floor.
+    silent_music = td / 'silent_music.mp3'
+    _ffmpeg(['-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-t', '3',
+             '-codec:a', 'libmp3lame', '-b:a', '64k', str(silent_music)])
+    _expect_gate(lambda: P.validate_music_file(silent_music),
+                 'silent music file')
     # Final-audio speech coverage: only line 1 audible in the output.
     # Mean/max volume pass; per-line coverage must fail it.
     _write_wav(td / 'one_line.wav', windows=[(0.2, 1.9)])
@@ -402,6 +424,92 @@ def check_render_and_output_gate(td):
         P.synth = orig_synth
 
 
+def check_adversarial_gate(td):
+    """2026-12-23 adversarial audit: fake-COMPLETED paths must fail."""
+    import time as _time
+    # OCR deadline-truncated scan raises instead of returning partial
+    # boxes that inpaint into a partial cover.
+    orig_mk = P._make_ocr_engine
+    try:
+        P._make_ocr_engine = lambda *a, **k: object()
+        try:
+            P._detect_ocr_raw(['a.jpg'] * 10, 0.8, 8,
+                              {'cover_sensitivity': 50},
+                              deadline=_time.monotonic() - 1)
+        except P.OcrScanTimeout:
+            pass
+        else:
+            raise AssertionError('deadline-truncated OCR scan returned')
+    finally:
+        P._make_ocr_engine = orig_mk
+    # Partial translation checkpoint from another provider/format is
+    # not reused: provider must be called again.
+    import json as _json
+    partial = td / 'translation-partial-ro.json'
+    partial.write_text(_json.dumps(
+        {'妈妈打开了门': 'Mama a deschis ușa.'}), encoding='utf-8')
+    orig = P.provider_generate
+    calls = []
+    try:
+        def fake_provider(system, payload, **kw):
+            calls.append(payload)
+            return _json.dumps([{'i': 0, 't': 'Mama a deschis ușa.'}]) \
+                if payload.startswith('{') else 'Mama a deschis ușa.'
+        P.provider_generate = fake_provider
+        out = P.translate([{'start': 0, 'end': 2, 'text': '妈妈打开了门'}],
+                          'ro', lambda m: None,
+                          partial_cache=str(partial))
+        assert calls and out and out[0]['text'], (calls, out)
+        saved = _json.loads(partial.read_text('utf-8'))
+        assert saved.get('_key') and saved.get('lines'), saved
+    finally:
+        P.provider_generate = orig
+    if not (shutil.which('ffmpeg') and shutil.which('ffprobe')):
+        return
+    import jobs
+    # langs=[] must error, never done with zero outputs.
+    jid = jobs.store.create('v.mp4', None,
+                            {'langs': [], 'dub': True, 'subs': True,
+                             'cover_mode': 'none'},
+                            filename='source.mp4', enqueue=False)
+    try:
+        jobs.process(jid)
+        job = jobs.store.get(jid)
+        assert job['status'] == 'error' and not job['outputs'], job
+    finally:
+        jobs.store.delete(jid)
+    # Cancel requested during export_copy must end cancelled, not done.
+    jid = jobs.store.create('v.mp4', None,
+                            {'langs': ['ro'], 'dub': False, 'subs': True,
+                             'cover_mode': 'none'},
+                            filename='source.mp4', enqueue=False)
+    d = jobs.store.dir(jid)
+    _ffmpeg(['-f', 'lavfi', '-i', 'testsrc=size=160x90:rate=10:duration=2',
+             '-f', 'lavfi', '-i', 'sine=frequency=220:duration=2',
+             '-shortest', '-c:v', 'libx264', '-c:a', 'aac',
+             str(d / 'source.mp4')])
+    orig_tr, orig_tl, orig_ex = P.transcribe, P.translate, jobs.export_copy
+    try:
+        P.transcribe = lambda path, progress=None, log=None: (
+            [{'start': 0.1, 'end': 1.5, 'text': '你好世界'}], 'zh')
+        P.translate = lambda segs, lang, log, progress=None, \
+            partial_cache=None: [{'start': 0.1, 'end': 1.5,
+                                  'text': 'Salut lume.'}]
+
+        def export_and_cancel(src, title, lang):
+            jobs.store.request_cancel(jid)
+            dst = td / 'final_cancel.mp4'
+            dst.write_bytes(pathlib.Path(src).read_bytes())
+            return dst
+        jobs.export_copy = export_and_cancel
+        jobs.process(jid)
+        job = jobs.store.get(jid)
+        assert job['status'] == 'cancelled', job
+    finally:
+        P.transcribe, P.translate, jobs.export_copy = orig_tr, orig_tl, orig_ex
+        jobs.store.delete(jid)
+
+
 def run_qa_checks():
     with tempfile.TemporaryDirectory(prefix='vdt-qa-') as raw:
         td = pathlib.Path(raw)
@@ -416,6 +524,9 @@ def run_qa_checks():
         check_render_and_output_gate(td)
         print('PASS qa: render/output gate (synthetic media, silent/truncated/'
               'uncovered fail)')
+        check_adversarial_gate(td)
+        print('PASS qa: adversarial gate (partial OCR/cache, empty langs, '
+              'cancel-at-export fail)')
     return 'qa gate checks passed'
 
 

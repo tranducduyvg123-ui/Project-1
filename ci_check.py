@@ -125,7 +125,7 @@ def _ocr_deadline_guards():
     if pipe:
         assert '_LAMA_DOWNLOAD_THREAD' in pipe and 'tải nền 208 MB' in pipe
         assert 'entry_started' in pipe and 'deadline=deadline' in pipe
-        assert 'hard cap: keep partial detections' in pipe
+        assert 'partial scan must not complete' in pipe
     if jobs:
         assert "render_options['_disable_inpaint'] = True" in jobs
         assert 'ocr_deadline' in jobs
@@ -148,7 +148,7 @@ def _cover95_guards():
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
         assert '_inpaint_roi_ns' in pipe and 'INPAINT_NS' in pipe
-        assert 'segment-plate-v34-absent-fullres-plate-reserve' in pipe and "('detailed', 'ocr_bbox'" not in pipe
+        assert 'segment-plate-v35-cluster-mask-outline-gate' in pipe and "('detailed', 'ocr_bbox'" not in pipe
 _cover95_guards()
 
 # translation-fidelity guards: no hallucinated/changed facts in subtitles

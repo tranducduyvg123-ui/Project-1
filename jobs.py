@@ -130,6 +130,18 @@ class Store:
 
 store = Store()
 _PROCESS_LOCK = threading.Lock()  # RAM thấp: tuyệt đối một job nặng tại một thời điểm
+# Background OCR/inpaint futures by job id. Cancel/error returns while
+# the thread still writes ocr-cache/cleaned files in the job dir; an
+# immediate retry/delete then races it (rmtree vs write, same tmp
+# names). Retry waits via requeue, delete is refused while active.
+_OCR_ACTIVE = {}
+_OCR_ACTIVE_LOCK = threading.Lock()
+
+
+def ocr_active(jid):
+    with _OCR_ACTIVE_LOCK:
+        fut = _OCR_ACTIVE.get(jid)
+    return bool(fut is not None and not fut.done())
 
 
 def _digest(obj):
@@ -232,11 +244,38 @@ def export_copy(src, title, lang):
 
 
 def process(jid):
+    if ocr_active(jid):
+        # Previous run's OCR/inpaint thread still owns the job dir.
+        threading.Timer(5.0, lambda: store.q.put(jid)).start()
+        return
     if not store.claim(jid):
         return  # stale/duplicate queue entry or already finished
     job = store.get(jid)
     o = {**P.RENDER_DEFAULTS, 'langs': ['vi'], 'dub': True, 'subs': True,
          'gender': 'female', 'bg_volume': 0.12, 'voice_profile':'natural','voice_rate':0,'voice_pitch':0,'voice_volume':0, **(job.get('options') or {})}
+    # Fail closed on degenerate options (old jobs.json / direct create
+    # bypass main.check): langs=[] previously ran transcribe, looped
+    # zero languages and marked done with zero outputs.
+    _langs_raw = o.get('langs') or []
+    langs = list(dict.fromkeys(
+        l for l in _langs_raw if isinstance(l, str)))
+    o['langs'] = langs
+    _option_error = None
+    if not langs or any(l not in P.VOICES for l in langs):
+        _option_error = 'Chưa chọn ngôn ngữ đầu ra hợp lệ; không hoàn thành job không có video xuất.'
+    elif not (o.get('dub') or o.get('subs')):
+        _option_error = 'Hãy bật lồng tiếng hoặc phụ đề.'
+    elif o.get('cover_mode') not in ('none', 'blur', 'ocr_bbox'):
+        _option_error = f"Chế độ che text gốc không hợp lệ: {o.get('cover_mode')!r}; không xuất video chưa che."
+    elif o.get('music_enabled') and float(o.get('music_volume', 0.15) or 0) <= 0:
+        _option_error = 'Đã bật nhạc nền nhưng âm lượng nhạc bằng 0; tăng âm lượng hoặc tắt nhạc nền.'
+    elif o.get('cover_mode') == 'blur' and float(o.get('cover_opacity', 1) or 0) <= 0:
+        _option_error = 'Đã bật che mờ thủ công nhưng độ đục bằng 0; tăng độ đục hoặc tắt che text.'
+    if _option_error:
+        store.update(jid, status='error', error=_option_error,
+                     finished_at=time.time(), paused=False)
+        store.log(jid, 'Lỗi: ' + _option_error)
+        return
     d = store.dir(jid)
     def log(m):
         j=store.get(jid) or {}; stage=j.get('step'); pct=j.get('stage_progress')
@@ -379,6 +418,7 @@ def process(jid):
                 raise RuntimeError('Đã bật nhạc nền nhưng không tìm thấy file nhạc đã tải lên. Hãy chọn lại file nhạc.')
             o['music_file'] = 'music' + found[0].suffix.lower()
             shutil.copy2(found[0], d / o['music_file'])
+            P.validate_music_file(d / o['music_file'])
             log(f"Nhạc nền: {found[0].name}, âm lượng {round(float(o.get('music_volume', 0.15)) * 100)}%"
                 + (', tự giảm khi có giọng đọc.' if o.get('music_ducking', True) else '.'))
 
@@ -390,6 +430,19 @@ def process(jid):
         if video_duration:
             log(f"Mục tiêu tốc độ: video {_format_seconds(video_duration)}, tổng tối đa {_format_seconds(budgets['total'])}; ngân sách nhận lời {_format_seconds(budgets['transcribe'])}, dịch {_format_seconds(budgets['translate'])}, lồng tiếng {_format_seconds(budgets['dub'])}, xuất {_format_seconds(budgets['render'])} (OCR nền {_format_seconds(budgets['ocr_background'])} chạy song song).")
             _meta(video_duration=round(video_duration,1),budgets=dict(budgets))
+        # Batch snapshot wins over live settings for this job, applied
+        # BEFORE the OCR background thread starts (it previously read
+        # live env) and applied exactly: an empty snapshot value means
+        # unset at batch creation, so a Settings change mid-batch must
+        # not leak in through the empty slot. Prior env is restored
+        # when the job ends.
+        _env_before = {k: os.environ.get(k) for k in (o.get('env_snapshot') or {})}
+        _env_restore[0] = _env_before
+        for _k, _v in (o.get('env_snapshot') or {}).items():
+            if _v:
+                os.environ[_k] = _v
+            else:
+                os.environ.pop(_k, None)
         log(f"Che text gốc: chế độ {o.get('cover_mode') or 'none'}.")
         if o.get('cover_mode') == 'ocr_bbox':
             P.prewarm_lama(log=lambda m: store.log(jid, '[che text nền] ' + str(m)))
@@ -427,26 +480,39 @@ def process(jid):
                         cleaned = None
                 return segs, cleaned
             ocr_future = ocr_pool.submit(_ocr_then_inpaint)
+            with _OCR_ACTIVE_LOCK:
+                _OCR_ACTIVE[jid] = ocr_future
             log('Đang quét OCR + che text tự nhiên ở nền song song với nhận lời/dịch/lồng tiếng.')
-        # Batch snapshot wins over live settings for this job; the prior
-        # environment is restored when the job ends so Settings/test-key
-        # and the next batch are not silently mutated by this snapshot.
-        _env_before = {k: os.environ.get(k) for k in (o.get('env_snapshot') or {})}
-        _env_restore[0] = _env_before
-        for _k, _v in (o.get('env_snapshot') or {}).items():
-            if _v:
-                os.environ[_k] = _v
         checkpoint(); step('transcribe')
         tkey = _digest({'source': _source_fingerprint(source),
                         'whisper': os.environ.get('WHISPER_MODEL', 'large-v3-turbo'), 'asr_backend': 'fw-word-ts-sync-v4'})
         transcript_cache = DATA / 'cache' / 'transcript' / f'{tkey}.json'
         cached = _cache_load(transcript_cache, tkey) or _cache_load(d / 'transcript-cache.json', tkey)
-        _segs_from_cache = bool(cached and cached.get('segs')
+        _segs_from_cache = bool(cached and isinstance(cached, dict)
+                                and cached.get('segs')
                                 and cached.get('lang'))
         if _segs_from_cache:
             segs, src_lang = P.normalize_segments(cached['segs']), cached['lang']
-            log(f'Dùng lại kết quả nhận lời đã lưu: {len(segs)} câu, ngôn ngữ gốc: {src_lang}')
-        else:
+            # A speechless or out-of-timeline cached transcript must
+            # not fail/complete identically on every retry: evict it
+            # and re-run ASR in this same run.
+            _cache_bad = (
+                ((o['dub'] or o['subs']) and not P._speech_segments(segs))
+                or (video_duration and segs and (
+                    float(segs[0]['start']) >= video_duration
+                    or float(segs[-1]['end']) > video_duration + 2.0)))
+            if _cache_bad:
+                for _bad_cache in (transcript_cache,
+                                   d / 'transcript-cache.json'):
+                    try:
+                        Path(_bad_cache).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                log('Cache nhận lời không đạt kiểm tra (trống/lệch thời lượng); đã xóa và nhận lời lại.')
+                _segs_from_cache = False
+            else:
+                log(f'Dùng lại kết quả nhận lời đã lưu: {len(segs)} câu, ngôn ngữ gốc: {src_lang}')
+        if not _segs_from_cache:
             log('Đang nhận dạng lời nói (lần đầu có thể mất thời gian tải mô hình)...')
             segs, src_lang = P.transcribe(source, progress=cb('transcribe'), log=log)
             _cache_save(transcript_cache, tkey, {'segs': segs, 'lang': src_lang}); _cache_save(d / 'transcript-cache.json', tkey, {'segs': segs, 'lang': src_lang})
@@ -483,7 +549,29 @@ def process(jid):
                     'DEEPSEEK_MODEL', 'OPENROUTER_MODEL', 'CUSTOM_MODEL', 'CUSTOM_BASE_URL'))
                 trkey = _digest({'segs': segs, 'lang': lang, 'models': model_key, 'sync': 'fidelity-glossary-v8'})
                 translation_cache = DATA / 'cache' / 'translation' / f'{trkey}.json'
-                tr = _cache_load(translation_cache, trkey) or _cache_load(d / f'translation-cache-{lang}.json', trkey)
+                _tr_cached = _cache_load(translation_cache, trkey) or _cache_load(d / f'translation-cache-{lang}.json', trkey)
+                tr = None
+                if isinstance(_tr_cached, dict) \
+                        and _tr_cached.get('aligned_src') == len(segs) \
+                        and isinstance(_tr_cached.get('segs'), list):
+                    tr = _tr_cached['segs']
+                elif isinstance(_tr_cached, list) \
+                        and len(_tr_cached) == len(segs):
+                    tr = _tr_cached  # legacy exact-count cache
+                elif _tr_cached:
+                    # A merged/fragment cache with fewer lines than the
+                    # source is indistinguishable from a cache that
+                    # dropped half the lines and stretched the last
+                    # span (zip checks then pass on the head only).
+                    # Evict and retranslate in this run instead of
+                    # dubbing/subtitling a partial translation.
+                    for _bad_cache in (translation_cache,
+                                       d / f'translation-cache-{lang}.json'):
+                        try:
+                            Path(_bad_cache).unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                    log('Cache dịch lệch số câu so với bản gốc; đã xóa và dịch lại để không thiếu câu.')
                 if tr:
                     tr = P._canonicalize_names(P.normalize_segments(tr, resplit=False))
                     log(f'Dùng lại bản dịch {P.LANG_NAMES[lang]} đã lưu từ lần chạy trước.')
@@ -512,7 +600,8 @@ def process(jid):
                     if _fallback_lines or _unresolved:
                         log(f'{max(_fallback_lines, _unresolved)} câu dịch chưa đạt trung thực nên không lưu cache dịch; thử lại sẽ dịch lại các câu này.')
                     else:
-                        _cache_save(translation_cache, trkey, tr); _cache_save(d / f'translation-cache-{lang}.json', trkey, tr)
+                        _tr_value = {'aligned_src': len(segs), 'segs': tr}
+                        _cache_save(translation_cache, trkey, _tr_value); _cache_save(d / f'translation-cache-{lang}.json', trkey, _tr_value)
             if lang != src_lang:
                 # Timeline coverage: zip() below silently truncates, so a
                 # cached translation missing its tail lines used to dub/
@@ -572,7 +661,9 @@ def process(jid):
                                     'voice': (o.get('locked_voices') or {}).get(lang),
                                     'profile': o.get('voice_profile'), 'rate': o.get('voice_rate'),
                                     'pitch': o.get('voice_pitch'), 'vol': o.get('voice_volume'),
-                                    'bg': o.get('bg_volume'), 'v': 'prosody-v6'})
+                                    'bg': o.get('bg_volume'),
+                                    'gtts_fallback': os.environ.get('GTTS_FALLBACK', '1'),
+                                    'v': 'prosody-v6'})
                 _dub_key_file = d / f'dub_{lang}.key'
                 _dub_reuse = (f'dub:{lang}' in _done_stages and _artifact_ok(wav)
                               and _dub_key_file.is_file()
@@ -706,8 +797,10 @@ def process(jid):
                    if _out_report.get('acodec') else '.'))
             (d / tmp_out).replace(d / out)
             finish('render',lang)
+            checkpoint()  # cancel during validate/copy must not end done
             title = store.get(jid)['title']
             final = export_copy(d / out, title, lang)
+            checkpoint()
             # Keep dub wav until job done: it is the resume checkpoint.
             outputs.append({'lang': lang, 'name': out, 'size': final.stat().st_size, 'path': str(final)}); _meta(output=str(final),output_name=final.name)
             store.update(jid, outputs=list(outputs))
@@ -720,6 +813,7 @@ def process(jid):
             verdict=(' Đạt mục tiêu tối đa 5 phút.' if total_elapsed<=budgets['total']
                      else f" Vượt mục tiêu {_format_seconds(total_elapsed-budgets['total'])}.")
         log(f'Tổng thời gian xử lý: {_format_seconds(total_elapsed)}' + (f' ({breakdown}).' if breakdown else '.') + verdict)
+        checkpoint()  # last cancel check before the done transition
         _watchdog_stop.set(); _save_ckpt(status='done')
         store.update(jid, status='done', step=None, progress=100, stage_progress=100, detail=None, eta_seconds=0, finished_at=time.time(), paused=False)
         _restore_env()
