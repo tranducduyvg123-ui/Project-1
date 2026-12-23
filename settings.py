@@ -25,12 +25,15 @@ _keys_from_config = set()
 
 def load():
     global _cfg
-    try:
-        _cfg = json.loads(FILE.read_text('utf-8'))
-        if not isinstance(_cfg, dict):
-            _cfg = {}
-    except Exception:
-        _cfg = {}
+    _cfg = {}
+    for candidate in (FILE, FILE.with_suffix('.json.bak')):
+        try:
+            loaded = json.loads(candidate.read_text('utf-8'))
+            if isinstance(loaded, dict):
+                _cfg = loaded
+                break
+        except Exception:
+            continue
     for _k, _v in list(_cfg.items()):
         if _k in DEFAULTS and not isinstance(_v, type(DEFAULTS[_k])):
             _cfg[_k] = DEFAULTS[_k]
@@ -79,8 +82,15 @@ def save(**changes):
     with _save_lock:
         _cfg.update({k: v for k, v in changes.items() if k in DEFAULTS})
         tmp = FILE.with_suffix(f'.tmp-{__import__("os").getpid()}-{__import__("threading").get_ident()}')
-        tmp.write_text(json.dumps(_cfg, ensure_ascii=False, indent=1), encoding='utf-8')
+        payload = json.dumps(_cfg, ensure_ascii=False, indent=1)
+        tmp.write_text(payload, encoding='utf-8')
         tmp.replace(FILE)
+        # Backup lets a torn/corrupt config recover saved keys instead of
+        # silently resetting every provider on next launch.
+        bak = FILE.with_suffix('.json.bak')
+        bak_tmp = bak.with_suffix(f'.tmp-{os.getpid()}-{__import__("threading").get_ident()}')
+        bak_tmp.write_text(payload, encoding='utf-8')
+        bak_tmp.replace(bak)
         apply_env()
 
 

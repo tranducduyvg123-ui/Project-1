@@ -274,6 +274,18 @@ def check_provider_errors_are_vietnamese_and_secret_free():
                 if provider == 'anthropic':
                     _restore_anthropic(old_anthropic)
             assert not calls, (provider, calls)
+        # Transient 503 retries and succeeds; auth errors above do not.
+        calls = []
+        state = {'n': 0}
+        ok_open = _mock_urlopen(calls)
+        err_open = _mock_urlopen(calls, status=503)
+        def flaky(req, timeout=None):
+            state['n'] += 1
+            return err_open(req, timeout=timeout) if state['n'] == 1 else ok_open(req, timeout=timeout)
+        urllib.request.urlopen = flaky
+        with _Env(**_provider_env('deepseek'), PROVIDER_RETRY_DELAY='0'):
+            assert P.provider_generate('system', 'ok', max_tokens=8) == 'ok'
+        assert state['n'] == 2
     finally:
         urllib.request.urlopen = old_urlopen
 
@@ -334,7 +346,9 @@ def check_settings_migration_and_secret_hints():
             assert settings.get()['deepseek_model'] == 'deepseek-flash'
             settings.FILE.write_text('{broken json', encoding='utf-8')
             settings.load()
-            assert settings.get()['provider'] == settings.DEFAULTS['provider']
+            # Corrupt main config recovers the last saved backup, keys intact.
+            assert settings.get()['provider'] == 'deepseek'
+            assert cfg['deepseek_api_key'] == 'sk-deepseek-test'
     finally:
         settings.FILE, settings._cfg = old_file, old_cfg
         settings.apply_env()

@@ -1219,7 +1219,7 @@ def _compat_generate(provider, system, payload, max_tokens=4096):
         raise RuntimeError(f'{label} không trả về nội dung dịch. Thử lại hoặc đổi mô hình.')
 
 
-def provider_generate(system, payload, max_tokens=4096):
+def _provider_generate_once(system, payload, max_tokens=4096):
     provider = os.environ.get('TRANSLATE_PROVIDER', 'anthropic')
     if provider == 'gemini':
         return _gemini_generate(system, payload, max_tokens)
@@ -1245,6 +1245,20 @@ def provider_generate(system, payload, max_tokens=4096):
     return ''.join(b.text for b in msg.content if b.type == 'text')
 
 
+def provider_generate(system, payload, max_tokens=4096):
+    """Retry only transient provider failures; never retry auth/balance/model."""
+    delay = _env_float('PROVIDER_RETRY_DELAY', 1.0, 0.0, 10.0)
+    for attempt in range(3):
+        try:
+            return _provider_generate_once(system, payload, max_tokens)
+        except RuntimeError as exc:
+            text = str(exc)
+            transient = ('Không kết nối được' in text or
+                         any(f'HTTP {code}' in text for code in (502, 503, 504)))
+            if not transient or attempt == 2:
+                raise
+            if delay:
+                time.sleep(delay * (attempt + 1))
 
 
 def _clean_translation_text(value):
