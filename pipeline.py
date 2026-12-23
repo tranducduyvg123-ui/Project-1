@@ -870,7 +870,7 @@ def _split_word_segment(words, seg_start, seg_end):
             would_units = _text_units(cur_text) + _text_units(word['word'])
             sentence_end = cur_text.rstrip().endswith(('.', '!', '?', '。', '！', '？', '…'))
             clause_end = cur_text.rstrip().endswith((',', ';', ':', '，', '；', '：', '—'))
-            if ((gap >= 0.32 and dur >= 0.35)
+            if ((gap >= 0.32 and dur >= 0.9 and _text_units(cur_text) >= 8)
                     or (sentence_end and dur >= 0.3)
                     or (clause_end and dur >= 3.0)
                     or (would_dur > SEG_MAX_SECONDS and dur >= 1.2)
@@ -965,10 +965,21 @@ def normalize_segments(segs, resplit=True):
         if cleaned and seg['start'] < cleaned[-1]['end']:
             cleaned[-1]['end'] = max(cleaned[-1]['start'] + 0.3,
                                      min(cleaned[-1]['end'], seg['start']))
-        if (cleaned and seg['end'] - seg['start'] < SEG_MIN_SECONDS
-                and not cleaned[-1]['text'].rstrip().endswith(('.', '!', '?', '。', '！', '？', '…'))
-                and seg['start'] - cleaned[-1]['end'] <= 0.25
-                and seg['end'] - cleaned[-1]['start'] <= SEG_MAX_SECONDS
+        _frag = (not resplit and len(seg['text'].split()) <= 2 and len(seg['text']) <= 14
+                 and seg['end'] - seg['start'] < 1.1
+                 and bool(cleaned) and len(cleaned[-1]['text'].split()) > 2
+                 and not seg['text'].rstrip().endswith(('.', '!', '?', '…')))
+        _prev_frag = (not resplit and bool(cleaned) and len(cleaned[-1]['text'].split()) <= 2
+                      and len(cleaned[-1]['text']) <= 14
+                      and cleaned[-1]['end'] - cleaned[-1]['start'] < 1.1
+                      and len(seg['text'].split()) > 2
+                      and not cleaned[-1]['text'].rstrip().endswith(('.', '!', '?', '…')))
+        if (cleaned and (seg['end'] - seg['start'] < SEG_MIN_SECONDS or _frag or _prev_frag)
+                and not (cleaned[-1]['text'].rstrip().endswith(('.', '!', '?', '。', '！', '？', '…'))
+                         and seg['text'].rstrip().endswith(('.', '!', '?', '。', '！', '？', '…'))
+                         and not _prev_frag)
+                and seg['start'] - cleaned[-1]['end'] <= 0.7
+                and seg['end'] - cleaned[-1]['start'] <= SEG_MAX_SECONDS + 1.2
                 and _text_units(cleaned[-1]['text'] + seg['text']) <= SEG_MAX_UNITS):
             cleaned[-1]['end'] = seg['end']
             if seg.get('voice_end'):
@@ -1106,7 +1117,7 @@ def transcribe(path, progress=None, log=None):
 
 
 # ---------- 3. Dịch ----------
-def _gemini_generate(system, payload, max_tokens=4096):
+def _gemini_generate(system, payload, max_tokens=4096, timeout=45):
     """Gọi Gemini REST generateContent; khóa gửi qua header, không ghi log."""
     import urllib.error, urllib.parse, urllib.request
     key = os.environ.get('GEMINI_API_KEY', '')
@@ -1124,7 +1135,7 @@ def _gemini_generate(system, payload, max_tokens=4096):
     req = urllib.request.Request(url, data=body, method='POST',
                                  headers={'Content-Type': 'application/json', 'x-goog-api-key': key})
     try:
-        with urllib.request.urlopen(req, timeout=120) as r:
+        with urllib.request.urlopen(req, timeout=max(5,min(120,timeout))) as r:
             data = json.loads(r.read().decode('utf-8'))
     except urllib.error.HTTPError as e:
         # Gemini hay trả 400 cho khóa sai (API_KEY_INVALID) thay vì 401;
@@ -1187,7 +1198,7 @@ def _provider_http_error(label, code, model=''):
     return f'{label} trả lỗi HTTP {code}. Thử lại sau.'
 
 
-def _compat_generate(provider, system, payload, max_tokens=4096):
+def _compat_generate(provider, system, payload, max_tokens=4096, timeout=45):
     import urllib.error, urllib.request
     base, key_env, model_env, default_model, label = _COMPAT[provider]
     if provider == 'custom':
@@ -1207,7 +1218,7 @@ def _compat_generate(provider, system, payload, max_tokens=4096):
     req = urllib.request.Request(base + '/chat/completions', data=body, method='POST',
         headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key})
     try:
-        with urllib.request.urlopen(req, timeout=120) as r:
+        with urllib.request.urlopen(req, timeout=max(5,min(120,timeout))) as r:
             data = json.loads(r.read().decode('utf-8'))
     except urllib.error.HTTPError as e:
         raise RuntimeError(_provider_http_error(label, e.code, model))
@@ -1219,18 +1230,18 @@ def _compat_generate(provider, system, payload, max_tokens=4096):
         raise RuntimeError(f'{label} không trả về nội dung dịch. Thử lại hoặc đổi mô hình.')
 
 
-def _provider_generate_once(system, payload, max_tokens=4096):
+def _provider_generate_once(system, payload, max_tokens=4096, timeout=45):
     provider = os.environ.get('TRANSLATE_PROVIDER', 'anthropic')
     if provider == 'gemini':
-        return _gemini_generate(system, payload, max_tokens)
+        return _gemini_generate(system, payload, max_tokens, timeout)
     if provider in _COMPAT:
-        return _compat_generate(provider, system, payload, max_tokens)
+        return _compat_generate(provider, system, payload, max_tokens, timeout)
     import anthropic
     if not os.environ.get('ANTHROPIC_API_KEY'):
         raise RuntimeError('Chưa nhập khóa API Anthropic. Mở Cài đặt để nhập khóa.')
     model = os.environ.get('CLAUDE_MODEL', 'claude-sonnet-5-5')
     try:
-        msg = anthropic.Anthropic().messages.create(
+        msg = anthropic.Anthropic(timeout=max(5,min(120,timeout))).messages.create(
             model=model, temperature=0.1, max_tokens=max_tokens,
             system=system, messages=[{'role': 'user', 'content': payload}])
     except Exception as e:
@@ -1245,12 +1256,12 @@ def _provider_generate_once(system, payload, max_tokens=4096):
     return ''.join(b.text for b in msg.content if b.type == 'text')
 
 
-def provider_generate(system, payload, max_tokens=4096):
+def provider_generate(system, payload, max_tokens=4096, timeout=45):
     """Retry only transient provider failures; never retry auth/balance/model."""
     delay = _env_float('PROVIDER_RETRY_DELAY', 1.0, 0.0, 10.0)
     for attempt in range(3):
         try:
-            return _provider_generate_once(system, payload, max_tokens)
+            return _provider_generate_once(system, payload, max_tokens, timeout)
         except RuntimeError as exc:
             text = str(exc)
             transient = ('Không kết nối được' in text or
@@ -1820,7 +1831,7 @@ def _translation_issue_score(source, translated):
     return score
 
 
-def translate(segs, target_code, log, progress=None):
+def translate(segs, target_code, log, progress=None, partial_cache=None):
     segs = normalize_segments(segs)
     if not segs:
         return []
@@ -1857,9 +1868,9 @@ def translate(segs, target_code, log, progress=None):
     if target_code == 'ro':
         system += ' Dùng dấu Romania ș/ț (comma-below), xưng hô tu/dumneavoastră đúng quan hệ người nói.'
 
-    batch_size = int(_env_float('VDT_TRANSLATE_BATCH', 10, 5, 24)) if '_env_float' in globals() else 10
+    batch_size = int(_env_float('VDT_TRANSLATE_BATCH', 6, 4, 24)) if '_env_float' in globals() else 6
     batches = [segs[k:k + batch_size] for k in range(0, len(segs), batch_size)]
-    batch_deadline = _env_float('VDT_TRANSLATE_BATCH_DEADLINE', 75, 20, 240) if '_env_float' in globals() else 75
+    batch_deadline = _env_float('VDT_TRANSLATE_BATCH_DEADLINE', 60, 20, 240) if '_env_float' in globals() else 75
 
     # Progress must move as soon as sentences are usable, not only when a
     # whole batch passes a strict gate (the screenshot sat at 0% through
@@ -1883,12 +1894,33 @@ def translate(segs, target_code, log, progress=None):
                 frac = min(frac, 0.99)
             progress(frac, int(round(estimate)), len(segs), 'câu đã dịch')
     report_progress()
+    _partial_data={}
+    if partial_cache:
+        try:
+            _partial_data=json.loads(open(partial_cache,encoding='utf-8').read()) or {}
+        except Exception: _partial_data={}
+    _partial_lock=threading.Lock()
+    def _partial_get(src):
+        v=_partial_data.get(src)
+        return v if isinstance(v,str) and v.strip() else None
+    def _partial_put(src,val):
+        if not partial_cache or not val: return
+        with _partial_lock:
+            _partial_data[src]=val
+            try:
+                tmp=str(partial_cache)+'.tmp'
+                open(tmp,'w',encoding='utf-8').write(json.dumps(_partial_data,ensure_ascii=False))
+                import os as _os; _os.replace(tmp,partial_cache)
+            except Exception: pass
 
     def work(batch_index, batch):
         first = batch_index * batch_size
         started = time.monotonic()
         best = {}
         best_score = {}
+        stats={'calls':0,'empty_raw':0,'guard_rejected':0}
+        def call_timeout():
+            return max(8.0,min(45.0,batch_deadline-(time.monotonic()-started)))
 
         def line_constraints(i):
             hard, soft = ([], [])
@@ -1905,10 +1937,10 @@ def translate(segs, target_code, log, progress=None):
             # need their own neighbours, not just batch edges).
             lo = first + min(indexes); hi = first + max(indexes)
             requested = {first + i for i in indexes}
-            context = [segs[k]['text'] for k in range(max(0, lo - 8), lo)
+            context = [segs[k]['text'] for k in range(max(0, lo - 3), lo)
                        if k not in requested]
             context_after = [segs[k]['text']
-                             for k in range(hi + 1, min(len(segs), hi + 9))
+                             for k in range(hi + 1, min(len(segs), hi + 4))
                              if k not in requested]
             relevant = [term for term in glossary
                         if any(term.casefold() in str(t).casefold()
@@ -1943,12 +1975,12 @@ def translate(segs, target_code, log, progress=None):
                           f"không bịa/thêm/bỏ tên, số, phủ định, câu hỏi hay thông tin; giữ đúng số thứ tự, đại từ và số/tuổi; "
                           f"nếu có fix/previous thì sửa lỗi đó, không chép previous; "
                           f"mỗi dòng một bản dịch, không giải thích:\n{lines}")
-                raw = provider_generate('Bạn là biên dịch phụ đề. Chỉ trả các dòng đã dịch.', prompt,
-                                        max_tokens=max(500, len(indexes) * 100))
+                stats['calls']+=1; raw = provider_generate('Bạn là biên dịch phụ đề. Chỉ trả các dòng đã dịch.', prompt,
+                                        max_tokens=max(500, len(indexes) * 100), timeout=call_timeout()); stats['empty_raw']+=0 if str(raw or '').strip() else 1
                 parsed = _parse_translation_output(raw, len(indexes))
                 return {indexes[k]: v for k, v in parsed.items() if k < len(indexes)}
-            raw = provider_generate(system, payload_for(indexes),
-                                    max_tokens=max(900, len(indexes) * 110))
+            stats['calls']+=1; raw = provider_generate(system, payload_for(indexes),
+                                    max_tokens=max(900, len(indexes) * 110), timeout=call_timeout()); stats['empty_raw']+=0 if str(raw or '').strip() else 1
             # Indexes in the payload are local to this batch; parser also
             # repairs 1-based/global numbering.
             parsed = _parse_translation_output(raw, len(batch), first)
@@ -2012,25 +2044,27 @@ def translate(segs, target_code, log, progress=None):
             report_progress(batch_index, usable)
 
         def needs_repair():
-            # Hard fact errors always repair (with the issue fed back);
-            # soft style drift is capped so a provider quirk cannot stall
-            # the job or retranslate the whole batch repeatedly.
-            hard = [i for i in range(len(batch)) if issues_for(i)[0]]
-            soft = sorted(
-                (i for i in range(len(batch))
-                 if not issues_for(i)[0] and len(issues_for(i)[1]) >= 2),
-                key=lambda i: -best_score.get(i, 0))
-            return hard + soft[:max(2, len(batch) // 2)]
+            # Only hard/empty errors earn another API call. Soft style
+            # drift previously triggered repair on nearly every batch,
+            # doubling calls and sometimes degrading correct lines.
+            return [i for i in range(len(batch)) if issues_for(i)[0]]
 
         def within_deadline():
             return time.monotonic() - started < batch_deadline
 
+        for i,seg in enumerate(batch):
+            cached=_partial_get(seg['text'])
+            if cached and not _translation_issues(seg,cached,target_code)[0]:
+                best[i]=cached; best_score[i]=_translation_issue_score(seg,cached)
+        if len(best)==len(batch):
+            report_progress(batch_index,len(batch),final=True)
+            return batch_index,[{**seg,'text':best[i]} for i,seg in enumerate(batch)]
         # Attempt 1: whole batch. Transient provider errors get exactly one
         # short retry; auth/balance/model errors surface immediately.
         last_err = None
         for attempt in range(2):
             try:
-                merge(call(list(range(len(batch)))))
+                merge(call([i for i in range(len(batch)) if i not in best] or list(range(len(batch)))))
                 break
             except Exception as exc:
                 last_err = exc
@@ -2056,15 +2090,16 @@ def translate(segs, target_code, log, progress=None):
         # fact error (or unusable), capped so a pathological provider
         # cannot stall the job indefinitely.
         unusable = [i for i in range(len(batch))
-                    if issues_for(i)[0] or best_score.get(i, 99) >= 5]
-        for i in unusable[:8]:
-            if not within_deadline():
-                break
-            try:
-                merge(call([i], plain=True))
-            except Exception as exc:
-                last_err = exc
-                break
+                    if issues_for(i)[0] or best_score.get(i, 99) >= 5][:6]
+        if unusable and within_deadline():
+            from concurrent.futures import ThreadPoolExecutor as _TPE
+            def _single(i):
+                try: return call([i], plain=True), None
+                except Exception as exc: return None, exc
+            with _TPE(max_workers=min(3,len(unusable))) as _pool:
+                for cand,exc in _pool.map(_single,unusable):
+                    if cand: merge(cand)
+                    elif exc: last_err=exc
 
         # Rescue: never burn untranslated CJK source into subtitle/voice
         # when a bare single-line prompt can still get target text. The
@@ -2073,41 +2108,43 @@ def translate(segs, target_code, log, progress=None):
         # 2-3/10 lines per batch kept Chinese). Accept any non-CJK
         # result here; fidelity issues are logged, not fatal.
         import re as _re
-        for i in range(len(batch)):
-            if best.get(i) and best_score.get(i, 99) < 5:
-                continue
-            src = str(batch[i].get('text') or '')
-            if not _re.search(r'[㐀-鿿]', src):
-                continue
-            for _try in range(2):
-                if not within_deadline():
-                    break
+        rescue=[i for i in range(len(batch)) if not (best.get(i) and best_score.get(i,99)<5) and _re.search(r'[㐀-鿿]',str(batch[i].get('text') or ''))][:6]
+        if rescue and within_deadline():
+            from concurrent.futures import ThreadPoolExecutor as _TPE2
+            def _rescue(i):
+                src=str(batch[i].get('text') or '')
                 try:
-                    raw = provider_generate(
-                        'Bạn là biên dịch phụ đề.',
-                        f"Dịch câu sau sang {LANG_NAMES[target_code]}, chỉ trả bản dịch, "
-                        f"không giải thích, không giữ chữ Hán:\n{src}",
-                        max_tokens=200)
-                except Exception as exc:
-                    last_err = exc
-                    break
-                cand = _clean_translation_text(str(raw or '').strip().splitlines()[0] if str(raw or '').strip() else '')
-                if cand and not _re.search(r'[㐀-鿿]', cand):
-                    best[i] = cand
-                    best_score[i] = min(best_score.get(i, 4.0), 4.0)
-                    break
+                    stats['calls']+=1
+                    raw=provider_generate('Bạn là biên dịch phụ đề.',f"Dịch câu sau sang {LANG_NAMES[target_code]}, chỉ trả bản dịch, không giải thích, không giữ chữ Hán:\n{src}",max_tokens=200,timeout=call_timeout())
+                except Exception as exc: return i,None,exc
+                if not str(raw or '').strip(): stats['empty_raw']+=1
+                cand=_clean_translation_text(str(raw or '').strip().splitlines()[0] if str(raw or '').strip() else '')
+                cand=_re.sub(r'\s+',' ',_re.sub(r'[㐀-鿿]+',' ',cand)).strip(' ,;')
+                return i,(cand if len(cand)>=2 else None),None
+            with _TPE2(max_workers=min(3,len(rescue))) as _pool:
+                for i,cand,exc in _pool.map(_rescue,rescue):
+                    if cand: best[i]=cand; best_score[i]=min(best_score.get(i,4.0),4.0)
+                    elif exc: last_err=exc
 
         fallback = 0
         translated = []
         for i, seg in enumerate(batch):
             text = best.get(i, '')
             if not text or best_score.get(i, 99) >= 5:
-                # Stability over perfection: keep the job moving with the
-                # source line rather than failing/retrying the whole video.
-                text = str(seg.get('text') or '').strip()
+                # Never burn untranslated CJK into subtitle/voice (Luis
+                # render 2026-12-23: full Chinese lines on screen).
+                # An empty line is dropped downstream; wrong-language
+                # text is not. Non-CJK source keeps the old fallback.
+                src_text = str(seg.get('text') or '').strip()
+                text = '' if re.search(r'[㐀-鿿]', src_text) else src_text
                 fallback += 1
             translated.append({**seg, 'text': text})
+        for i,seg in enumerate(batch):
+            if best.get(i) and not issues_for(i)[0]: _partial_put(seg['text'],best[i])
+        stats['guard_rejected']=sum(1 for i in range(len(batch)) if best.get(i) and issues_for(i)[0])
         unresolved = [i for i in range(len(batch)) if issues_for(i)[0]]
+        if log:
+            log(f"Dịch lô {batch_index+1} chẩn đoán: {stats['calls']} call, {stats['empty_raw']} raw rỗng, {stats['guard_rejected']} bị guard loại, {time.monotonic()-started:.1f}s.")
         if log and (fallback or unresolved):
             log(f'Dịch lô {batch_index + 1}: dùng {len(batch) - fallback}/{len(batch)} câu đã dịch'
                 + (f', {fallback} câu giữ nguyên văn do nhà cung cấp không trả bản dịch dùng được' if fallback else '')
@@ -2121,7 +2158,7 @@ def translate(segs, target_code, log, progress=None):
     if len(batches) <= 1:
         return _canonicalize_names(normalize_segments(work(0, batches[0])[1], resplit=False))
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    workers = int(_env_float('VDT_TRANSLATE_WORKERS', 3, 1, 4)) if '_env_float' in globals() else 3
+    workers = int(_env_float('VDT_TRANSLATE_WORKERS', 6, 1, 6)) if '_env_float' in globals() else 4
     results = [None] * len(batches)
     with ThreadPoolExecutor(max_workers=min(workers, len(batches))) as pool:
         futures = [pool.submit(work, i, batch) for i, batch in enumerate(batches)]
@@ -2952,7 +2989,7 @@ def _sanitize_font(value):
 # Mặc định theo frame mẫu: trắng, đậm, hẹp, nghiêng; viền đen dày ôm sát
 # từng glyph (BorderStyle=1) tạo nền đen bo tròn tự nhiên, không phải hộp chữ nhật.
 RENDER_DEFAULTS = {
-    'sub_font': 'Arial Narrow', 'sub_size': 15, 'sub_color': '#FFFFFF',
+    'sub_font': 'Arial Narrow', 'sub_size': 17, 'sub_color': '#FFFFFF',
     'sub_outline_color': '#000000', 'sub_outline': 2, 'sub_bold': True,
     'sub_italic': True, 'sub_underline': False, 'sub_weight': 900,
     'sub_shadow': 0, 'sub_shadow_color': '#000000',
@@ -3059,7 +3096,7 @@ def aspect_fit_warning(source_size, options=None):
 def normalize_render_options(opts=None):
     o = {**RENDER_DEFAULTS, **(opts or {})}
     o['sub_font'] = _sanitize_font(o.get('sub_font'))
-    o['sub_size'] = _clamp(o['sub_size'], 8, 24, 15)
+    o['sub_size'] = _clamp(o['sub_size'], 8, 24, 17)
     o['sub_color'] = _hex_color(o['sub_color'], '#FFFFFF')
     o['sub_outline_color'] = _hex_color(o['sub_outline_color'], '#000000')
     o['sub_outline'] = _clamp(o['sub_outline'], 0, 4, 2)
@@ -4046,10 +4083,10 @@ def _cluster_ocr_detections(raw, interval, duration, max_boxes=None,
             if len(distinct_times) < 2 and max_score < 0.90:
                 continue
             # Robust extent of THIS line length only (not the baseline max).
-            x0 = quantile([d[2] for d in sub_items], 0.05)
-            x1 = quantile([d[2] + d[4] for d in sub_items], 0.95)
-            y0 = quantile([d[3] for d in sub_items], 0.05)
-            y1 = quantile([d[3] + d[5] for d in sub_items], 0.95)
+            x0 = max(0.0, min(d[2] for d in sub_items) - 0.006)
+            x1 = min(1.0, max(d[2] + d[4] for d in sub_items) + 0.006)
+            y0 = max(0.0, min(d[3] for d in sub_items) - 0.004)
+            y1 = min(1.0, max(d[3] + d[5] for d in sub_items) + 0.004)
             geometry = [x0, y0, x1 - x0, y1 - y0]
             tall_caption = _is_tall_caption_box(
                 geometry[0], geometry[1], geometry[2], geometry[3],
@@ -4119,7 +4156,7 @@ def _cluster_ocr_detections(raw, interval, duration, max_boxes=None,
     # Pad intervals by half the sampling interval AFTER merging, so lines
     # of uneven length never union into one wide box, while coarser
     # sampling still covers line start/end boundaries.
-    pad = float(interval) * 0.5
+    pad = float(interval) * 1.0
     out = []
     for index, box in enumerate(merged):
         padded = []
@@ -4157,6 +4194,23 @@ def _cluster_ocr_detections(raw, interval, duration, max_boxes=None,
             continue
         out.append([intervals[0][0], intervals[-1][1]] + list(box[2:6]) +
                    [intervals, metadata])
+    # Detector-blind lines: white glyphs on a white shirt are missed by
+    # RapidOCR entirely (Luis 383s at 225s/230s: full line left).  A
+    # learned-baseline sweep box lets the inpaint presence gate +
+    # glyph mask catch those lines frame by frame; it never blurs a
+    # band and is excluded from plates/blur fallback/preview counts.
+    bottom = [b for b in out if b[3] > 0.58 and b[5] <= 0.16]
+    if len(bottom) >= 5 and duration:
+        import statistics as _st
+        y = _st.median([b[3] for b in bottom])
+        h = _st.median([b[5] for b in bottom])
+        x0 = max(0.05, min(b[2] for b in bottom) - 0.04)
+        x1 = min(0.95, max(b[2] + b[4] for b in bottom) + 0.04)
+        out.append([0.0, float(duration), x0, y, x1 - x0, h,
+                    [(0.0, float(duration))],
+                    {'observations': 0, 'score': 0.0, 'synthetic': True,
+                     'category': 'subtitle_text', 'eligible': True,
+                     'state': 'sweep', 'track_id': 'ocr-sweep'}])
     return out
 
 
@@ -4287,6 +4341,9 @@ def _blurred_cover_chain(src, dst, boxes, o, size, tag='c', use_enable=True, ocr
     NVENC encoding; this graph benchmarks >2.5x for the filter stage alone.
     """
     if ocr:
+        boxes = [b for b in boxes
+                 if not (len(b) > 7 and isinstance(b[7], dict)
+                         and b[7].get('synthetic'))]
         boxes = [_expand_ocr_line_box(b, o.get('cover_padding', 100))
                  for b in _merge_ocr_boxes(boxes, max_boxes=256,
                                            sensitivity=o.get('cover_sensitivity', 50))]
@@ -4541,7 +4598,7 @@ def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
         # then chose an 80% fill mask and Telea painted a rectangular
         # band.  Shrink dilation until coverage is glyph-like again;
         # 5px still swallows the outline (residual 0.0036 vs 0.021).
-        while dil > 5 and float(np.mean(mask > 0)) > 0.45:
+        while dil > 7 and float(np.mean(mask > 0)) > 0.45:
             dil -= 2
             mask = cv2.dilate(seed, np.ones((dil, dil), np.uint8))
         cap = INPAINT_MAX_MASK_COVERAGE
@@ -5077,6 +5134,9 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
     window is the budget slack after a conservative inpaint estimate,
     not a fixed 12s that bought only 1-3 plates per long video.
     """
+    boxes = [b for b in boxes
+             if not (len(b) > 7 and isinstance(b[7], dict)
+                     and b[7].get('synthetic'))]
     session = _lama_session(log=log, allow_download=True)
     if session is None:
         return {}
@@ -5198,6 +5258,14 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                                            'mask_coverage_total': 0.0,
                                            'mask_count': 0})
     plates = state.get('lama_plates') or {}
+    boxes = sorted(boxes, key=lambda b: bool(
+        _ocr_box_metadata(b).get('synthetic')))
+    if any(not _ocr_box_metadata(b).get('synthetic') for b in boxes):
+        # Real tracked line active: sweep would double inpaint cost for
+        # the whole video and blow the budget (partial cover).  Sweep
+        # exists for detector-blind lines in OCR gaps.
+        boxes = [b for b in boxes
+                 if not _ocr_box_metadata(b).get('synthetic')]
     segments = state.setdefault('segments', {})
     gate = bool(state.get('gate_frame', True))
     for box in boxes:
@@ -5217,7 +5285,8 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
         _interval = next(((a, b) for a, b in _box_intervals(box)
                           if t is None or a - 0.3 <= t <= b + 0.3),
                          _box_intervals(box)[0] if _box_intervals(box) else (0, 0))
-        _bucket = int(t) if t is not None else 0  # 1s mask refresh
+        _bucket = (int(t * 4) if _ocr_box_metadata(box).get('synthetic')
+                   else int(t)) if t is not None else 0  # sweep mask 0.25s
         key = (_plate_key(box)[0], round(_interval[0], 2),
                round(_interval[1], 2), _bucket)
         seg = segments.get(key)
@@ -5234,7 +5303,8 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                 # (~3ms) cannot flip; a new line changes the ROI far more.
                 quality['absent'] = int(quality.get('absent') or 0) + 1
                 continue
-            if not _subtitle_presence(cv2, np, roi):
+            if not _ocr_box_metadata(box).get('synthetic') \
+                    and not _subtitle_presence(cv2, np, roi):
                 if seg is None:
                     segments[key] = {'rect': (x0, y0, x1, y1),
                                      'mask': None, 'strategy': 'absent',
@@ -5324,7 +5394,13 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                 if len(segments) > 48:  # prune stale masks/copies (RAM)
                     for _old in list(segments)[:-32]:
                         segments.pop(_old, None)
+            if _ocr_box_metadata(box).get('synthetic') and (
+                    seg.get('mask') is None
+                    or float(np.mean(seg['mask'] > 0)) < 0.015):
+                continue  # sweep: no glyph evidence, leave frame alone
             if seg['strategy'] == 'band' or seg['mask'] is None:
+                if _ocr_box_metadata(box).get('synthetic'):
+                    continue  # sweep box: glyph inpaint only, no band
                 fixed = _blur_roi(cv2, np, roi, seg['mask'])
                 quality['blurred'] += 1
             elif (not gate and t is not None and seg.get('last_fixed') is not None
@@ -5417,7 +5493,7 @@ def _inpaint_budget_seconds(dur):
     so the budget is the overlap window, not the export stage alone."""
     # Floor covers one-time LaMa session creation on first job; the
     # caller's OCR deadline still caps the total background window.
-    return max(60.0, min(210.0, float(dur or 0) * 1.1))
+    return max(60.0, min(330.0, float(dur or 0) * 1.1))
 
 
 def _inpaint_predicted_seconds(dur, fps, size, boxes):
@@ -5453,7 +5529,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v23-detail'}
+               'version': 'segment-plate-v27-sweep'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -5709,7 +5785,7 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
 def _inpaint_unit_check():
     """Glyph mask guards + budget model, without needing cv2 in CI."""
     assert _inpaint_budget_seconds(60) == 66.0
-    assert _inpaint_budget_seconds(300) == 210.0
+    assert _inpaint_budget_seconds(300) == 330.0
     boxes = [(0, 90, .2, .82, .6, .05, ((0, 90),))]
     pred = _inpaint_predicted_seconds(90, 30, (1920, 1080), boxes)
     assert 0 < pred < _inpaint_budget_seconds(90) * 3, pred
@@ -5840,7 +5916,7 @@ def _ocr_cache_key(job_dir, source_name, o):
         'cover_sensitivity', 'cover_padding',
         'ocr_include_regions', 'ocr_exclude_regions')}
     return hashlib.sha256(json.dumps(
-        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v14-cluster-fix'},
+        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v15-wide-geometry'},
         sort_keys=True).encode('utf-8')).hexdigest()
 
 
@@ -5907,8 +5983,8 @@ def _select_ocr_sample_frames(frames, probe_interval, base_interval, duration, m
                          for i in range(1, total)]
         positive = sorted(d for d in diffs if d > 0)
         median = positive[len(positive) // 2] if positive else 0.0
-        threshold = max(1.2, median * 2.5)
-        cap = max_frames or int(float(duration or total * probe_interval) / 0.65) + 16
+        threshold = max(0.7, median * 1.8)
+        cap = max_frames or int(float(duration or total * probe_interval) / 0.5) + 16
         candidates = sorted((i for i in range(1, total)
                              if diffs[i] >= threshold),
                             key=lambda i: -diffs[i])
@@ -6853,8 +6929,8 @@ def run_unit_checks():
             _default_sub['sub_outline'], _default_sub['sub_bold'], _default_sub['sub_italic'],
             _default_sub['sub_weight'], _default_sub['sub_scale_x'], _default_sub['sub_box'],
             _default_sub['sub_position'], _default_sub['sub_margin_v']) == \
-        ('Arial Narrow', 15, '#FFFFFF', 2, True, True, 900, 82, False, 'bottom', 18)
-    for _size, _font, _outline in (((1080, 1920), 75, 10), ((1920, 1080), 75, 10), ((1080, 1080), 56, 8), ((768, 768), 40, 5)):
+        ('Arial Narrow', 17, '#FFFFFF', 2, True, True, 900, 82, False, 'bottom', 18)
+    for _size, _font, _outline in (((1080, 1920), 85, 10), ((1920, 1080), 85, 10), ((1080, 1080), 64, 8), ((768, 768), 45, 5)):
         _dst = subtitle_style({}, _size)
         for _needle in ('FontName=Arial Narrow', f'FontSize={_font}', 'PrimaryColour=&H00FFFFFF&',
                         'OutlineColour=&H00000000&', 'Bold=-1', 'Italic=-1', 'ScaleX=82',
@@ -6870,7 +6946,7 @@ def run_unit_checks():
                          encoding='utf-8')
         assert ass_from_srt(_srt2, _ass2, {}, (1920, 1080))
         _ro = _ass2.read_text(encoding='utf-8')
-        assert 'Arial Narrow,75' in _ro and ',82,100,' in _ro and 'TE SIMȚI ÎMPINS' in _ro
+        assert 'Arial Narrow,85' in _ro and ',82,100,' in _ro and 'TE SIMȚI ÎMPINS' in _ro
     _douyin_url_unit_check()
     _compat_api_unit_check()
     _cookie_unit_check()
@@ -6940,7 +7016,7 @@ def run_unit_checks():
     assert by_time[0][2]<=.145 and by_time[0][2]+by_time[0][4]>=.855, by_time
     assert by_time[1][4]<=.27 and by_time[1][2]>=.36, by_time  # short stays short
     assert by_time[2][2]<=.105 and by_time[2][2]+by_time[2][4]>=.895, by_time
-    assert all(b[1]-b[0]<=3.01 for b in by_time), by_time  # exact widths; intervals padded half-sample only
+    assert all(b[1]-b[0]<=4.01 for b in by_time), by_time  # exact widths; intervals padded 0.75-sample
     frag=_merge_ocr_boxes([(0,1,.14,.82,.20,.045),(0,1,.40,.82,.20,.045),
                            (0,1,.66,.82,.20,.045),(2,3,.38,.82,.24,.045)])
     assert len(frag)==2, frag  # same-time fragments merge; later short line separate
@@ -6956,7 +7032,7 @@ def run_unit_checks():
     assert _sanitize_ocr_box((0,1,.20,.72,.60,.045),score=.70,text='Original Untertitel',sensitivity=50) is not None
     cut_boxes=_cluster_ocr_detections([_det(0,.20,.60),_det(1,.20,.60),_det(10,.20,.60),_det(11,.20,.60)],interval=1,duration=20,scene_cuts=(5.0,))
     assert cut_boxes and all(not (a<5<z) for b in cut_boxes for a,z in _box_intervals(b)), cut_boxes
-    assert all(z-a<=3.01 for b in cut_boxes for a,z in _box_intervals(b)), cut_boxes
+    assert all(z-a<=4.01 for b in cut_boxes for a,z in _box_intervals(b)), cut_boxes
     q=ocr_cover_quality([(0,1,.05,.7,.9,.1),(0,1,.05,.82,.9,.1)])
     assert q['max_area']>=.18 and q['warnings'], q
     assert _expand_ocr_line_box((0,1,.02,.7,.9,.1),200)[4]<=.995

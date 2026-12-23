@@ -405,11 +405,11 @@ def check_voice_ocr_aspect_subtitle_regressions():
     # fallback; mask guards reject broad blocks, budget caps the pre-pass
     # inside the 5-minute total, cache key tracks boxes.
     P._inpaint_unit_check()
-    assert P._inpaint_budget_seconds(300) == 210.0
+    assert P._inpaint_budget_seconds(300) == 330.0
     assert P.INPAINT_MAX_MASK_COVERAGE <= 0.62
     pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
     for needle in ('inpaint_ocr_source', '_text_glyph_mask', 'INPAINT_TELEA',
-                   'segment-plate-v23-detail', "('inpaint', 'none', cleaned)"):
+                   'segment-plate-v27-sweep', "('inpaint', 'none', cleaned)"):
         assert needle in pipe_src, needle
     assert 'opencv-python-headless' in (ROOT / 'requirements.txt').read_text(encoding='utf-8')
     # Speed: detector-only OCR (no cls/rec), parallel engines, learned
@@ -451,7 +451,7 @@ def check_voice_ocr_aspect_subtitle_regressions():
         assert needle in style, needle
     default_sub = P.normalize_render_options({})
     assert default_sub['sub_font'] == 'Arial Narrow' and default_sub['sub_italic']
-    assert default_sub['sub_size'] == 15 and default_sub['sub_weight'] == 900 and default_sub['sub_outline'] == 2 and default_sub['sub_scale_x'] == 82
+    assert default_sub['sub_size'] == 17 and default_sub['sub_weight'] == 900 and default_sub['sub_outline'] == 2 and default_sub['sub_scale_x'] == 82
     assert 'BorderStyle=1' in P.subtitle_style({}, (1920, 1080))
     assert 'data-preset="reference"' in html and 'TE SIMȚI ÎMPINS' in html
     assert 'sub_scale_x' in js and 'scaleX(${o.sub_scale_x / 100})' in js
@@ -663,7 +663,7 @@ def check_performance_pipeline_regressions():
     segs = [{'start': i * 2.0, 'end': i * 2.0 + 1.5, 'text': f'câu {i}'}
             for i in range(60)]
     old_generate = P.provider_generate
-    def slow_generate(system, payload, max_tokens=4096):
+    def slow_generate(system, payload, max_tokens=4096, **_kw):
         time.sleep(0.20)
         batch = json.loads(payload)['lines']
         return json.dumps([{'i': x['i'], 't': 'dịch ' + x['t']} for x in batch],
@@ -939,7 +939,7 @@ def check_segment_sync_regressions():
     src = (ROOT / 'pipeline.py').read_text('utf-8')
     for needle in ('word_timestamps=True', 'context_before', 'max_chars',
                    'Hard no-overlap guard', 'Bit-reversal',
-                   'residual quality gate runs only on sampled frames', 'segment-plate-v23-detail',
+                   'residual quality gate runs only on sampled frames', 'segment-plate-v27-sweep',
                    'Judge the frame that actually ships', '_frag_zone'):
         assert needle in src, needle
     assert 'state.clear()' not in src
@@ -979,7 +979,7 @@ def check_final_acceptance_regressions():
     # Translation validation: empty/overlong/number-changed rejected + retried.
     calls = {'n': 0}
     orig = P.provider_generate
-    def fake(system, payload, max_tokens=4096):
+    def fake(system, payload, max_tokens=4096, **_kw):
         calls['n'] += 1
         if calls['n'] == 1:
             return '[{"i":0,"t":""},{"i":1,"t":"' + 'x' * 200 + '"}]'
@@ -997,7 +997,7 @@ def check_final_acceptance_regressions():
     # set is trusted as explicit indexes, never shifted: dropped-i0.) Repair only bad lines, accept the
     # best usable text, and move progress before the batch is perfect.
     calls = {'n': 0, 'repair': None}
-    def deepseek_like(system, payload, max_tokens=4096):
+    def deepseek_like(system, payload, max_tokens=4096, **_kw):
         calls['n'] += 1
         if calls['n'] == 1:
             return ('```json\n{"translations":['
@@ -1035,6 +1035,22 @@ def check_final_acceptance_regressions():
         P.provider_generate = orig
     assert calls['n'] <= 8, calls
     assert [x['text'] for x in out] == [f'Câu gốc {i}' for i in range(6)], out
+    # CJK source + dead provider: never burn Chinese into sub/voice.
+    P.provider_generate = lambda *a, **k: ''
+    try:
+        out = P.translate([{'start': 0, 'end': 2, 'text': '我们都在议论我'}],
+                          'ro', lambda m: None)
+    finally:
+        P.provider_generate = orig
+    assert all(not any('\u3400' <= ch <= '\u9fff' for ch in x['text'])
+               for x in out), out
+    # 1-2 word subtitle fragments merge with neighbours (Luis 5/10 render).
+    frag = P.normalize_segments([
+        {'start': 0, 'end': 1.0, 'text': 'Eu'},
+        {'start': 1.2, 'end': 3.0, 'text': 'vreau să merg acasă acum'},
+        {'start': 3.2, 'end': 4.0, 'text': 'Tu'},
+        {'start': 4.2, 'end': 6.0, 'text': 'ce spui despre asta'}], resplit=False)
+    assert all(len(x['text'].split()) > 2 for x in frag), frag
     # Batch snapshot + backend lock + dub checkpoint keying are wired.
     main_src = (ROOT / 'main.py').read_text('utf-8')
     jobs_src = (ROOT / 'jobs.py').read_text('utf-8')
@@ -1061,7 +1077,7 @@ def check_core_reset_acceptance():
     assert "('detailed', 'ocr_bbox'" not in pipe_src
     assert "('simple', 'ocr_bbox'" not in pipe_src
     assert "tag='ocrsimple'" not in pipe_src and "tag='ocr', use_enable" not in pipe_src
-    assert 'segment-plate-v23-detail' in pipe_src and 'partial_until' in pipe_src
+    assert 'segment-plate-v27-sweep' in pipe_src and 'partial_until' in pipe_src
     # Defaults agree: OCR inpaint everywhere, reset preset included.
     assert "'cover_mode': 'ocr_bbox'" in pipe_src
     assert "= 'ocr_bbox'" in main_src
@@ -1221,7 +1237,7 @@ def check_local_ocr_optimization_spec():
     desktop_src = (ROOT / 'desktop.py').read_text('utf-8')
     assert '_coreResetMigrated' in app_src
     assert "o.coverMode='ocr_bbox'" in app_src
-    assert "budgets.get('ocr_background', 90) * 0.55" in jobs_src
+    assert "budgets.get('ocr_background', 90) * 0.72" in jobs_src
     assert 'OCR không khởi động được' in pipe_src
     assert 'phát hiện thô' in pipe_src
     assert 'Cache video đã che không khớp' in pipe_src
@@ -1352,7 +1368,7 @@ def check_translation_fidelity_regressions():
     # the glossary, and timings must stay locked to the source lines.
     calls = []
     orig = P.provider_generate
-    def fake(system, payload, max_tokens=4096):
+    def fake(system, payload, max_tokens=4096, **_kw):
         calls.append((system, payload))
         if len(calls) == 1:
             assert 'TRUNG THỰC TUYỆT ĐỐI' in system and 'Không bịa' in system
@@ -1389,7 +1405,7 @@ def check_translation_fidelity_regressions():
     assert [x['start'] for x in out] == [0, 2, 4, 6], out  # sync locked
     # Duplicated output for different source lines is repaired, not kept.
     calls = {'n': 0}
-    def dup_fake(system, payload, max_tokens=4096):
+    def dup_fake(system, payload, max_tokens=4096, **_kw):
         calls['n'] += 1
         if calls['n'] == 1:
             return '[{"i":0,"t":"Vine acasă."},{"i":1,"t":"Vine acasă."}]'
@@ -1409,7 +1425,7 @@ def check_translation_fidelity_regressions():
     # Unresolved fidelity errors are never cached as a good translation,
     # and the cache key moved so pre-fidelity translations are not reused.
     jobs_src = (ROOT / 'jobs.py').read_text('utf-8')
-    assert 'fidelity-glossary-v7' in jobs_src
+    assert 'fidelity-glossary-v8' in jobs_src
     assert '_translation_issues(_a, _b.get' in jobs_src
     assert 'không lưu cache dịch' in jobs_src
 
@@ -1420,7 +1436,7 @@ def check_late_segment_sync_regressions():
     # never shift onto an accidentally intersecting line.
     calls = {'n': 0}
     orig = P.provider_generate
-    def fake(system, payload, max_tokens=4096):
+    def fake(system, payload, max_tokens=4096, **_kw):
         calls['n'] += 1
         data = json.loads(payload)
         if calls['n'] == 1:
@@ -1510,7 +1526,7 @@ def check_late_segment_sync_regressions():
     assert 'Voice-consistency gate' in src
     assert 'force_exact_blur' in src
     assert 'không lưu cache vùng che' in src
-    assert 'ocr-cache-v14-cluster-fix' in src
+    assert 'ocr-cache-v15-wide-geometry' in src
     # Detector must not upscale crops (RapidOCR default limit_type=min
     # turned a caption crop into ~2920x736 and ate the deadline), the
     # learned-zone crop-only path and uniform-prefix scan order stay.
@@ -1588,7 +1604,7 @@ def _cover95_guards():
     import pathlib as _pl
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
-        assert 'segment-plate-v23-detail' in pipe and 'partial_until' in pipe
+        assert 'segment-plate-v27-sweep' in pipe and 'partial_until' in pipe
         assert "('detailed', 'ocr_bbox'" not in pipe
         assert "('simple', 'ocr_bbox'" not in pipe
 _cover95_guards()

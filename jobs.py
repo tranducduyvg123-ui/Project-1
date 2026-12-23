@@ -141,7 +141,7 @@ def _stage_budgets(duration_seconds):
             'translate': 30 if dur > 60 else 15,
             'dub': 60 if dur > 60 else 30,
             'render': 110 if dur > 60 else 45,
-            'ocr_background': min(210, max(90, dur * 1.1)) if dur > 60 else 90,
+            'ocr_background': min(330, max(90, dur * 1.1)) if dur > 60 else 90,
             'total': 300,
         }
     return {'download': 60, 'transcribe': dur * 0.35, 'translate': 60,
@@ -288,9 +288,11 @@ def process(jid):
         # ETA theo tốc độ tiến triển thật của giai đoạn hiện tại. Nếu xuất đứng
         # khung hình, heartbeat làm ETA thành None thay vì giữ số cũ sai lệch.
         if frac>=0.02 and now-stage_state['advance_at']<=10:
-            rate=weights.get(cur[0],0)*frac/stage_elapsed
-            remaining=max(0.0,total-done_weight-weights.get(cur[0],0)*frac)
-            eta=int(remaining/rate) if rate>0 else None
+            # Stage-local ETA + budget for future stages. Extrapolating
+            # total weight from one stage inflated ETA (14m35 screenshot).
+            stage_eta=stage_elapsed*(1-frac)/frac
+            future=sum(budgets.get(n,0) for n,l in units if weights.get(n,0) and (n,l) not in [(cur[0],cur[1])] and units.index((n,l))>units.index((cur[0],cur[1]))) if budgets and (cur[0],cur[1]) in units else 0
+            eta=int(min(stage_eta+future, budgets.get('total',900) if budgets else 900))
         else:
             eta=None
         detail={'current':current,'total':total_count,'label':label,'lang':cur[1]} if label else None
@@ -386,7 +388,7 @@ def process(jid):
                 # deadline, after which inpaint was skipped and render
                 # exported uncovered even though OCR had found text.
                 detect_deadline = ocr_started + max(
-                    30.0, budgets.get('ocr_background', 90) * 0.55)
+                    30.0, budgets.get('ocr_background', 90) * 0.72)
                 segs = P.ocr_segments_cached(
                     d, name, dict(o),
                     lambda m: store.log(jid, '[ocr nền] ' + str(m)),
@@ -443,7 +445,7 @@ def process(jid):
                 model_key = '|'.join(os.environ.get(k, '') for k in (
                     'TRANSLATE_PROVIDER', 'CLAUDE_MODEL', 'GEMINI_MODEL', 'OPENAI_MODEL',
                     'DEEPSEEK_MODEL', 'OPENROUTER_MODEL', 'CUSTOM_MODEL', 'CUSTOM_BASE_URL'))
-                trkey = _digest({'segs': segs, 'lang': lang, 'models': model_key, 'sync': 'fidelity-glossary-v7'})
+                trkey = _digest({'segs': segs, 'lang': lang, 'models': model_key, 'sync': 'fidelity-glossary-v8'})
                 translation_cache = DATA / 'cache' / 'translation' / f'{trkey}.json'
                 tr = _cache_load(translation_cache, trkey) or _cache_load(d / f'translation-cache-{lang}.json', trkey)
                 if tr:
@@ -451,7 +453,7 @@ def process(jid):
                     log(f'Dùng lại bản dịch {P.LANG_NAMES[lang]} đã lưu từ lần chạy trước.')
                 else:
                     log(f'Đang dịch sang {P.LANG_NAMES[lang]}...')
-                    tr = P.translate(segs, lang, log, progress=cb('translate',lang))
+                    tr = P.translate(segs, lang, log, progress=cb('translate',lang), partial_cache=str(d / f'translation-partial-{lang}.json'))
                     _fallback_lines = sum(1 for _a, _b in zip(segs, tr)
                                           if _a.get('text') == _b.get('text')
                                           and re.search(r'[\u3400-\u9fff]', str(_b.get('text') or '')))
