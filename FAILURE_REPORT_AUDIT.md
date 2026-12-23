@@ -88,3 +88,46 @@ Results 2026-12-23: `qa_check.py` PASS; regression **18/18**;
 4. Any gate failure above = FAILED job with actionable message,
    never a silently degraded "completed" output.
 5. Luis confirms the installed build himself. Only then: final.
+
+## 6. Validator hardening follow-up (2026-12-23, not final)
+
+Adversarial review of the gates above found fake-COMPLETED holes; fixed
+without touching OCR presence/inpaint:
+
+- **Coverage sub-windows**: voice WAV and final-output audio must be
+  audible across 0.2s sub-windows of every speech line (>=60% for
+  lines >=1s, no >=1.0s interior silence, exact voice window with no
+  +0.4s tail, voice window may not cross the next line). A loud blip
+  or half a line previously passed whole-window RMS. Same coverage
+  check inside TTS clips (missing clause kept at full length by
+  silence), plus leading/trailing-silence caps.
+- **Mean volume**: output gate now floors mean_volume at -45 dB (was
+  max-only -50 dB, so one loud blip passed a silent track) and parses
+  `-inf` as silence.
+- **Duration caps**: voice-WAV tolerance capped at 1.25-2.0s (was 5%,
+  19s at 383s), output tolerance capped at 1.0-2.0s (was 3%, 11.5s),
+  TTS clip duration capped at alnum/3+2s, voice-window span capped by
+  text length, SRT cue capped at 30s absolute and by segment/voice
+  end +1s when segments are known.
+- **SRT strict**: strict parser (sequential index, exact timestamp
+  format, non-empty body, end>start, non-overlap) replaces the lenient
+  parse that skipped garbage and rewrote end<=start; with segments,
+  cue count/text/start must match one-for-one, cue must not stick past
+  voice end +1s nor vanish >1s before voice end. write_srt no longer
+  lets punctuation lines or absurd voice_end spans stick a cue, and
+  never overlaps the next cue.
+- **Cache reuse evict**: bad TTS clip eviction now removes clause/
+  part/silence pieces too; cached clip with no recorded voice is
+  evicted and regenerated instead of reused on a guessed voice; every
+  clip reaching the mix is re-validated on decoded audio; dub
+  checkpoint reuse requires timings aligned to current text/timing
+  and a passing voice gate, otherwise it is evicted and rebuilt in
+  the same run, and a fresh dub failing validation evicts its
+  checkpoint; speechless cached transcript and tail-truncated cached
+  translation are evicted instead of failing/completing on every
+  retry.
+
+Residual: loud background mixed under a missing voice can still mask
+coverage (per-clip gate before mixing is the primary defense);
+music-only output at very low user volume can trip the mean floor.
+Real TTS/laptop evidence still required; not final.

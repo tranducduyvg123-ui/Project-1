@@ -259,9 +259,22 @@ def _install_hidden_console_popen(platform=None):
 _install_hidden_console_popen()
 
 
-def run(cmd, cwd=None):
-    p = subprocess.run(cmd, cwd=cwd, capture_output=True,
-                       **hidden_subprocess_kwargs())
+def run(cmd, cwd=None, timeout=120):
+    """Run a helper subprocess with a hard timeout.
+
+    ffprobe/ffmpeg helpers previously had no timeout at all: one stalled
+    probe/decode hung the whole job forever (the jobs watchdog only logs,
+    and cancel is only honoured at progress checkpoints). Long legitimate
+    callers (audio decode, preview proxy, OCR frame extraction) pass an
+    explicit larger/deadline-aware timeout.
+    """
+    try:
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True,
+                           timeout=timeout, **hidden_subprocess_kwargs())
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(
+            f'Lệnh {cmd[0] if cmd else "?"} không phản hồi quá '
+            f'{timeout:g} giây; đã dừng để tránh treo job.')
     if p.returncode:
         raise RuntimeError(p.stderr.decode('utf-8', 'replace')[-700:] or 'Lệnh thất bại')
     return p.stdout
@@ -1153,7 +1166,7 @@ def _gemini_generate(system, payload, max_tokens=4096, timeout=45):
     req = urllib.request.Request(url, data=body, method='POST',
                                  headers={'Content-Type': 'application/json', 'x-goog-api-key': key})
     try:
-        with urllib.request.urlopen(req, timeout=max(5,min(120,timeout))) as r:
+        with urllib.request.urlopen(req, timeout=max(0.5,min(120,timeout))) as r:
             data = json.loads(r.read().decode('utf-8'))
     except urllib.error.HTTPError as e:
         # Gemini hay trả 400 cho khóa sai (API_KEY_INVALID) thay vì 401;
@@ -1236,7 +1249,7 @@ def _compat_generate(provider, system, payload, max_tokens=4096, timeout=45):
     req = urllib.request.Request(base + '/chat/completions', data=body, method='POST',
         headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key})
     try:
-        with urllib.request.urlopen(req, timeout=max(5,min(120,timeout))) as r:
+        with urllib.request.urlopen(req, timeout=max(0.5,min(120,timeout))) as r:
             data = json.loads(r.read().decode('utf-8'))
     except urllib.error.HTTPError as e:
         raise RuntimeError(_provider_http_error(label, e.code, model))
@@ -1259,7 +1272,7 @@ def _provider_generate_once(system, payload, max_tokens=4096, timeout=45):
         raise RuntimeError('Chưa nhập khóa API Anthropic. Mở Cài đặt để nhập khóa.')
     model = os.environ.get('CLAUDE_MODEL', 'claude-sonnet-5-5')
     try:
-        msg = anthropic.Anthropic(timeout=max(5,min(120,timeout))).messages.create(
+        msg = anthropic.Anthropic(timeout=max(0.5,min(120,timeout))).messages.create(
             model=model, temperature=0.1, max_tokens=max_tokens,
             system=system, messages=[{'role': 'user', 'content': payload}])
     except Exception as e:
@@ -1297,17 +1310,33 @@ def provider_generate(system, payload, max_tokens=4096, timeout=45):
     """
     delay = _env_float('PROVIDER_RETRY_DELAY', 2.0, 0.0, 10.0)
     attempts = int(_env_float('PROVIDER_RETRY_ATTEMPTS', 4, 1, 6))
+    # ``timeout`` is the budget for the whole call, shared by every retry:
+    # previously each of the 4 attempts got the full timeout, so one
+    # translate call could take 4x45s+backoff inside a 60s batch deadline
+    # (then batch retries x4 and jobs retries x3 multiplied it further).
+    # Fast transient failures still retry within the budget; a hung
+    # attempt consumes it and the batch/jobs layers decide on a fresh one.
+    deadline = time.monotonic() + max(0.1, float(timeout))
     for attempt in range(attempts):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                'Không kết nối được nhà cung cấp dịch trong thời gian chờ '
+                f'{float(timeout):.0f} giây (HTTP 503).')
         try:
-            out = _provider_generate_once(system, payload, max_tokens, timeout)
+            out = _provider_generate_once(system, payload, max_tokens,
+                                          remaining)
             if str(out or '').strip():
                 return out
             raise RuntimeError('Nhà cung cấp trả nội dung rỗng (HTTP 503).')
         except RuntimeError as exc:
             if not _is_transient_provider_error(exc) or attempt == attempts - 1:
                 raise
-            if delay:
-                time.sleep(min(20.0, delay * (2 ** attempt)) + attempt * 0.37)
+            wait = min(20.0, delay * (2 ** attempt)) + attempt * 0.37 if delay else 0
+            # Never sleep past the shared deadline; leave >=1s to retry.
+            wait = min(wait, max(0.0, (deadline - time.monotonic()) * 0.5))
+            if wait:
+                time.sleep(wait)
 
 
 def _clean_translation_text(value):
@@ -2205,8 +2234,18 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
             _gate_counts['fallback'] += fallback
             _gate_counts['hard'] += sum(
                 1 for i in range(len(batch))
+                # Major fidelity errors are release-blocking, not just
+                # unusable lines: a persistent wrong number/negation or a
+                # duplicated line for a different source must FAIL (retry
+                # from checkpoint) instead of completing with wrong
+                # subtitle+voice. name_or_brand_changed/question_changed
+                # stay repair+log only (legit acronym localisation /
+                # punctuation drift would otherwise block whole jobs).
                 if set(issues_for(i)[0]) & {'empty', 'source_text_left',
-                                            'provider_artifact', 'repetition'})
+                                            'provider_artifact', 'repetition',
+                                            'number_changed', 'percent_dropped',
+                                            'negation_changed',
+                                            'duplicate_of_other_line'})
         if provider_down and fallback:
             with _partial_lock:
                 _transient_fallback[0] += fallback
@@ -2236,16 +2275,26 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
         # completing with missing/wrong subtitle+voice lines. The jobs
         # layer retries transient failures from the partial checkpoint.
         fb = _gate_counts['fallback']
-        if fb:
+        if fb and _transient_fallback[0]:
             raise RuntimeError(
                 f'Nhà cung cấp trả nội dung rỗng (HTTP 503) cho {fb}/{len(segs)} câu '
                 'sau nhiều lần thử lại. Phần đã dịch đã lưu checkpoint; chờ ít phút rồi bấm Thử lại, '
                 'job sẽ dịch tiếp phần còn thiếu thay vì dịch lại từ đầu.')
+        if fb:
+            # Provider answered but unusably (garbage/quality fallback):
+            # not a transient outage. Labelling it HTTP 503 made the jobs
+            # layer retry the whole translation 3 more times (retry
+            # multiplication) for a result that would not change.
+            raise QualityGateError(
+                f'Dịch còn {fb}/{len(segs)} câu không dùng được sau sửa; '
+                'không xuất phụ đề/giọng sai nội dung. Phần đã dịch đã lưu '
+                'checkpoint; bấm Thử lại để dịch lại các câu này.')
         if _gate_counts['hard']:
             raise QualityGateError(
                 f"Dịch còn {_gate_counts['hard']} câu không dùng được "
-                '(trống/còn chữ gốc/lỗi nhà cung cấp) sau sửa; không xuất phụ đề/giọng '
-                'sai nội dung. Bấm Thử lại để dịch lại các câu này.')
+                '(trống/còn chữ gốc/lỗi nhà cung cấp/sai số/mất phủ định/trùng câu) '
+                'sau sửa; không xuất phụ đề/giọng sai nội dung. '
+                'Bấm Thử lại để dịch lại các câu này.')
         return _canonicalize_names(normalize_segments(flat, resplit=False))
 
     if len(batches) <= 1:
@@ -2288,15 +2337,27 @@ def write_srt(segs, path):
         # Without this the subtitle vanished seconds before the voice
         # finished (adversarial sim: voice 10-15s, sub gone at 12.4s).
         _ve = s.get('voice_end')
-        if _ve and float(_ve) > s['start'] + 0.1:
-            end = max(float(_ve) + 0.15,
-                      min(s['start'] + readable, float(_ve) + 0.8,
+        # Only speakable lines have a placed voice; punctuation lines get
+        # voice_end=segment end from build_dub, and an absurd ASR span
+        # there stuck the cue on screen for the whole span. The span cap
+        # mirrors the clip/coverage duration cap for the line's text.
+        if _ve and float(_ve) > s['start'] + 0.1 \
+                and re.search(r'[^\W_]', str(s['text']), re.UNICODE):
+            _alnum = sum(ch.isalnum() for ch in str(s['text']))
+            _ve = min(float(_ve),
+                      s['start'] + max(8.0, _alnum / 3.0 + 2.5))
+            end = max(_ve + 0.15,
+                      min(s['start'] + readable, _ve + 0.8,
                           s['start'] + 6.0))
         if i + 1 < len(segs):
             end = min(end, segs[i + 1]['start'] - 0.04)
         end = max(end, s['start'] + 0.2)
         if i + 1 < len(segs):
             end = min(end, max(s['start'] + 0.1, segs[i + 1]['start'] - 0.04))
+            # Strict non-overlap: the +0.1 floor above could still cross a
+            # next line starting <0.1s later; touching is the hard limit.
+            if segs[i + 1]['start'] > s['start']:
+                end = min(end, segs[i + 1]['start'])
         lines += [str(i + 1), f"{_ts(s['start'])} --> {_ts(end)}", s['text'], '']
     Path(path).write_text('\n'.join(lines), encoding='utf-8')
 
@@ -2648,6 +2709,143 @@ def _concat_mp3(parts, out):
         tmp.unlink(missing_ok=True)
 
 
+def _subwindow_coverage(window_rms, start, end, threshold=0.008,
+                        sub_seconds=0.2):
+    """Audible coverage of [start, end] in fixed sub-windows.
+
+    window_rms(a, b) returns RMS over seconds a..b. Returns
+    (audible_fraction, longest_interior_silent_run_s, subwindow_count).
+    Whole-window RMS alone let a 0.2s loud blip (or loud background)
+    pass a multi-second line whose speech was mostly missing; coverage
+    requires sound spread across the line, and the interior-run term
+    catches a missing clause replaced by silence inside a loud clip.
+    Leading/trailing silence is not an interior run (TTS pads clips).
+    """
+    start, end = float(start), float(end)
+    if end <= start:
+        return 0.0, 0.0, 0
+    count = max(1, int(round((end - start) / sub_seconds)))
+    flags = []
+    for k in range(count):
+        a = start + (end - start) * k / count
+        b = start + (end - start) * (k + 1) / count
+        flags.append(window_rms(a, b) > threshold)
+    audible = [k for k, f in enumerate(flags) if f]
+    if not audible:
+        return 0.0, end - start, count
+    run = longest = 0
+    for k in range(audible[0], audible[-1] + 1):
+        run = 0 if flags[k] else run + 1
+        longest = max(longest, run)
+    return (len(audible) / count,
+            longest * (end - start) / count, count)
+
+
+def _coverage_ok(fraction, interior_run, count, span):
+    """Conservative coverage verdict shared by clip/voice/output gates.
+
+    Real TTS is near-continuous (clause pauses 180-240ms), so >=60%
+    audible 0.2s sub-windows is a low bar; short lines get 50% because
+    clip padding dominates them. A >=1.0s measured interior silence
+    (edge sub-windows understate the real gap) in a line
+    of >=2s means a clause is missing, not a natural pause.
+    """
+    if count == 0 or fraction <= 0:
+        return False
+    floor = 0.6 if count >= 5 else 0.5
+    if fraction < floor:
+        return False
+    if span >= 2.0 and interior_run >= 1.0:
+        return False
+    return True
+
+
+def _evict_tts_cache(path):
+    """Remove a bad clip and every derived piece a retry could reuse.
+
+    Evicting only the concatenated clip left its clause/part files in
+    place, so the retry re-concatenated the same bad audio and failed
+    (or completed) identically forever.
+    """
+    path = Path(path)
+    try:
+        path.unlink(missing_ok=True)
+        Path(str(path) + '.voice').unlink(missing_ok=True)
+        for pattern in (path.stem + '.clause*.mp3*',
+                        path.stem + '.part*.mp3*',
+                        path.stem + '.silence*.mp3*'):
+            for part in path.parent.glob(pattern):
+                part.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _validate_tts_clip(path, text, label='Giọng đọc', audio=None):
+    """Fail closed on a silent/truncated/overlong TTS clip; evict cache.
+
+    _valid_audio() is size-only, so a silent MP3, a 0.3s beep for a
+    120-char line, one silent clause inside a loud concatenation, or a
+    stale overlong clip for a short line all used to complete. The
+    duration floor/cap are deliberately conservative (alnum/35 floor;
+    alnum/3+2s cap -- real TTS at -50% rate still reads ~5-7 alnum/s)
+    so they only catch gross truncation/wrong audio, never a legit
+    fast/slow read. Sub-window coverage catches a missing clause kept
+    at full duration by silence. Eviction matters: without it every
+    retry reuses the same bad cached clip and fails identically.
+    """
+    path = Path(path)
+    if audio is None:
+        try:
+            audio = decode(path)
+        except Exception as exc:
+            _evict_tts_cache(path)
+            raise QualityGateError(
+                f'{label} hỏng, đã xóa cache; bấm Thử lại để tạo lại giọng.') from exc
+    import numpy as np
+    peak = float(np.abs(audio).max()) if len(audio) else 0.0
+    dur = len(audio) / SR
+    alnum = sum(ch.isalnum() for ch in str(text or ''))
+
+    def _rms(a, b):
+        window = audio[int(a * SR):max(int(b * SR), int(a * SR) + 1)]
+        return (float(np.sqrt(np.mean(np.square(window))))
+                if len(window) else 0.0)
+
+    fraction, interior_run, count = _subwindow_coverage(
+        _rms, 0.0, dur, threshold=0.005)
+    # Padding: >1s of silence before/after the speech means the clip is
+    # mostly not this line (stale/wrong audio), even at a legal length.
+    first = last = None
+    for k in range(count):
+        a, b = dur * k / count, dur * (k + 1) / count
+        if _rms(a, b) > 0.005:
+            if first is None:
+                first = a
+            last = b
+    lead = first if first is not None else dur
+    trail = dur - last if last is not None else dur
+    problem = None
+    if peak < 0.005:
+        problem = 'im lặng'
+    elif dur < alnum / 35.0:
+        problem = 'bị cắt cụt'
+    elif dur > max(4.0, alnum / 3.0 + 2.0):
+        problem = 'dài bất thường so với nội dung (có thể là audio cũ/sai câu)'
+    elif not _coverage_ok(fraction, interior_run, count, dur):
+        problem = (f'thiếu tiếng ở phần lớn câu '
+                   f'(độ phủ {fraction:.0%}, khoảng lặng giữa câu '
+                   f'{interior_run:.1f}s)')
+    elif lead > 1.0 or trail > 1.5:
+        problem = 'lặng đầu/cuối quá dài (có thể là audio cũ/sai câu)'
+    if problem:
+        _evict_tts_cache(path)
+        raise QualityGateError(
+            f'{label} {problem} '
+            f'({dur:.2f}s cho {alnum} ký tự đọc), đã xóa cache; '
+            'không xuất video thiếu giọng. Bấm Thử lại để tạo lại giọng.')
+    return dur
+
+
 def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọc', lang=None, prefer_gtts=False, tuning=None, cached_voice=None, gender=None):
     """Tạo giọng đọc cho một câu; dùng lại cache, chia đoạn dài, đổi giọng khi lỗi.
 
@@ -2669,7 +2867,17 @@ def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọ
         # Cache cũ có thể chứa giọng khác giới do lỗi dự phòng trước đây.
         out.unlink(missing_ok=True)
         cached_voice = None
+    if _valid_audio(out) and not cached_voice:
+        # A cached clip with no recorded voice must never be reused on a
+        # guessed voice: it may be the other gender/backend from an old
+        # run (clause parts whose .voice file was lost hit exactly this).
+        # Evict and regenerate so the voice is known and consistent.
+        _evict_tts_cache(out)
     if _valid_audio(out):
+        # A cached clip is only size-checked; decode-verify it is neither
+        # silent nor grossly truncated for this text before trusting it
+        # (one silent clause used to hide inside a loud concatenation).
+        _validate_tts_clip(out, text, label)
         # Cache không tự cho biết giọng đã tạo; caller có file .voice thì
         # truyền vào để không ghi đè dấu gTTS bằng giọng Edge đầu danh sách.
         if cached_voice:
@@ -2682,6 +2890,7 @@ def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọ
         raise RuntimeError(f'{label} không có nội dung đọc được (chỉ có dấu câu/ký tự đặc biệt).')
     if len(chunks) == 1:
         used = _synth_chunk(chunks[0], cand, out, tries, log, label, lang=lang, prefer_gtts=state, tuning=tuning, gender=gender)
+        _validate_tts_clip(out, chunks[0], label)
         _tts_pause()
         return used
     parts = []
@@ -2708,6 +2917,7 @@ def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọ
             except OSError:
                 pass
             _tts_pause()
+        _validate_tts_clip(part, chunk, f'{label} (đoạn {idx + 1}/{len(chunks)})')
         parts.append(part)
     _concat_mp3(parts, out)
     return used
@@ -2719,7 +2929,7 @@ def decode(path, tempo=1.0, cwd=None):
         cmd += ['-filter:a', f'atempo={tempo:.3f}']
     cmd += ['-f', 's16le', '-ar', str(SR), '-ac', '1', '-']
     import numpy as np
-    return np.frombuffer(run(cmd, cwd), dtype=np.int16).astype(np.float32) / 32768.0
+    return np.frombuffer(run(cmd, cwd, timeout=300), dtype=np.int16).astype(np.float32) / 32768.0
 
 
 def duration(path):
@@ -2956,18 +3166,32 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         except Exception as exc:
             # Corrupt cached clip (size-only cache check passed it):
             # evict so retry regenerates instead of failing forever.
-            try:
-                Path(clip).unlink(missing_ok=True)
-                Path(str(clip) + '.voice').unlink(missing_ok=True)
-            except Exception:
-                pass
+            _evict_tts_cache(clip)
             raise QualityGateError(
                 f'Clip giọng câu {i + 1} hỏng, đã xóa cache; '
                 'bấm Thử lại để tạo lại giọng.') from exc
-        if not len(a) or float(np.abs(a).max()) < 0.005:
-            raise QualityGateError(
-                f'Clip giọng câu {i + 1} im lặng/không giải mã được; '
-                'không xuất video thiếu giọng.')
+        # Every clip that reaches the mix is re-validated on the decoded
+        # audio (silent/truncated/overlong/missing-clause coverage), not
+        # just fresh synth output: cached and voice-unify-redo clips
+        # bypass synth(), and a bad one is evicted with its clause parts
+        # so a retry regenerates instead of reusing it forever.
+        _validate_tts_clip(clip, seg.get('text') or '',
+                           f'Clip giọng câu {i + 1}', audio=a)
+        # A cached multi-clause clip bypasses synth_item, so one silent
+        # clause inside an otherwise loud concatenation was never checked.
+        _plan = items[i][6] if i < len(items) else None
+        if items[i][5] and _plan and len(_plan.get('clauses') or []) > 1:
+            for _ci, _clause in enumerate(_plan['clauses']):
+                _part = Path(clip).with_name(
+                    f'{Path(clip).stem}.clause{_ci}.mp3')
+                if _part.is_file():
+                    try:
+                        _validate_tts_clip(
+                            _part, _clause, f'Clip giọng câu {i + 1} đoạn {_ci + 1}')
+                    except QualityGateError:
+                        Path(clip).unlink(missing_ok=True)
+                        Path(str(clip) + '.voice').unlink(missing_ok=True)
+                        raise
         nxt = segs[i + 1]['start'] if i + 1 < len(segs) else total
         # Use the free gap before speeding up: only compress when the next
         # turn actually forces it. Cap atempo at 1.3 for naturalness.
@@ -4769,13 +4993,32 @@ def _subtitle_presence(cv2, np, roi):
     reverse); require glyph-like strict components whose surrounding
     ring is mostly the opposite polarity.  Half-resolution keeps the
     check ~1ms so absent segments can recheck every frame and catch a
-    line that starts mid-second.
+    line that starts mid-second.  An absent verdict is never trusted at
+    half resolution alone: it is confirmed at full resolution first
+    (see below), because the absent-skip path bypasses both cover and
+    the residual quality gate.
     """
     if roi.shape[0] < 12 or roi.shape[1] < 24:
         return True  # too small to judge: never skip cover
     small = cv2.resize(roi, (max(32, roi.shape[1] // 2),
                              max(16, roi.shape[0] // 2)),
                        interpolation=cv2.INTER_AREA)
+    if _presence_at_scale(cv2, np, small):
+        return True
+    # Half-res absent is blind to short bright-background lines: the
+    # mid-grey outline dilutes below the component thresholds and a
+    # 2-glyph line (e.g. white robe/bedding frames at 328s/331s/341s/
+    # 354s/361s) yields <4 components, so whole readable lines were
+    # absent-skipped and the quality gate -- which only counts covered
+    # frames -- still reported 13/13 and 21/21 on the 200-240s and
+    # 320-370s segments.  Full-res confirmation (~2.3ms/ROI, absent
+    # verdicts only) flagged 10/10 such sampled lines with no false
+    # positive on the other 100 absent samples (palm shorts, door
+    # handles, brick, monitors) from those segments.
+    return _presence_at_scale(cv2, np, roi)
+
+
+def _presence_at_scale(cv2, np, small):
     h, w = small.shape[:2]
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     for cand, bright in ((cv2.inRange(gray, 195, 255), True),
@@ -4806,6 +5049,28 @@ def _subtitle_presence(cv2, np, roi):
                                dtype=np.float64)
             if float(bottoms.std()) <= max(2.0, 0.22 * float(np.median(heights))):
                 return True
+    # White subtitle on a bright background (white shirt/bedding on
+    # Luis's 383s video, e.g. 203s/232s/326s/363s): the white core is
+    # indistinguishable from the background and the outline is mid-grey
+    # (~120-140), so neither polarity above fires and whole lines
+    # shipped readable.  The grey outline still forms glyph-like
+    # components sharing one baseline.  On 62 labelled present / 24
+    # absent grid frames from that video this lifts presence recall
+    # 56/62 -> 61/62 with no new absent false positives.
+    seed, _score, comps = _glyph_components(
+        cv2, np, cv2.inRange(gray, 0, 140), h, w, strict=True)
+    if len(comps) >= 4 and float(np.mean(seed > 0)) >= 0.01:
+        bottoms = np.array([y + ch for _x, y, _w, ch, _a in comps],
+                           dtype=np.float64)
+        heights = np.array([ch for _x, _y, _w, ch, _a in comps],
+                           dtype=np.float64)
+        # Outline components are hollow strokes (median fill ~0.3);
+        # filled clothing motifs on one baseline are solid (~0.75).
+        fills = np.array([a / max(1, cw * ch)
+                          for _x, _y, cw, ch, a in comps], dtype=np.float64)
+        if float(bottoms.std()) <= 0.65 * float(np.median(heights)) \
+                and float(np.median(fills)) <= 0.5:
+            return True
     return False
 
 
@@ -5328,11 +5593,19 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
     # the plate window is most of the background budget, not slack after
     # a Telea estimate.  The old slack formula gave plate_window=0 on
     # Luis's video (LaMa 0 frames, Telea smudge everywhere) while the
-    # glyph-residual gate still reported 30/30.
-    plate_window = max(0.0, min(200.0, budget * 0.62))
+    # glyph-residual gate still reported 30/30.  But a fixed 62% share
+    # starved the frame loop whenever it needed more than the remaining
+    # 38%: on the real 320-370s segment (budget 60s) 3 plates ate 32s,
+    # the loop needed ~32s, total 63.8s went partial at 44s with the
+    # gate disabled for the tail -- `predicted` was passed in and never
+    # used.  Reserve the predicted frame-loop cost (plus margin) first;
+    # plates are the luxury, the loop is the cover.  No predicted
+    # estimate -> keep the old 62/38 split.
+    reserve = predicted * 1.15 if predicted else budget * 0.38
+    plate_window = max(0.0, min(200.0, budget * 0.62, budget - reserve))
     if deadline is not None:
-        plate_window = min(plate_window,
-                           max(0.0, deadline - time.monotonic()) * 0.62)
+        plate_window = min(plate_window, max(
+            0.0, deadline - time.monotonic() - reserve))
     if plate_window < LAMA_SECONDS_PER_PLATE:
         return {}
     chunks = []
@@ -5475,13 +5748,21 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             # Absent segments recheck every frame (~1ms) so a line
             # starting mid-second is still caught on its first frame.
             _absent_ref = seg.get('_absent_ref') if seg else None
-            if _absent_ref is not None and _absent_ref.shape == roi[::4, ::4].shape \
-                    and float(np.abs(roi[::4, ::4].astype(np.int16)
-                                     - _absent_ref.astype(np.int16)).mean()) < 2.0:
-                # ROI unchanged since last absent verdict: presence check
-                # (~3ms) cannot flip; a new line changes the ROI far more.
-                quality['absent'] = int(quality.get('absent') or 0) + 1
-                continue
+            if _absent_ref is not None and _absent_ref.shape == roi[::4, ::4].shape:
+                _diff = np.abs(roi[::4, ::4].astype(np.int16)
+                               - _absent_ref.astype(np.int16)).max(axis=2)
+                # Mean-diff <2.0 was blind to a newly appeared short
+                # line: 2 bright-bg glyphs move the ROI mean by <1.0,
+                # so the stale absent verdict shipped them for the
+                # rest of the 0.25s bucket.  A glyph stroke is a
+                # cluster of strongly changed pixels; require almost
+                # none before reusing the verdict.
+                if float(np.mean(_diff > 25)) < 0.002:
+                    quality['absent'] = int(quality.get('absent') or 0) + 1
+                    if gate:
+                        quality['absent_checked'] = int(
+                            quality.get('absent_checked') or 0) + 1
+                    continue
             if not _ocr_box_metadata(box).get('synthetic') \
                     and not _subtitle_presence(cv2, np, roi):
                 if seg is None:
@@ -5494,6 +5775,14 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                 if seg is not None:
                     seg['_absent_ref'] = roi[::4, ::4].copy()
                 quality['absent'] = int(quality.get('absent') or 0) + 1
+                if gate:
+                    # Absent-skips are gate samples too: counted and
+                    # reported separately (not merged into checked,
+                    # which would dilute the present-frame failure
+                    # rate), so a blind absent path can no longer
+                    # hide behind a 100% covered-frame score.
+                    quality['absent_checked'] = int(
+                        quality.get('absent_checked') or 0) + 1
                 continue
             if seg is not None:
                 segments.pop(key, None)
@@ -5689,7 +5978,12 @@ def _inpaint_predicted_seconds(dur, fps, size, boxes):
     # Recalibrated 2026-12-23: old model predicted 70s for Luis's 383s
     # video, Telea alone measured 149s on the VM, so plates spent slack
     # that did not exist and the tail went partial at a 155s deadline.
-    ms = (14.0 * frame_mp + 90.0 * active_area) * cpu_factor
+    # Recalibrated again on real segments (VM, plates covering part of
+    # the loop): 200-240s predicted 9.4s vs 21.4s loop, 320-370s 12.5s
+    # vs ~31.8s -- a consistent 2.3-2.5x underestimate (presence, mask
+    # refresh, fragment cleanup and gate work are not free).  x2.4
+    # coefficients; this estimate now also sizes the plate reserve.
+    ms = (34.0 * frame_mp + 216.0 * active_area) * cpu_factor
     return frames * ms / 1000.0
 
 
@@ -5704,7 +5998,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v33-sweep-dedupe'}
+               'version': 'segment-plate-v34-absent-fullres-plate-reserve'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -5851,7 +6145,13 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
     _rt.start(); _wt.start()
     try:
         while True:
-            raw = _in_q.get()
+            # Bounded waits: a hung decode (no frames, no EOF) or a hung
+            # encoder (writer blocked, queue full) previously blocked this
+            # loop forever -- the budget check only runs per frame.
+            try:
+                raw = _in_q.get(timeout=60)
+            except _queue.Empty:
+                raise RuntimeError('decode che text đứng khung hình quá 60 giây')
             if raw is None:
                 break
             if partial_until is None and time.monotonic() - started > budget:
@@ -5876,7 +6176,10 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
                 raw = buf
             if _io_error:
                 raise RuntimeError(f'pipe che text lỗi: {_io_error[0]}')
-            _out_q.put(raw)
+            try:
+                _out_q.put(raw, timeout=60)
+            except _queue.Full:
+                raise RuntimeError('encode che text đứng quá 60 giây')
             done += 1
             if progress and done % max(1, int(fps)) == 0:
                 progress(min(0.98, done / total_frames))
@@ -5894,18 +6197,37 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
             log(f'Che text tự nhiên gặp lỗi {type(e).__name__}: {e}; không thay bằng dải mờ.')
         return None
     finally:
-        _out_q.put(None)
+        try:
+            _out_q.put(None, timeout=10)
+        except Exception:
+            pass
         _wt.join(timeout=120)
         try:
             decode.stdout.close()
         except Exception:
             pass
-    decode.wait(timeout=30)
+    # wait() timeouts must kill + fail closed, not raise TimeoutExpired
+    # past the caller leaving the other ffmpeg orphaned.
+    try:
+        decode.wait(timeout=30)
+    except Exception:
+        decode.kill()
     try:
         encode.stdin.close()
     except Exception:
         pass
-    encode.wait(timeout=120)
+    try:
+        encode.wait(timeout=120)
+    except Exception:
+        encode.kill()
+        try:
+            encode.wait(timeout=10)
+        except Exception:
+            pass
+        (job / (out_name + '.tmp.mp4')).unlink(missing_ok=True)
+        if log:
+            log('Che text tự nhiên: encode không kết thúc, đã dừng; không thay bằng dải mờ.')
+        return None
     if _io_error and log:
         log(f'Che text tự nhiên lỗi pipe: {_io_error[0]}')
     tmp = job / (out_name + '.tmp.mp4')
@@ -5949,6 +6271,8 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
         log(f'Đã che text tự nhiên bằng tái tạo nền (inpaint {inpainted} lượt vùng chữ, '
             f'LaMa {int(quality.get("lama") or 0)} lượt, kiểm tra chất lượng '
             f'{checked - failed}/{checked} khung mẫu đạt, '
+            f'{int(quality.get("absent_checked") or 0)} khung mẫu vắng chữ '
+            f'đã xác nhận toàn độ phân giải, '
             f'{time.monotonic() - started:.1f} giây); không dùng dải mờ.')
     return out_name
 
@@ -6001,6 +6325,18 @@ def _inpaint_unit_check():
     cv2.putText(dark_text, 'HELLO', (180, 60),
                 cv2.FONT_HERSHEY_SIMPLEX, 1.4, (10, 10, 10), 3, cv2.LINE_AA)
     assert _subtitle_presence(cv2, np, dark_text)
+    # White subtitle on bright background: white core merges with the
+    # background, only the mid-grey outline is visible (Luis's video
+    # 203s/232s/326s/363s shipped whole readable lines).  Presence must
+    # still fire from the baseline-aligned grey outline components.
+    bright_bg = np.full((90, 560, 3), 238, np.uint8)
+    for i in range(8):
+        gx = 40 + i * 62
+        cv2.rectangle(bright_bg, (gx, 25), (gx + 40, 65), (125, 125, 125), 4)
+        cv2.line(bright_bg, (gx + 6, 38), (gx + 34, 38), (125, 125, 125), 4)
+        cv2.line(bright_bg, (gx + 20, 30), (gx + 20, 60), (125, 125, 125), 4)
+        cv2.line(bright_bg, (gx + 8, 52), (gx + 32, 52), (125, 125, 125), 3)
+    assert _subtitle_presence(cv2, np, bright_bg)
     # Regression (2026-12-21 render): white CJK-style glyphs with black
     # outline over a dark suit background.  The old white+black union
     # mask merged into the suit and was rejected, leaving text visible.
@@ -6180,9 +6516,11 @@ def _ocr_segments(job_dir, source_name, o, log=None, deadline=None):
         from rapidocr_onnxruntime import RapidOCR  # noqa: F401
         from PIL import Image  # noqa: F401
     except Exception as exc:
-        if log:
-            log(f'OCR không khởi động được: {type(exc).__name__}: {exc}')
-        return []
+        # Cover was requested: OCR unavailable must fail the job, never
+        # look like "no text found" and export with original text visible.
+        raise QualityGateError(
+            f'OCR che text gốc không khởi động được ({type(exc).__name__}); '
+            'không xuất video còn chữ gốc. Bấm Thử lại.') from exc
     work = Path(job_dir) / 'ocr_frames'
     shutil.rmtree(work, ignore_errors=True); work.mkdir(exist_ok=True)
     try:
@@ -6192,9 +6530,15 @@ def _ocr_segments(job_dir, source_name, o, log=None, deadline=None):
         # a second full sequential pass at the end.
         with ThreadPoolExecutor(max_workers=1) as pool:
             cuts_future = pool.submit(_scene_cut_times, job_dir, source_name)
+            # Frame extraction previously ignored the OCR deadline (and
+            # had no timeout): bound it by the remaining detect budget.
+            _extract_timeout = (max(10.0, deadline - time.monotonic())
+                                if deadline is not None
+                                else max(180.0, dur * 2))
             run(['ffmpeg', '-y', '-v', 'error', '-i', source_name,
                  '-vf', f'fps=1/{OCR_PROBE_INTERVAL:.3f},scale=960:-2,setsar=1',
-                 '-q:v', '4', str(work / '%05d.jpg')], cwd=job_dir)
+                 '-q:v', '4', str(work / '%05d.jpg')], cwd=job_dir,
+                timeout=_extract_timeout)
             probe_frames = sorted(glob.glob(str(work / '*.jpg')))
             frames, times = _select_ocr_sample_frames(
                 probe_frames, OCR_PROBE_INTERVAL, interval, dur)
@@ -6207,10 +6551,17 @@ def _ocr_segments(job_dir, source_name, o, log=None, deadline=None):
             log(f'OCR: {len(frames)} khung mẫu, {len(raw)} phát hiện thô, '
                 f'{len(boxes)} vùng chữ sau theo dõi, {len(cuts)} cảnh.')
         return boxes
+    except QualityGateError:
+        raise
     except Exception as exc:
+        # Same fail-closed rule: an OCR crash is not "zero text boxes".
+        # Deadline-truncated detection still returns partial boxes from
+        # _detect_ocr_raw; only hard failures land here.
         if log:
             log(f'OCR lỗi: {type(exc).__name__}: {exc}')
-        return []
+        raise QualityGateError(
+            f'Quét OCR che text gốc thất bại ({type(exc).__name__}); '
+            'không xuất video còn chữ gốc. Bấm Thử lại.') from exc
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -6988,12 +7339,67 @@ def _speech_segments(segs):
     return out
 
 
+def _parse_srt_strict(text):
+    """Strict SRT parse for the quality gate (ass_from_srt stays lenient).
+
+    The lenient _parse_srt silently skips malformed blocks, drops empty
+    bodies and rewrites end<=start to start+0.3, so overlapping cues,
+    stuck cues, garbage blocks and end-before-start all passed the old
+    validator and completed with broken subtitles. Here every block
+    must be a sequential, well-formed cue or the gate fails.
+    """
+    text = str(text or '').replace('\r\n', '\n').replace('\r', '\n')
+    if text.startswith('\ufeff'):
+        text = text[1:]
+    cues = []
+    stamp = re.compile(
+        r'^(\d{2,}):([0-5]\d):([0-5]\d),(\d{3}) --> '
+        r'(\d{2,}):([0-5]\d):([0-5]\d),(\d{3})$')
+    for block in re.split(r'\n[ \t]*\n', text.strip()):
+        lines = [ln.rstrip() for ln in block.split('\n') if ln.strip()]
+        if not lines:
+            continue
+        if len(lines) < 3 or not lines[0].strip().isdigit() \
+                or int(lines[0].strip()) != len(cues) + 1:
+            raise QualityGateError(
+                'File phụ đề có khối không hợp lệ (thiếu số thứ tự/nội '
+                'dung); không xuất video phụ đề lỗi.')
+        m = stamp.match(lines[1].strip())
+        if not m:
+            raise QualityGateError(
+                'File phụ đề có mốc thời gian không đúng định dạng SRT; '
+                'không xuất video phụ đề lỗi.')
+        g = [int(x) for x in m.groups()]
+        cue_start = g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 1000
+        cue_end = g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 1000
+        body = re.sub(r'<[^>]+>', '', '\n'.join(lines[2:])).strip()
+        if not body:
+            raise QualityGateError(
+                'File phụ đề có câu trống; không xuất video thiếu phụ đề.')
+        if cue_end <= cue_start:
+            raise QualityGateError(
+                'Phụ đề có câu kết thúc trước/trùng lúc bắt đầu; '
+                'không xuất video phụ đề lỗi.')
+        if cues and cue_start < cues[-1]['end'] - 0.001:
+            raise QualityGateError(
+                'Phụ đề có câu chồng lấn câu trước; '
+                'không xuất video phụ đề lỗi đồng bộ.')
+        if cue_end - cue_start > 30.0:
+            raise QualityGateError(
+                'Phụ đề có câu dính trên màn hình quá 30 giây; '
+                'không xuất video phụ đề lỗi đồng bộ.')
+        cues.append({'start': cue_start, 'end': cue_end, 'text': body})
+    return cues
+
+
 def validate_subtitle_file(path, segs=None, duration_seconds=0):
     """Verify an SRT really covers the speech timeline. Returns report dict.
 
     Raises QualityGateError when subtitles were requested (this is only
-    called then) but the file is missing/empty, cues are non-monotonic or
-    out of range, or cue count/text does not cover the speech segments.
+    called then) but the file is missing/empty/malformed, cues overlap
+    or end out of range, or cue count/text/timing does not match the
+    speech segments one-for-one. Count/text alone let an SRT with every
+    cue stacked at 0s (or stuck to the end) complete as "subtitled".
     """
     path = Path(path)
     if not path.is_file() or path.stat().st_size == 0:
@@ -7003,45 +7409,118 @@ def validate_subtitle_file(path, segs=None, duration_seconds=0):
         text = path.read_text('utf-8')  # strict: broken encoding must fail
     except Exception as exc:
         raise QualityGateError(f'File phụ đề lỗi mã hóa UTF-8: {exc}')
-    cues = _parse_srt(text)
+    cues = _parse_srt_strict(text)
     if not cues:
-        raise QualityGateError('Phụ đề đã bật nhưng không có câu phụ đề nào '
-                               'đọc được; không xuất video thiếu phụ đề.')
-    prev_start = -1.0
-    for cue in cues:
-        if cue['end'] <= cue['start'] or cue['start'] < prev_start:
-            raise QualityGateError('Phụ đề có mốc thời gian không hợp lệ '
-                                   '(không tăng dần hoặc kết thúc trước bắt đầu).')
-        prev_start = cue['start']
-        if duration_seconds and cue['start'] > float(duration_seconds) + 1.0:
-            raise QualityGateError('Phụ đề có câu nằm ngoài thời lượng video.')
-    speech = _speech_segments(segs) if segs is not None else []
-    if speech:
-        # write_srt normalizes the same way, so cue count must match the
-        # normalized speech lines; a shortfall means lines vanished.
-        expected = len(normalize_segments(segs, resplit=False))
-        if len(cues) < expected:
+        raise QualityGateError('Không có câu phụ đề nào đọc được: phụ đề đã bật '
+                               'nhưng file phụ đề trống; không xuất video thiếu phụ đề.')
+    if duration_seconds:
+        dur = float(duration_seconds)
+        for cue in cues:
+            if cue['start'] >= dur or cue['end'] > dur + 1.0:
+                raise QualityGateError(
+                    'Phụ đề có câu nằm ngoài thời lượng video '
+                    f"({cue['start']:.1f}-{cue['end']:.1f}s / {dur:.1f}s).")
+    if segs is not None:
+        # write_srt normalizes the same way and writes one cue per
+        # normalized line, so count, text and start must match exactly;
+        # any drift means lines vanished, duplicated or lost sync.
+        expected = normalize_segments(segs, resplit=False)
+        if len(cues) != len(expected):
             raise QualityGateError(
-                f'Phụ đề thiếu câu: {len(cues)}/{expected} câu thoại có phụ đề.')
-        cue_text = ' '.join(c['text'] for c in cues)
-        missing = [s['text'] for s in speech
-                   if re.sub(r'\s+', ' ', s['text']).strip() not in
-                   re.sub(r'\s+', ' ', cue_text)]
-        if missing:
-            raise QualityGateError(
-                f'Phụ đề thiếu nội dung {len(missing)} câu thoại '
-                f'(ví dụ: {missing[0][:60]}).')
+                f'Phụ đề lệch số câu: {len(cues)}/{len(expected)} câu thoại '
+                'có phụ đề.')
+        for i, (cue, seg) in enumerate(zip(cues, expected)):
+            cue_text = re.sub(r'\s+', ' ', cue['text']).strip()
+            seg_text = re.sub(r'\s+', ' ',
+                              re.sub(r'<[^>]+>', '', str(seg['text']))).strip()
+            if cue_text != seg_text:
+                raise QualityGateError(
+                    f'Phụ đề câu {i + 1} không khớp nội dung thoại '
+                    f'(ví dụ: {seg_text[:60]}).')
+            if abs(cue['start'] - float(seg['start'])) > 0.6:
+                raise QualityGateError(
+                    f"Phụ đề câu {i + 1} lệch mốc bắt đầu "
+                    f"({cue['start']:.1f}s so với thoại "
+                    f"{float(seg['start']):.1f}s); không xuất lệch đồng bộ.")
+            voice_end = seg.get('voice_end')
+            latest_end = max(float(seg['end']),
+                             float(voice_end) if voice_end else 0.0) + 1.0
+            if cue['end'] > latest_end:
+                raise QualityGateError(
+                    f"Phụ đề câu {i + 1} dính quá lâu "
+                    f"(đến {cue['end']:.1f}s, thoại/giọng kết thúc "
+                    f"{latest_end - 1.0:.1f}s).")
+            next_start = (float(expected[i + 1]['start'])
+                          if i + 1 < len(expected) else None)
+            if voice_end and cue['end'] < float(voice_end) - 1.0 \
+                    and (next_start is None
+                         or next_start > float(voice_end)):
+                raise QualityGateError(
+                    f'Phụ đề câu {i + 1} biến mất khi giọng vẫn đang đọc '
+                    f"({cue['end']:.1f}s < {float(voice_end):.1f}s).")
     return {'cues': len(cues), 'first': cues[0]['start'],
             'last_end': cues[-1]['end']}
+
+
+def _check_speech_coverage(window_rms, speech, total_dur, label):
+    """Every speech line must be audible across its own window.
+
+    window_rms(a, b) is RMS over seconds. Whole-window RMS let a loud
+    blip/background burst pass a line whose voice was mostly missing,
+    and the old +0.4s window tail let the next line mask a silent one.
+    Now: exact voice window (no tail), 0.25s sub-window coverage, no
+    >=1.25s interior silence, no voice window crossing the next line,
+    and a duration cap tying the window to the line's text length.
+    Returns (audible_count, min_coverage_fraction).
+    """
+    failures = []
+    min_fraction = 1.0
+    for i, seg in enumerate(speech):
+        start = float(seg['start'])
+        alnum = sum(ch.isalnum() for ch in str(seg.get('text') or ''))
+        voice_end = seg.get('voice_end')
+        next_start = (float(speech[i + 1]['start'])
+                      if i + 1 < len(speech) else None)
+        if voice_end:
+            end = float(voice_end)
+            if next_start is not None and end > next_start + 0.1:
+                failures.append(i + 1)
+                continue
+            if end - start > max(8.0, alnum / 3.0 + 2.5):
+                failures.append(i + 1)
+                continue
+        else:
+            # No placed-voice timing: estimate the read length instead of
+            # trusting an absurd ASR span, and never borrow the next line.
+            end = min(float(seg['end']),
+                      start + max(1.0, alnum / 5.5 + 1.0))
+            if next_start is not None:
+                end = min(end, next_start)
+        if end <= start or start < 0 or (total_dur and start >= total_dur) \
+                or (total_dur and end > total_dur + 0.5):
+            failures.append(i + 1)
+            continue
+        end = min(end, total_dur) if total_dur else end
+        fraction, interior_run, count = _subwindow_coverage(
+            window_rms, start, end, threshold=0.008)
+        min_fraction = min(min_fraction, fraction)
+        if window_rms(start, end) <= 0.003 or not _coverage_ok(
+                fraction, interior_run, count, end - start):
+            failures.append(i + 1)
+    if failures:
+        raise QualityGateError(
+            f'{label} thiếu tiếng ở {len(failures)}/{len(speech)} câu '
+            f'(câu {failures[0]}); không xuất video lồng tiếng không đầy đủ.')
+    return len(speech), (min_fraction if speech else 1.0)
 
 
 def validate_voice_wav(path, segs=None, duration_seconds=0):
     """Verify the dub WAV contains real, placed voice. Returns report dict.
 
     Catches: missing/empty file, wrong duration, all-silence mix, and
-    speech segments whose window contains no audible signal. Background
-    audio is mixed at low volume, so a healthy dub clears the RMS floor
-    in every speech window; 100% must be audible.
+    speech segments without audible coverage across their sub-windows
+    (a loud blip in an otherwise silent line must not pass). 100% of
+    speech lines must be covered.
     """
     path = Path(path)
     if not path.is_file() or path.stat().st_size < 1024:
@@ -7098,33 +7577,36 @@ def validate_voice_wav(path, segs=None, duration_seconds=0):
             window = audio[a:max(b, a + 1)]
             return (_math.sqrt(sum(v * v for v in window) / len(window))
                     if window else 0.0)
-    if duration_seconds and abs(wav_dur - float(duration_seconds)) > max(2.0, 0.05 * float(duration_seconds)):
-        raise QualityGateError(
-            f'Thời lượng giọng đọc ({wav_dur:.1f}s) lệch video '
-            f'({float(duration_seconds):.1f}s); không xuất lệch đồng bộ.')
+    if duration_seconds:
+        # Capped tolerance: 5% of a 383s video is 19s of missing dub.
+        # build_dub writes video+1.0s of mix, so 1.25-2.0s is generous.
+        allowed = max(1.25, min(2.0, 0.01 * float(duration_seconds)))
+        if abs(wav_dur - float(duration_seconds)) > allowed:
+            raise QualityGateError(
+                f'Thời lượng giọng đọc ({wav_dur:.1f}s) lệch video '
+                f'({float(duration_seconds):.1f}s); không xuất lệch đồng bộ.')
     if peak < 0.01 or rms < 0.0005:
         raise QualityGateError('Giọng đọc gần như im lặng (không có tiếng thật); '
                                'không đánh dấu hoàn thành.')
     speech = _speech_segments(segs) if segs is not None else []
-    audible = 0
-    for seg in speech:
-        a = int(max(0.0, float(seg['start'])) * rate)
-        b = int(min(wav_dur, float(seg.get('voice_end') or seg['end']) + 0.4) * rate)
-        if _window_rms(a, b) > 0.003:
-            audible += 1
-    if speech and audible < len(speech):
-        raise QualityGateError(
-            f'Giọng đọc thiếu tiếng ở {len(speech) - audible}/{len(speech)} câu; '
-            'không xuất video lồng tiếng không đầy đủ.')
+    audible, min_coverage = _check_speech_coverage(
+        lambda a, b: _window_rms(int(a * rate), int(b * rate)),
+        speech, wav_dur, 'Giọng đọc')
     return {'duration': round(wav_dur, 2), 'peak': round(peak, 3),
-            'rms': round(rms, 4), 'audible': audible, 'speech': len(speech)}
+            'rms': round(rms, 4), 'audible': audible, 'speech': len(speech),
+            'min_coverage': round(min_coverage, 3)}
 
 
-def validate_output_media(path, expected_duration=0, require_audio=False):
+def validate_output_media(path, expected_duration=0, require_audio=False,
+                          segs=None):
     """Final-output gate: playable container, video stream, duration, audio.
 
     Audio loudness is measured with volumedetect (decodes the audio track)
     so a present-but-silent audio stream cannot pass as a dubbed video.
+    Max volume alone let one loud blip pass an otherwise silent track,
+    so mean volume has a floor too; when speech segments are given, the
+    final audio must also cover every line (render dropping/ducking the
+    dub after the WAV gate passed must not complete).
     """
     path = Path(path)
     if not path.is_file() or path.stat().st_size < 1024:
@@ -7134,10 +7616,15 @@ def validate_output_media(path, expected_duration=0, require_audio=False):
         raise QualityGateError('Video xuất ra không có luồng hình hợp lệ.')
     if not info.get('duration'):
         raise QualityGateError('Video xuất ra không đọc được thời lượng.')
-    if expected_duration and abs(info['duration'] - float(expected_duration)) > max(1.5, 0.03 * float(expected_duration)):
-        raise QualityGateError(
-            f"Thời lượng video xuất ({info['duration']:.1f}s) lệch nguồn "
-            f"({float(expected_duration):.1f}s).")
+    if expected_duration:
+        # Capped tolerance: 3% of a 383s video is 11.5s of truncation.
+        # Render cuts at exactly the source duration (-t), so 1.0-2.0s
+        # already absorbs container/AAC rounding.
+        allowed = max(1.0, min(2.0, 0.02 * float(expected_duration)))
+        if abs(info['duration'] - float(expected_duration)) > allowed:
+            raise QualityGateError(
+                f"Thời lượng video xuất ({info['duration']:.1f}s) lệch nguồn "
+                f"({float(expected_duration):.1f}s).")
     report = dict(info)
     if require_audio:
         if not info.get('acodec'):
@@ -7151,16 +7638,72 @@ def validate_output_media(path, expected_duration=0, require_audio=False):
             err = proc.stderr.decode('utf-8', 'replace')
         except Exception as exc:
             raise QualityGateError(f'Không kiểm tra được âm thanh đầu ra: {exc}')
-        m = re.search(r'mean_volume:\s*(-?[\d.]+) dB', err)
-        x = re.search(r'max_volume:\s*(-?[\d.]+) dB', err)
+        m = re.search(r'mean_volume:\s*(-?(?:[\d.]+|inf)) dB', err)
+        x = re.search(r'max_volume:\s*(-?(?:[\d.]+|inf)) dB', err)
         if not m or not x:
             raise QualityGateError('Không đo được âm lượng đầu ra; '
                                    'không xác nhận hoàn thành.')
         report['mean_volume_db'] = float(m.group(1))
         report['max_volume_db'] = float(x.group(1))
-        if report['max_volume_db'] < -50.0:
-            raise QualityGateError('Âm thanh video xuất gần như im lặng; '
-                                   'không đánh dấu hoàn thành.')
+        # Mean floor -45dB: normalized voice RMS is ~-16dB while speaking,
+        # so even 1% speech coverage averages above -36dB; below -45dB
+        # the track is a blip or near-silence, not a dub/music bed.
+        if report['max_volume_db'] < -50.0 \
+                or report['mean_volume_db'] < -45.0:
+            raise QualityGateError(
+                'Âm thanh video xuất gần như im lặng '
+                f"(mean {report['mean_volume_db']:.1f} dB, "
+                f"max {report['max_volume_db']:.1f} dB); "
+                'không đánh dấu hoàn thành. Kiểm tra âm lượng giọng/nhạc.')
+        speech = _speech_segments(segs) if segs is not None else []
+        if speech:
+            rate = 16000
+            try:
+                proc = subprocess.run(
+                    ['ffmpeg', '-v', 'error', '-i', str(path),
+                     '-map', '0:a:0', '-ac', '1', '-ar', str(rate),
+                     '-f', 's16le', '-'],
+                    capture_output=True, timeout=300,
+                    **hidden_subprocess_kwargs())
+                raw = proc.stdout
+                if proc.returncode != 0 or len(raw) < 2048:
+                    raise RuntimeError('ffmpeg decode failed')
+            except Exception as exc:
+                raise QualityGateError(
+                    f'Không kiểm tra được giọng trong video xuất: {exc}')
+            try:
+                import numpy as np
+            except ImportError:
+                np = None
+            if np is not None:
+                audio = (np.frombuffer(raw, dtype=np.int16)
+                         .astype(np.float32) / 32768.0)
+
+                def _rms(a, b):
+                    window = audio[int(a * rate):max(int(b * rate),
+                                                     int(a * rate) + 1)]
+                    return (float(np.sqrt(np.mean(np.square(window))))
+                            if len(window) else 0.0)
+            else:
+                import array as _array
+                import math as _math
+                samples = _array.array('h')
+                samples.frombytes(raw[:len(raw) - (len(raw) % 2)])
+                if _array.array('h', [1]).tobytes() != b'\x01\x00':
+                    samples.byteswap()
+                audio = [v / 32768.0 for v in samples]
+
+                def _rms(a, b):
+                    window = audio[int(a * rate):max(int(b * rate),
+                                                     int(a * rate) + 1)]
+                    return (_math.sqrt(sum(v * v for v in window)
+                                       / len(window)) if window else 0.0)
+            audible, min_coverage = _check_speech_coverage(
+                _rms, speech, len(audio) / float(rate),
+                'Âm thanh video xuất')
+            report['audible'] = audible
+            report['speech'] = len(speech)
+            report['min_coverage'] = round(min_coverage, 3)
     return report
 
 
@@ -7202,7 +7745,7 @@ def make_preview_proxy(src, dst):
     run(['ffmpeg', '-y', '-v', 'error', '-i', str(src),
          '-vf', "scale='min(854,iw)':-2", '-c:v', 'libx264', '-preset', 'veryfast',
          '-crf', '23', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k',
-         '-movflags', '+faststart', str(tmp)])
+         '-movflags', '+faststart', str(tmp)], timeout=900)
     if not tmp.is_file() or tmp.stat().st_size == 0:
         tmp.unlink(missing_ok=True)
         raise RuntimeError('Không tạo được bản xem trước.')
@@ -7517,7 +8060,7 @@ def _asr_unit_check():
 def _tts_fallback_unit_check():
     """Giọng nam Romania: Edge chỉ thử Emil, gTTS phải hạ pitch và cảnh báo rõ."""
     import tempfile
-    saved = {k: globals()[k] for k in ('_synth_once', '_gtts_once', '_valid_audio', '_tts_pause', '_pitch_shift_audio')}
+    saved = {k: globals()[k] for k in ('_synth_once', '_gtts_once', '_valid_audio', '_tts_pause', '_pitch_shift_audio', '_validate_tts_clip')}
     edge_calls, gtts_calls, pitch_calls, logs = [], [], [], []
     _real_sleep = time.sleep; time.sleep = lambda _s: None
     def fake_edge(text, voice, out, tuning=None):
@@ -7531,6 +8074,9 @@ def _tts_fallback_unit_check():
         globals()['_gtts_once'] = fake_gtts
         globals()['_pitch_shift_audio'] = lambda out, factor=0.82: pitch_calls.append((str(out), factor))
         globals()['_valid_audio'] = lambda p: Path(p).is_file() and Path(p).stat().st_size >= 1024
+        # Fake clips are not real audio; clip decode-validation is covered
+        # with real synthetic media in qa_check, not this gender-logic check.
+        globals()['_validate_tts_clip'] = lambda p, text, label='': 1.0
         globals()['_tts_pause'] = lambda: None
         state = _tts_job_state()
         male = _voice_candidates('ro', 'male')
@@ -7753,17 +8299,12 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
     if srt_name and not re.fullmatch(r'[A-Za-z0-9_.-]+', srt_name):
         raise ValueError('Tên file phụ đề không hợp lệ.')
     if srt_name:
-        try:
-            _srt_text = (Path(job_dir) / srt_name).read_text('utf-8', 'ignore')
-        except Exception:
-            _srt_text = ''
-        if '-->' not in _srt_text:
-            # Subtitles were requested (an SRT was passed in) but there is
-            # nothing to burn.  Silently exporting without subtitles was a
-            # core failure mode; fail so the job is not marked completed.
-            # Callers with genuinely speechless video must not pass an SRT.
-            raise QualityGateError('Không có câu phụ đề nào: phụ đề đã bật nhưng file phụ đề trống; '
-                                   'không xuất video thiếu phụ đề.')
+        # Subtitles were requested (an SRT was passed in): it must contain
+        # at least one readable cue in strict UTF-8. The old '-->' substring
+        # check (errors ignored) let an empty-body or broken-encoding SRT
+        # export with no/garbled subtitles and still complete. Callers
+        # with genuinely speechless video must not pass an SRT.
+        validate_subtitle_file(Path(job_dir) / srt_name)
     music = bool(o['music_enabled'] and o['music_file']
                  and (Path(job_dir) / o['music_file']).is_file())
     if o['music_enabled'] and not music:

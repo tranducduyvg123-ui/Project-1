@@ -299,23 +299,23 @@ def check_provider_errors_are_vietnamese_and_secret_free():
     import tempfile as _tf
     orig_generate = P.provider_generate
     segs = [{'start': float(i * 2), 'end': float(i * 2 + 1),
-             'text': '我们回家' + chr(0x4e00 + i)} for i in range(36)]
+             'text': '我们回家' + chr(0x5000 + i)} for i in range(36)]
     logs = []
     try:
         def flaky_batch(system, payload, max_tokens=4096, timeout=45):
-            if chr(0x4e00) in payload and '"lines"' in payload and payload.index(chr(0x4e00)) < payload.index('context_after'):
+            if chr(0x5000) in payload and '"lines"' in payload and payload.index(chr(0x5000)) < payload.index('context_after'):
                 raise RuntimeError('Nhà cung cấp trả nội dung rỗng (HTTP 503).')
             import json as _json
             try:
                 lines = _json.loads(payload)['lines']
             except Exception:
                 return 'Ne întoarcem acasă.'
-            words = ('unu doi trei patru cinci șase șapte opt nouă zece '
+            words = ('deal vale lac izvor stâncă peșteră insulă țărm plajă port '
                      'soare lună stea râu munte mare pădure câmp sat oraș '
                      'casă drum pod floare copac pasăre cal câine pisică '
                      'carte masă scaun ușă fereastră grădină').split()
             return _json.dumps([{'i': ln['i'],
-                                 't': 'Ne întoarcem acasă lângă ' + words[(ord(ln['t'][-1]) - 0x4e00) % len(words)] + '.'}
+                                 't': 'Ne întoarcem acasă lângă ' + words[(ord(ln['t'][-1]) - 0x5000) % len(words)] + '.'}
                                 for ln in lines], ensure_ascii=False)
         P.provider_generate = flaky_batch
         with _tf.TemporaryDirectory() as td, _Env(VDT_TRANSLATE_RETRY_DELAY='0',
@@ -338,17 +338,17 @@ def check_provider_errors_are_vietnamese_and_secret_free():
                     lines = json.loads(payload)['lines']
                 except Exception:
                     return 'Ne întoarcem acasă acum.'
-                words = ('unu doi trei patru cinci șase șapte opt nouă zece '
+                words = ('deal vale lac izvor stâncă peșteră insulă țărm plajă port '
                          'soare lună stea râu munte mare pădure câmp sat oraș '
                          'casă drum pod floare copac pasăre cal câine pisică '
                          'carte masă scaun ușă fereastră grădină').split()
                 return json.dumps([{'i': ln['i'],
-                                    't': 'Ne întoarcem acasă lângă ' + words[(ord(ln['t'][-1]) - 0x4e00) % len(words)] + '.'}
+                                    't': 'Ne întoarcem acasă lângă ' + words[(ord(ln['t'][-1]) - 0x5000) % len(words)] + '.'}
                                    for ln in lines], ensure_ascii=False)
             P.provider_generate = healthy
             out2 = P.translate(segs, 'ro', logs.append, partial_cache=cache)
             assert all(x['text'].strip() for x in out2), out2
-            assert asked and all(chr(0x4e00 + 24) not in p.split('context_after')[0] for p in asked), asked
+            assert asked and all(chr(0x5000 + 24) not in p.split('context_after')[0] for p in asked), asked
         # Provider-wide outage: stops, message promises checkpoint resume.
         P.provider_generate = lambda *a, **k: (_ for _ in ()).throw(
             RuntimeError('Nhà cung cấp trả nội dung rỗng (HTTP 503).'))
@@ -483,7 +483,7 @@ def check_voice_ocr_aspect_subtitle_regressions():
     assert P.INPAINT_MAX_MASK_COVERAGE <= 0.62
     pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
     for needle in ('inpaint_ocr_source', '_text_glyph_mask', 'INPAINT_TELEA',
-                   'segment-plate-v33-sweep-dedupe', "('inpaint', 'none', cleaned)"):
+                   'segment-plate-v34-absent-fullres-plate-reserve', "('inpaint', 'none', cleaned)"):
         assert needle in pipe_src, needle
     assert 'opencv-python-headless' in (ROOT / 'requirements.txt').read_text(encoding='utf-8')
     # Speed: detector-only OCR (no cls/rec), parallel engines, learned
@@ -1013,7 +1013,7 @@ def check_segment_sync_regressions():
     src = (ROOT / 'pipeline.py').read_text('utf-8')
     for needle in ('word_timestamps=True', 'context_before', 'max_chars',
                    'Hard no-overlap guard', 'Bit-reversal',
-                   'residual quality gate runs only on sampled frames', 'segment-plate-v33-sweep-dedupe',
+                   'residual quality gate runs only on sampled frames', 'segment-plate-v34-absent-fullres-plate-reserve',
                    'Judge the frame that actually ships', '_frag_zone'):
         assert needle in src, needle
     assert 'state.clear()' not in src
@@ -1155,7 +1155,7 @@ def check_core_reset_acceptance():
     assert "('detailed', 'ocr_bbox'" not in pipe_src
     assert "('simple', 'ocr_bbox'" not in pipe_src
     assert "tag='ocrsimple'" not in pipe_src and "tag='ocr', use_enable" not in pipe_src
-    assert 'segment-plate-v33-sweep-dedupe' in pipe_src and 'partial_until' in pipe_src
+    assert 'segment-plate-v34-absent-fullres-plate-reserve' in pipe_src and 'partial_until' in pipe_src
     # Defaults agree: OCR inpaint everywhere, reset preset included.
     assert "'cover_mode': 'ocr_bbox'" in pipe_src
     assert "= 'ocr_bbox'" in main_src
@@ -1323,7 +1323,7 @@ def check_local_ocr_optimization_spec():
     assert '_coreResetMigrated' in app_src
     assert "o.coverMode='ocr_bbox'" in app_src
     assert "budgets.get('ocr_background', 90) * 0.72" in jobs_src
-    assert 'OCR không khởi động được' in pipe_src
+    assert 'OCR che text gốc không khởi động được' in pipe_src
     assert 'phát hiện thô' in pipe_src
     assert 'Cache video đã che không khớp' in pipe_src
     assert "fingerprint = _content_fingerprint(Path(job_dir) / source_name)" in pipe_src
@@ -1691,7 +1691,7 @@ def _cover95_guards():
     import pathlib as _pl
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
-        assert 'segment-plate-v33-sweep-dedupe' in pipe and 'partial_until' in pipe
+        assert 'segment-plate-v34-absent-fullres-plate-reserve' in pipe and 'partial_until' in pipe
         assert "('detailed', 'ocr_bbox'" not in pipe
         assert "('simple', 'ocr_bbox'" not in pipe
 _cover95_guards()

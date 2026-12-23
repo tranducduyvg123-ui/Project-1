@@ -74,6 +74,40 @@ def check_subtitle_gate(td):
     (td / 'bad.srt').write_bytes(b'1\n00:00:00,000 --> 00:00:01,000\n\xff\xfe bad\n')
     _expect_gate(lambda: P.validate_subtitle_file(td / 'bad.srt', SEGS, DUR),
                  'broken utf-8 srt')
+    # Strict SRT: overlap, end<=start, end past duration, extra cue,
+    # shifted timing, stuck cue, garbage block, early-vanishing cue.
+    def _mk(name, cues):
+        body = ''.join(
+            f"{i + 1}\n{P._ts(a)} --> {P._ts(b)}\n{t}\n\n"
+            for i, (a, b, t) in enumerate(cues))
+        (td / name).write_text(body, 'utf-8')
+        return td / name
+    texts = [x['text'] for x in SEGS]
+    _expect_gate(lambda: P.validate_subtitle_file(_mk('overlap.srt', [
+        (0.2, 2.5, texts[0]), (2.2, 3.9, texts[1]),
+        (4.2, 5.9, texts[2])]), SEGS, DUR), 'overlapping cues')
+    _expect_gate(lambda: P.validate_subtitle_file(_mk('badend.srt', [
+        (0.2, 0.2, texts[0]), (2.2, 3.9, texts[1]),
+        (4.2, 5.9, texts[2])]), SEGS, DUR), 'cue end == start')
+    _expect_gate(lambda: P.validate_subtitle_file(_mk('pastend.srt', [
+        (0.2, 1.9, texts[0]), (2.2, 3.9, texts[1]),
+        (4.2, 8.0, texts[2])]), SEGS, DUR), 'cue end past duration')
+    _expect_gate(lambda: P.validate_subtitle_file(_mk('extra.srt', [
+        (0.2, 1.9, texts[0]), (2.2, 3.9, texts[1]),
+        (4.2, 5.9, texts[2]), (5.95, 6.0, texts[0])]), SEGS, DUR),
+        'extra cue')
+    _expect_gate(lambda: P.validate_subtitle_file(_mk('shifted.srt', [
+        (0.0, 0.4, texts[0]), (0.5, 0.9, texts[1]),
+        (1.0, 1.4, texts[2])]), SEGS, DUR), 'cues stacked at start')
+    _expect_gate(lambda: P.validate_subtitle_file(_mk('stuck.srt', [
+        (0.2, 5.9, texts[0])]), SEGS[:1], DUR), 'stuck cue')
+    _expect_gate(lambda: P.validate_subtitle_file(_mk('vanish.srt', [
+        (0.2, 0.7, texts[0]), (2.2, 3.9, texts[1]),
+        (4.2, 5.9, texts[2])]), SEGS, DUR), 'cue vanishes mid-voice')
+    (td / 'garbage.srt').write_text(
+        srt.read_text('utf-8') + 'not a cue block\n', 'utf-8')
+    _expect_gate(lambda: P.validate_subtitle_file(
+        td / 'garbage.srt', SEGS, DUR), 'garbage block in srt')
     # Romanian diacritics survive write+validate.
     assert 'u\u0219a' in srt.read_text('utf-8') or 'u\u015fa' in srt.read_text('utf-8')
 
@@ -94,6 +128,65 @@ def check_voice_gate(td):
     _write_wav(td / 'short.wav', seconds=2.0)
     _expect_gate(lambda: P.validate_voice_wav(td / 'short.wav', SEGS, DUR),
                  'dub duration mismatch')
+    # Duration tolerance is capped: +1.4s on a 6s video must fail
+    # (build_dub writes exactly video+1.0s; 5% would allow 19s at 383s).
+    _write_wav(td / 'long.wav', seconds=7.4,
+               windows=[(x['start'], x['voice_end']) for x in SEGS])
+    _expect_gate(lambda: P.validate_voice_wav(td / 'long.wav', SEGS, DUR),
+                 'dub duration over cap')
+    # Sub-window coverage: a loud blip or half a line per window has
+    # plenty of whole-window RMS but is mostly missing speech.
+    _write_wav(td / 'blip.wav',
+               windows=[(x['start'], x['start'] + 0.25) for x in SEGS])
+    _expect_gate(lambda: P.validate_voice_wav(td / 'blip.wav', SEGS, DUR),
+                 'blip-only voice windows')
+    _write_wav(td / 'half.wav',
+               windows=[(x['start'], x['start'] + 0.8) for x in SEGS])
+    _expect_gate(lambda: P.validate_voice_wav(td / 'half.wav', SEGS, DUR),
+                 'half-missing voice lines')
+    # Interior silence: missing clause inside one long line fails, a
+    # natural 0.5s pause passes.
+    long_seg = [{'start': 0.2, 'end': 5.8, 'voice_end': 5.9,
+                 'text': 'O propoziție lungă cu o clauză lipsă la mijloc.'}]
+    _write_wav(td / 'gap.wav', windows=[(0.2, 2.2), (3.7, 5.9)])
+    _expect_gate(lambda: P.validate_voice_wav(td / 'gap.wav', long_seg, DUR),
+                 'interior silent clause')
+    _write_wav(td / 'pause.wav', windows=[(0.2, 2.7), (3.2, 5.9)])
+    assert P.validate_voice_wav(td / 'pause.wav', long_seg, DUR)['audible'] == 1
+    # Voice window crossing the next line must not mask/misalign.
+    crossed = [dict(SEGS[0], voice_end=2.5)] + SEGS[1:]
+    _expect_gate(lambda: P.validate_voice_wav(wav, crossed, DUR),
+                 'voice_end crosses next line')
+
+
+def check_translation_gate():
+    """Persistent major fidelity errors must FAIL, never complete wrong."""
+    import json as _json
+    orig = P.provider_generate
+    os.environ['VDT_TRANSLATE_RETRY_DELAY'] = '0'
+    cases = [
+        # Wrong number on every attempt (initial + repair + single + rescue).
+        ([{'start': 0, 'end': 2, 'text': '她今年6岁'}], 'Are 8 ani.'),
+        # Dropped negation on every attempt.
+        ([{'start': 0, 'end': 2, 'text': '你不要去那里'}], 'Du-te acolo acum.'),
+    ]
+    try:
+        for segs, bad in cases:
+            P.provider_generate = lambda s, p, _bad=bad, **k: (
+                _json.dumps([{'i': 0, 't': _bad}]) if p.startswith('{') else _bad)
+            _expect_gate(lambda: P.translate(segs, 'ro', lambda m: None),
+                         f'persistent bad translation {bad!r}')
+        # Same translation for two different source lines, never repaired.
+        P.provider_generate = lambda s, p, **k: (
+            _json.dumps([{'i': 0, 't': 'Mama a deschis ușa.'},
+                         {'i': 1, 't': 'Mama a deschis ușa.'}])
+            if p.startswith('{') else 'Mama a deschis ușa.')
+        _expect_gate(lambda: P.translate(
+            [{'start': 0, 'end': 2, 'text': '妈妈打开了门'},
+             {'start': 2, 'end': 4, 'text': '爸爸关上了窗户'}],
+            'ro', lambda m: None), 'duplicate translation for different lines')
+    finally:
+        P.provider_generate = orig
 
 
 def check_store_claim():
@@ -158,6 +251,87 @@ def check_render_and_output_gate(td):
     # Truncated output must not pass.
     _expect_gate(lambda: P.validate_output_media(
         out, expected_duration=300, require_audio=True), 'duration mismatch')
+    # Duration tolerance is capped (3% would allow 11.5s at 383s):
+    # 2s off on a 6s output fails, 0.5s container rounding passes.
+    _expect_gate(lambda: P.validate_output_media(
+        out, expected_duration=8.0, require_audio=True),
+        'output duration over cap')
+    assert P.validate_output_media(
+        out, expected_duration=6.5, require_audio=True)['duration']
+    # Final-audio speech coverage: only line 1 audible in the output.
+    # Mean/max volume pass; per-line coverage must fail it.
+    _write_wav(td / 'one_line.wav', windows=[(0.2, 1.9)])
+    one_line = td / 'one_line.mp4'
+    _ffmpeg(['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25:duration=6',
+             '-i', str(td / 'one_line.wav'),
+             '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+             '-c:a', 'aac', '-shortest', str(one_line)])
+    assert P.validate_output_media(
+        one_line, expected_duration=DUR, require_audio=True)['acodec']
+    _expect_gate(lambda: P.validate_output_media(
+        one_line, expected_duration=DUR, require_audio=True, segs=SEGS),
+        'output missing voice lines 2-3')
+    # Mean-volume floor: a uniformly near-silent track whose peak still
+    # clears the old max-only gate must fail.
+    _write_wav(td / 'quiet.wav', amp=0.004)
+    quiet = td / 'quiet.mp4'
+    _ffmpeg(['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25:duration=6',
+             '-i', str(td / 'quiet.wav'),
+             '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+             '-c:a', 'aac', '-shortest', str(quiet)])
+    _expect_gate(lambda: P.validate_output_media(
+        quiet, expected_duration=DUR, require_audio=True),
+        'output mean volume too low')
+    # TTS clip gate: missing clause at full duration (silence gap) and
+    # an overlong stale clip for a short line fail AND evict clip +
+    # clause parts so a retry cannot reuse them.
+    gap_clip = td / 'tts_gap.mp3'
+    _ffmpeg(['-f', 'lavfi', '-i', 'sine=frequency=440:duration=1',
+             '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=mono',
+             '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1',
+             '-filter_complex',
+             '[1]atrim=0:1.5[s];[0][s][2]concat=n=3:v=0:a=1[a]',
+             '-map', '[a]', '-codec:a', 'libmp3lame', '-q:a', '4',
+             str(gap_clip)])
+    (td / 'tts_gap.clause0.mp3').write_bytes(b'x' * 2048)
+    (td / 'tts_gap.mp3.voice').write_text('ro-RO-AlinaNeural', 'utf-8')
+    _expect_gate(lambda: P._validate_tts_clip(
+        gap_clip, 'O frază lungă cu o clauză complet lipsă la mijloc.'),
+        'tts clip silent clause')
+    assert not gap_clip.exists()
+    assert not (td / 'tts_gap.clause0.mp3').exists()
+    assert not (td / 'tts_gap.mp3.voice').exists()
+    long_clip = td / 'tts_long.mp3'
+    _ffmpeg(['-f', 'lavfi', '-i', 'sine=frequency=440:duration=8',
+             '-codec:a', 'libmp3lame', '-q:a', '4', str(long_clip)])
+    _expect_gate(lambda: P._validate_tts_clip(long_clip, 'Da.'),
+                 'tts clip overlong for text')
+    assert not long_clip.exists()
+    ok_clip = td / 'tts_ok.mp3'
+    _ffmpeg(['-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
+             '-codec:a', 'libmp3lame', '-q:a', '4', str(ok_clip)])
+    assert P._validate_tts_clip(
+        ok_clip, 'Mama a deschis ușa încet și a intrat.') > 1.5
+    # Cached clip with no recorded voice is evicted + regenerated,
+    # never reused on a guessed voice.
+    unknown = td / 'tts_unknown.mp3'
+    _ffmpeg(['-f', 'lavfi', '-i', 'sine=frequency=330:duration=2',
+             '-codec:a', 'libmp3lame', '-q:a', '4', str(unknown)])
+    orig_chunk = P._synth_chunk
+    calls = []
+    try:
+        def fake_chunk(text, voices, out_path, *a, **kw):
+            calls.append(text)
+            _ffmpeg(['-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
+                     '-codec:a', 'libmp3lame', '-q:a', '4', str(out_path)])
+            return voices[0]
+        P._synth_chunk = fake_chunk
+        used = P.synth('Mama a deschis ușa încet.', 'ro-RO-AlinaNeural',
+                       unknown, voices=['ro-RO-AlinaNeural'], lang='ro',
+                       gender='female', cached_voice=None)
+        assert calls and used == 'ro-RO-AlinaNeural', (calls, used)
+    finally:
+        P._synth_chunk = orig_chunk
     # Empty SRT passed to render must fail, not export without subtitles.
     (td / 'empty.srt').write_text('', 'utf-8')
     _expect_gate(lambda: P.render(
@@ -183,6 +357,49 @@ def check_render_and_output_gate(td):
     _expect_gate(lambda: P.build_dub(
         src, [], 'ro', 'female', 0.12, td, td / 'nodub.wav',
         log=lambda m: None), 'build_dub no speech')
+    # SRT with a timestamp but no cue body, and broken-UTF-8 SRT, must
+    # fail render instead of exporting without/garbled subtitles.
+    (td / 'emptybody.srt').write_text(
+        '1\n00:00:00,000 --> 00:00:01,000\n\n', 'utf-8')
+    _expect_gate(lambda: P.render(
+        td, 'source.mp4', 'dub_ro.wav', 'emptybody.srt', 'bad4.mp4',
+        options={'cover_mode': 'none'}), 'render empty-body srt')
+    (td / 'badenc.srt').write_bytes(
+        b'1\n00:00:00,000 --> 00:00:02,000\nMama \xff\xfe deschis\n')
+    _expect_gate(lambda: P.render(
+        td, 'source.mp4', 'dub_ro.wav', 'badenc.srt', 'bad5.mp4',
+        options={'cover_mode': 'none'}), 'render broken-utf8 srt')
+    # Grossly truncated TTS clip (0.3s beep for a ~120-char line) and a
+    # silent clip must fail build_dub, and the bad clip must be evicted
+    # from cache so a retry regenerates instead of reusing it forever.
+    orig_synth = P.synth
+    try:
+        def beep_synth(text, voice, out, **kw):
+            _ffmpeg(['-f', 'lavfi', '-i', 'sine=frequency=440:duration=0.3',
+                     '-codec:a', 'libmp3lame', '-q:a', '4', str(out)])
+            return voice
+        P.synth = beep_synth
+        _expect_gate(lambda: P.build_dub(
+            src, [{'start': 0.2, 'end': 5.5, 'text':
+                   'Mama a deschis încet ușa veche de lemn și a văzut copiii '
+                   'jucându-se în curte, apoi le-a spus să vină în casă.'}],
+            'ro', 'female', 0.0, td, td / 'trunc.wav', log=lambda m: None),
+            'build_dub truncated tts clip')
+        def silent_synth(text, voice, out, **kw):
+            _ffmpeg(['-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=mono', '-t', '2',
+                     '-codec:a', 'libmp3lame', '-b:a', '64k', str(out)])
+            return voice
+        P.synth = silent_synth
+        _expect_gate(lambda: P.build_dub(
+            src, [{'start': 0.2, 'end': 3.0,
+                   'text': 'O frază complet diferită pentru testul de tăcere.'}],
+            'ro', 'female', 0.0, td, td / 'silentdub.wav', log=lambda m: None),
+            'build_dub silent tts clip')
+        leftovers = [p.name for p in (td / 'tts_cache').glob('*.mp3')
+                     if 'silence' not in p.name]
+        assert not leftovers, f'bad tts clips not evicted: {leftovers}'
+    finally:
+        P.synth = orig_synth
 
 
 def run_qa_checks():
@@ -192,6 +409,8 @@ def run_qa_checks():
         print('PASS qa: subtitle gate (empty/missing/partial/encoding fail)')
         check_voice_gate(td)
         print('PASS qa: voice gate (silent/missing/partial fail)')
+        check_translation_gate()
+        print('PASS qa: translation gate (wrong number/negation/duplicate fail)')
         check_store_claim()
         print('PASS qa: store claim (duplicate queue entry cannot rerun)')
         check_render_and_output_gate(td)

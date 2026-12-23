@@ -441,7 +441,9 @@ def process(jid):
                         'whisper': os.environ.get('WHISPER_MODEL', 'large-v3-turbo'), 'asr_backend': 'fw-word-ts-sync-v4'})
         transcript_cache = DATA / 'cache' / 'transcript' / f'{tkey}.json'
         cached = _cache_load(transcript_cache, tkey) or _cache_load(d / 'transcript-cache.json', tkey)
-        if cached and cached.get('segs') and cached.get('lang'):
+        _segs_from_cache = bool(cached and cached.get('segs')
+                                and cached.get('lang'))
+        if _segs_from_cache:
             segs, src_lang = P.normalize_segments(cached['segs']), cached['lang']
             log(f'Dùng lại kết quả nhận lời đã lưu: {len(segs)} câu, ngôn ngữ gốc: {src_lang}')
         else:
@@ -451,6 +453,16 @@ def process(jid):
             log(f'Nhận được {len(segs)} câu, ngôn ngữ gốc: {src_lang}')
         finish('transcribe')
         if (o['dub'] or o['subs']) and not P._speech_segments(segs):
+            if _segs_from_cache:
+                # A speechless cached transcript would be reloaded on
+                # every retry and fail identically forever; evict it so
+                # a retry re-runs ASR instead of trusting the bad cache.
+                for _bad_cache in (transcript_cache,
+                                   d / 'transcript-cache.json'):
+                    try:
+                        Path(_bad_cache).unlink(missing_ok=True)
+                    except Exception:
+                        pass
             raise P.QualityGateError(
                 'Không nhận được câu thoại nào nhưng lồng tiếng/phụ đề đang bật; '
                 'không xuất video thiếu giọng/phụ đề. Tắt hai chức năng này '
@@ -502,15 +514,49 @@ def process(jid):
                     else:
                         _cache_save(translation_cache, trkey, tr); _cache_save(d / f'translation-cache-{lang}.json', trkey, tr)
             if lang != src_lang:
+                # Timeline coverage: zip() below silently truncates, so a
+                # cached translation missing its tail lines used to dub/
+                # subtitle only the head and still complete. Merged
+                # fragments keep the span, so check span + line count.
+                _tr_covers = (
+                    bool(tr) and len(tr) >= max(1, len(segs) // 2)
+                    and float(tr[0]['start']) <= float(segs[0]['start']) + 2.0
+                    and float(tr[-1]['end']) >= float(segs[-1]['end']) - 2.0)
+                if segs and not _tr_covers:
+                    for _bad_cache in (translation_cache,
+                                       d / f'translation-cache-{lang}.json'):
+                        try:
+                            Path(_bad_cache).unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                    raise P.QualityGateError(
+                        f'Bản dịch thiếu câu/mất đoạn cuối '
+                        f'({len(tr)}/{len(segs)} câu); không lồng tiếng/'
+                        'phụ đề một phần. Cache dịch lỗi đã xóa, '
+                        'bấm Thử lại để dịch lại.')
+                # Same major-fidelity set as pipeline.translate()'s gate,
+                # applied to cached translations too (a cached wrong
+                # number/negation must not complete on retry).
                 _unusable = sum(
                     1 for _a, _b in zip(segs, tr)
                     if set(P._translation_issues(_a, _b.get('text'), lang)[0])
-                    & {'empty', 'source_text_left', 'provider_artifact'})
+                    & {'empty', 'source_text_left', 'provider_artifact',
+                       'repetition', 'number_changed', 'percent_dropped',
+                       'negation_changed'})
                 if _unusable:
+                    # Evict the bad cached translation or every retry
+                    # reloads it and fails/completes identically forever.
+                    for _bad_cache in (translation_cache,
+                                       d / f'translation-cache-{lang}.json'):
+                        try:
+                            Path(_bad_cache).unlink(missing_ok=True)
+                        except Exception:
+                            pass
                     raise P.QualityGateError(
-                        f'Dịch còn {_unusable} câu trống/còn chữ gốc/lỗi nhà cung cấp; '
-                        'không lồng tiếng/phụ đề bằng nội dung lỗi. '
-                        'Checkpoint câu đã dịch được giữ, bấm Thử lại để dịch tiếp.')
+                        f'Dịch còn {_unusable} câu trống/còn chữ gốc/lỗi nhà cung cấp/'
+                        'sai số/mất phủ định; không lồng tiếng/phụ đề bằng nội dung lỗi. '
+                        'Cache dịch lỗi đã xóa, checkpoint câu đã dịch được giữ, '
+                        'bấm Thử lại để dịch tiếp.')
             finish('translate',lang)
 
             wav = None
@@ -544,7 +590,13 @@ def process(jid):
                                 and len(_cand_timed) == len(tr)
                                 and all(isinstance(_s, dict)
                                         and isinstance(_s.get('voice_end'), (int, float))
-                                        for _s in _cand_timed)):
+                                        and str(_s.get('text') or '') == str(_t.get('text') or '')
+                                        and abs(float(_s.get('start', -99)) - float(_t['start'])) <= 0.01
+                                        and abs(float(_s.get('end', -99)) - float(_t['end'])) <= 0.01
+                                        and float(_t['start']) < float(_s['voice_end'])
+                                        and (not video_duration
+                                             or float(_s['voice_end']) <= video_duration + 1.0)
+                                        for _s, _t in zip(_cand_timed, tr))):
                             _saved_timed = _cand_timed
                     except Exception:
                         _saved_timed = None
@@ -552,10 +604,33 @@ def process(jid):
                         _dub_reuse = False
                         log('Checkpoint giọng đọc thiếu timings đầy đủ; tạo lại '
                             'từ cache từng câu để giữ đồng bộ phụ đề/giọng.')
+                def _evict_dub_checkpoint():
+                    # A bad checkpoint wav must not be reused on retry:
+                    # drop wav/key/timings and the done-stage mark.
+                    for _bad in (d / wav, _dub_key_file, _timings_file):
+                        try:
+                            Path(_bad).unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                    _done_stages.discard(f'dub:{lang}')
+                    _save_ckpt()
+                _voice_report = None
                 if _dub_reuse:
-                    log('Checkpoint: dùng lại giọng đọc đã hoàn thành từ lần chạy trước.')
-                    tr = _saved_timed
-                else:
+                    try:
+                        _voice_report = P.validate_voice_wav(
+                            d / wav, _saved_timed, video_duration)
+                        tr = _saved_timed
+                        log('Checkpoint: dùng lại giọng đọc đã hoàn thành từ lần chạy trước.')
+                    except P.QualityGateError as _exc:
+                        # Reused wav is silent/truncated/misaligned:
+                        # evict and rebuild in this run (TTS clips are
+                        # cached) instead of failing every retry on the
+                        # same checkpoint.
+                        log(f'Checkpoint giọng đọc không đạt kiểm tra '
+                            f'({_exc}); đã xóa và tạo lại từ cache từng câu.')
+                        _evict_dub_checkpoint()
+                        _dub_reuse = False
+                if not _dub_reuse:
                     _timed = P.build_dub(source, tr, lang, o['gender'], o['bg_volume'], d, d / wav, log, voice_profile=o.get('voice_profile','natural'), voice_rate=o.get('voice_rate'), voice_pitch=o.get('voice_pitch'), voice_volume=o.get('voice_volume'), locked_voice=(o.get('locked_voices') or {}).get(lang), tick=lambda c,t: cb('dub',lang)(c/max(1,t),c,t,'câu đã lồng tiếng'))
                     if _timed:
                         tr = _timed
@@ -565,10 +640,16 @@ def process(jid):
                         except Exception:
                             pass
                     _dub_key_file.write_text(_dub_key, encoding='utf-8')
-                _voice_report = P.validate_voice_wav(d / wav, tr, video_duration)
+                    try:
+                        _voice_report = P.validate_voice_wav(
+                            d / wav, tr, video_duration)
+                    except P.QualityGateError:
+                        _evict_dub_checkpoint()
+                        raise
                 log(f"Kiểm tra giọng đọc đạt: {_voice_report['audible']}/"
                     f"{_voice_report['speech']} câu có tiếng, "
-                    f"peak {_voice_report['peak']}.")
+                    f"peak {_voice_report['peak']}, độ phủ tối thiểu "
+                    f"{_voice_report.get('min_coverage', 1):.0%}.")
                 finish('dub',lang)
 
             checkpoint(); step('render',lang); log('Đang xuất video...')
@@ -617,10 +698,11 @@ def process(jid):
             P.render(d, name, wav, srt, tmp_out, options=render_options, progress=cb('render',lang), log=log)
             _out_report = P.validate_output_media(
                 d / tmp_out, expected_duration=video_duration,
-                require_audio=bool(o['dub'] or o.get('music_enabled')))
+                require_audio=bool(o['dub'] or o.get('music_enabled')),
+                segs=tr if o['dub'] else None)
             log(f"Kiểm tra video xuất đạt: {_out_report['width']}x{_out_report['height']}, "
                 f"{_out_report['duration']:.1f}s, codec {_out_report['vcodec']}"
-                + (f"/{_out_report['acodec']}, âm lượng max {_out_report.get('max_volume_db')} dB."
+                + (f"/{_out_report['acodec']}, âm lượng mean {_out_report.get('mean_volume_db')} dB/max {_out_report.get('max_volume_db')} dB."
                    if _out_report.get('acodec') else '.'))
             (d / tmp_out).replace(d / out)
             finish('render',lang)
