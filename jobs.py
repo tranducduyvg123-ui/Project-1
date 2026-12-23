@@ -467,10 +467,24 @@ def process(jid):
                 _dub_reuse = (f'dub:{lang}' in _done_stages and _artifact_ok(wav)
                               and _dub_key_file.is_file()
                               and _dub_key_file.read_text('utf-8').strip() == _dub_key)
+                _timings_file = d / f'dub_{lang}.timings.json'
                 if _dub_reuse:
                     log('Checkpoint: dùng lại giọng đọc đã hoàn thành từ lần chạy trước.')
+                    try:
+                        _timed = json.loads(_timings_file.read_text('utf-8'))
+                        if isinstance(_timed, list) and _timed:
+                            tr = _timed
+                    except Exception:
+                        pass
                 else:
-                    P.build_dub(source, tr, lang, o['gender'], o['bg_volume'], d, d / wav, log, voice_profile=o.get('voice_profile','natural'), voice_rate=o.get('voice_rate'), voice_pitch=o.get('voice_pitch'), voice_volume=o.get('voice_volume'), locked_voice=(o.get('locked_voices') or {}).get(lang), tick=lambda c,t: cb('dub',lang)(c/max(1,t),c,t,'câu đã lồng tiếng'))
+                    _timed = P.build_dub(source, tr, lang, o['gender'], o['bg_volume'], d, d / wav, log, voice_profile=o.get('voice_profile','natural'), voice_rate=o.get('voice_rate'), voice_pitch=o.get('voice_pitch'), voice_volume=o.get('voice_volume'), locked_voice=(o.get('locked_voices') or {}).get(lang), tick=lambda c,t: cb('dub',lang)(c/max(1,t),c,t,'câu đã lồng tiếng'))
+                    if _timed:
+                        tr = _timed
+                        try:
+                            _timings_file.write_text(
+                                json.dumps(_timed, ensure_ascii=False), encoding='utf-8')
+                        except Exception:
+                            pass
                     _dub_key_file.write_text(_dub_key, encoding='utf-8')
                 finish('dub',lang)
 

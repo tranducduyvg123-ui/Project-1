@@ -922,13 +922,18 @@ def normalize_segments(segs, resplit=True):
             start, end = float(seg['start']), float(seg['end'])
         except Exception:
             continue
+        if start != start or end != end or start in (float('inf'), float('-inf')) \
+                or end in (float('inf'), float('-inf')):
+            continue  # NaN/inf ASR timing must never reach mix/SRT
+        start = max(0.0, start)
         if end <= start:
             end = start + 0.5
         words = seg.get('words') or []
         if not resplit:
             # Already-timed translated lines: keep exact windows, never invent
             # proportional boundaries by re-splitting translated text.
-            parts = [{'start': start, 'end': end, 'text': seg.get('text') or ''}]
+            parts = [{'start': start, 'end': end, 'text': seg.get('text') or '',
+                      'voice_end': seg.get('voice_end')}]
         else:
             parts = _split_word_segment(words, start, end) if words else []
             if not parts:
@@ -939,9 +944,17 @@ def normalize_segments(segs, resplit=True):
     # multi-turn segment just because a fragment is short).
     cleaned = []
     for seg in out:
+        _raw_voice_end = seg.get('voice_end')
         seg = {'start': round(float(seg['start']), 3),
                'end': round(float(seg['end']), 3),
                'text': re.sub(r'\s+', ' ', str(seg['text'])).strip()}
+        try:
+            _ve = float(_raw_voice_end) if _raw_voice_end is not None else None
+        except Exception:
+            _ve = None
+        if _ve is not None and _ve == _ve and _ve not in (float('inf'), float('-inf')) \
+                and _ve > seg['start']:
+            seg['voice_end'] = round(_ve, 3)
         if not seg['text']:
             continue
         if cleaned and seg['start'] < cleaned[-1]['end']:
@@ -953,6 +966,9 @@ def normalize_segments(segs, resplit=True):
                 and seg['end'] - cleaned[-1]['start'] <= SEG_MAX_SECONDS
                 and _text_units(cleaned[-1]['text'] + seg['text']) <= SEG_MAX_UNITS):
             cleaned[-1]['end'] = seg['end']
+            if seg.get('voice_end'):
+                cleaned[-1]['voice_end'] = max(
+                    float(cleaned[-1].get('voice_end') or 0), float(seg['voice_end']))
             cleaned[-1]['text'] = _join_tokens([cleaned[-1]['text'], seg['text']])
         else:
             cleaned.append(seg)
@@ -2006,6 +2022,15 @@ def write_srt(segs, path):
         end = float(s['start']) + max(readable if seg_dur <= 6.0 else 0.8, hold)
         end = min(end, float(s['end']) + 0.4) if seg_dur <= 6.0 else end
         end = max(end, s['start'] + 0.8)
+        # Actual placed-voice end wins: build_dub may borrow a long free
+        # gap (clip longer than seg+0.4) or truncate at the next line.
+        # Without this the subtitle vanished seconds before the voice
+        # finished (adversarial sim: voice 10-15s, sub gone at 12.4s).
+        _ve = s.get('voice_end')
+        if _ve and float(_ve) > s['start'] + 0.1:
+            end = max(float(_ve) + 0.15,
+                      min(s['start'] + readable, float(_ve) + 0.8,
+                          s['start'] + 6.0))
         if i + 1 < len(segs):
             end = min(end, segs[i + 1]['start'] - 0.04)
         end = max(end, s['start'] + 0.2)
@@ -2626,9 +2651,11 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
     if reused:
         log(f'Đã dùng lại {reused}/{len(segs)} câu giọng đọc từ cache.')
     # Sequential mix keeps memory bounded and timing deterministic.
+    timed = []
     for i, seg in enumerate(segs):
         clip, _used = results.get(i, (None, None))
         if clip is None:
+            timed.append({**seg, 'voice_end': seg['end']})
             continue
         a = decode(clip)
         nxt = segs[i + 1]['start'] if i + 1 < len(segs) else total
@@ -2652,13 +2679,18 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
                 a[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
         st = int(seg['start'] * SR)
         end = min(st + len(a), len(mix))
-        mix[st:end] += a[:end - st]
+        if end > st:
+            mix[st:end] += a[:end - st]
+            timed.append({**seg, 'voice_end': round(end / SR, 3)})
+        else:
+            timed.append({**seg, 'voice_end': seg['start']})
     peak = float(np.abs(mix).max()) if len(mix) else 0.0
     if peak > 0.98:
         mix *= 0.98 / peak
     with wave.open(str(out_wav), 'wb') as w:
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(SR)
         w.writeframes((mix * 32767).astype(np.int16).tobytes())
+    return timed
 
 
 # ---------- 6. Render ----------
@@ -7092,6 +7124,18 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
     o = normalize_render_options(options)
     if srt_name and not re.fullmatch(r'[A-Za-z0-9_.-]+', srt_name):
         raise ValueError('Tên file phụ đề không hợp lệ.')
+    if srt_name:
+        try:
+            _srt_text = (Path(job_dir) / srt_name).read_text('utf-8', 'ignore')
+        except Exception:
+            _srt_text = ''
+        if '-->' not in _srt_text:
+            # No-speech video: write_srt produced an empty file and the
+            # subtitles filter fails the whole export on it.  Export
+            # without subtitles instead of losing the render.
+            if log:
+                log('Không có câu phụ đề nào; xuất video không phụ đề.')
+            srt_name = None
     music = bool(o['music_enabled'] and o['music_file']
                  and (Path(job_dir) / o['music_file']).is_file())
     if o['music_enabled'] and not music:

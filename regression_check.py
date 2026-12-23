@@ -1374,6 +1374,25 @@ def check_late_segment_sync_regressions():
                      {'start': 6, 'end': 8, 'text': 'Următoarea.'}], srt)
         body = srt.read_text('utf-8')
         assert '00:00:00,000 --> 00:00:04,900' in body, body
+    # Actual voice end wins over seg+0.4 cap (clip borrowing a long gap:
+    # voice 10-15s must not lose its subtitle at 12.4s), capped by next.
+    with tempfile.TemporaryDirectory() as td:
+        srt = pathlib.Path(td) / 'y.srt'
+        P.write_srt([{'start': 10, 'end': 12, 'voice_end': 15.0,
+                      'text': 'Clip lung imprumuta pauza.'},
+                     {'start': 20, 'end': 21, 'voice_end': 20.6,
+                      'text': 'Scurt.'}], srt)
+        body = srt.read_text('utf-8')
+        assert '00:00:10,000 --> 00:00:15,150' in body, body
+    # Adversarial ASR timing: negative clamped, NaN/inf dropped.
+    _n = P.normalize_segments([
+        {'start': -2, 'end': 1, 'text': 'Negativ.'},
+        {'start': float('nan'), 'end': 3, 'text': 'NaN.'},
+        {'start': 4, 'end': float('inf'), 'text': 'Inf.'}], resplit=False)
+    assert len(_n) == 1 and _n[0]['start'] == 0, _n
+    _jobs = (ROOT / 'jobs.py').read_text('utf-8')
+    assert 'timings.json' in _jobs and '_timed = P.build_dub(' in _jobs
+    assert 'Không có câu phụ đề nào' in (ROOT / 'pipeline.py').read_text('utf-8')
     src = (ROOT / 'pipeline.py').read_text('utf-8')
     assert 'Voice-consistency gate' in src
     assert 'force_exact_blur' in src
