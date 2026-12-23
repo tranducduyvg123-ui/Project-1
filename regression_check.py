@@ -1072,6 +1072,9 @@ def check_core_reset_acceptance():
     # Upload enqueues only after the file is fully written; retry keeps
     # the original batch snapshot.
     assert 'enqueue=False' in main_src and '.uploading' in main_src
+    # Whole batch written before any enqueue; mid-batch failure cleans up.
+    assert main_src.index('tmp.replace(dst)') < main_src.index('jobs.store.q.put(jid)')
+    assert 'jobs.store.delete(jid)' in main_src
     assert "jobs.store.update(jid, options=_opts)" not in main_src
     # TTS dedupe + no destructive shared-cache deletion.
     assert '_by_clip' in pipe_src and '-gtts.mp3' in pipe_src

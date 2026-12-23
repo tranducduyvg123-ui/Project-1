@@ -624,19 +624,31 @@ def upload(files: List[UploadFile] = File(...), options: str = Form('{}')):
         if ext not in ('.mp4', '.mov', '.mkv', '.webm', '.avi'):
             raise HTTPException(400, f'Định dạng không hỗ trợ: {f.filename}')
     ids = []
-    for f in files:
-        ext = Path(f.filename or 'v.mp4').suffix.lower()
-        # Create without enqueueing, write the upload atomically, then
-        # enqueue: the worker must never start on a partial source file.
-        jid = jobs.store.create(f.filename, None, opts, filename=f'source{ext}',
-                                enqueue=False)
-        dst = jobs.store.dir(jid) / f'source{ext}'
-        tmp = dst.with_suffix(ext + '.uploading')
-        with open(tmp, 'wb') as out:
-            shutil.copyfileobj(f.file, out)
-        tmp.replace(dst)
+    try:
+        for f in files:
+            ext = Path(f.filename or 'v.mp4').suffix.lower()
+            # Create without enqueueing and write every upload atomically
+            # first: a mid-batch failure (disk full, dropped connection)
+            # must not leave earlier jobs running with IDs the UI never got.
+            jid = jobs.store.create(f.filename, None, opts,
+                                    filename=f'source{ext}', enqueue=False)
+            ids.append(jid)
+            dst = jobs.store.dir(jid) / f'source{ext}'
+            tmp = dst.with_suffix(ext + '.uploading')
+            with open(tmp, 'wb') as out:
+                shutil.copyfileobj(f.file, out)
+            if tmp.stat().st_size < 1024:
+                raise HTTPException(400, f'File trống hoặc quá nhỏ: {f.filename}')
+            tmp.replace(dst)
+    except BaseException:
+        for jid in ids:  # nothing enqueued yet, so cleanup is safe
+            try:
+                jobs.store.delete(jid)
+            except Exception:
+                pass
+        raise
+    for jid in ids:
         jobs.store.q.put(jid)
-        ids.append(jid)
     return {'ids': ids}
 
 
