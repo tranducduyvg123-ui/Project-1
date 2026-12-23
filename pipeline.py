@@ -5154,6 +5154,34 @@ def _plate_key(box):
             tuple((round(a, 2), round(b, 2)) for a, b in _box_intervals(box)))
 
 
+def _dedupe_active_boxes(active):
+    """Drop contained duplicates; synthetic sweep never swallows real lines.
+
+    The sweep box spans the whole subtitle zone for the whole video, so
+    largest-first containment dedupe kept only it and dropped every real
+    tracked line inside it: LaMa plates (keyed to real boxes) then never
+    composited (lama=0) and glyphs survived via the sweep-only path.
+    Real lines win; sweep runs only in OCR gaps, as designed.
+    """
+    if any(not _ocr_box_metadata(b).get('synthetic') for b in active):
+        active = [b for b in active
+                  if not _ocr_box_metadata(b).get('synthetic')]
+    kept = []
+    for box in sorted(active, key=lambda b: -b[4] * b[5]):
+        contained = False
+        for other in kept:
+            ix = max(0.0, min(box[2] + box[4], other[2] + other[4])
+                     - max(box[2], other[2]))
+            iy = max(0.0, min(box[3] + box[5], other[3] + other[5])
+                     - max(box[3], other[3]))
+            if ix * iy >= 0.85 * box[4] * box[5]:
+                contained = True
+                break
+        if not contained:
+            kept.append(box)
+    return kept
+
+
 def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
                        deadline=None, predicted=None):
     """LaMa clean plates for complex-background chunks, within budget.
@@ -5557,7 +5585,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v32-glyph-first'}
+               'version': 'segment-plate-v33-sweep-dedupe'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -5715,23 +5743,7 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
             t = done / fps
             active = _active_ocr_boxes(boxes, t, tolerance=0.25)
             if len(active) > 1:
-                # Drop a box almost entirely contained in a larger
-                # active box: inpainting both wastes ~20% of region-
-                # frames on the real video and double-blurs the area.
-                kept = []
-                for box in sorted(active, key=lambda b: -b[4] * b[5]):
-                    contained = False
-                    for other in kept:
-                        ix = max(0.0, min(box[2] + box[4], other[2] + other[4])
-                                 - max(box[2], other[2]))
-                        iy = max(0.0, min(box[3] + box[5], other[3] + other[5])
-                                 - max(box[3], other[3]))
-                        if ix * iy >= 0.85 * box[4] * box[5]:
-                            contained = True
-                            break
-                    if not contained:
-                        kept.append(box)
-                active = kept
+                active = _dedupe_active_boxes(active)
             state['cheap_deadline'] = force_blur_from_start or partial_until is not None
             if active:
                 buf = bytearray(raw)

@@ -409,7 +409,7 @@ def check_voice_ocr_aspect_subtitle_regressions():
     assert P.INPAINT_MAX_MASK_COVERAGE <= 0.62
     pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
     for needle in ('inpaint_ocr_source', '_text_glyph_mask', 'INPAINT_TELEA',
-                   'segment-plate-v32-glyph-first', "('inpaint', 'none', cleaned)"):
+                   'segment-plate-v33-sweep-dedupe', "('inpaint', 'none', cleaned)"):
         assert needle in pipe_src, needle
     assert 'opencv-python-headless' in (ROOT / 'requirements.txt').read_text(encoding='utf-8')
     # Speed: detector-only OCR (no cls/rec), parallel engines, learned
@@ -939,7 +939,7 @@ def check_segment_sync_regressions():
     src = (ROOT / 'pipeline.py').read_text('utf-8')
     for needle in ('word_timestamps=True', 'context_before', 'max_chars',
                    'Hard no-overlap guard', 'Bit-reversal',
-                   'residual quality gate runs only on sampled frames', 'segment-plate-v32-glyph-first',
+                   'residual quality gate runs only on sampled frames', 'segment-plate-v33-sweep-dedupe',
                    'Judge the frame that actually ships', '_frag_zone'):
         assert needle in src, needle
     assert 'state.clear()' not in src
@@ -1077,7 +1077,7 @@ def check_core_reset_acceptance():
     assert "('detailed', 'ocr_bbox'" not in pipe_src
     assert "('simple', 'ocr_bbox'" not in pipe_src
     assert "tag='ocrsimple'" not in pipe_src and "tag='ocr', use_enable" not in pipe_src
-    assert 'segment-plate-v32-glyph-first' in pipe_src and 'partial_until' in pipe_src
+    assert 'segment-plate-v33-sweep-dedupe' in pipe_src and 'partial_until' in pipe_src
     # Defaults agree: OCR inpaint everywhere, reset preset included.
     assert "'cover_mode': 'ocr_bbox'" in pipe_src
     assert "= 'ocr_bbox'" in main_src
@@ -1208,6 +1208,13 @@ def check_local_ocr_optimization_spec():
     assert P._inpaint_backend_policy(.05, (50, 600)) == 'telea_glyph'
     assert P._inpaint_backend_policy(.6, (50, 600)) == 'telea_fill'  # dense-mask threshold raised: 370s glyph mask 0.48 must not fill-band
     assert P._inpaint_backend_policy(.5, (50, 600), True) == 'lama_plate'
+    # Sweep box must never swallow real lines in containment dedupe:
+    # that starved LaMa plates (lama=0) and left glyphs on real renders.
+    _real = [0, 2, .3, .86, .4, .1, ((0, 2),), {'track_id': 'ocr-1'}]
+    _sweep = [0, 80, .17, .86, .77, .13, ((0, 80),),
+              {'synthetic': True, 'track_id': 'ocr-sweep'}]
+    assert P._dedupe_active_boxes([_sweep, _real]) == [_real]
+    assert P._dedupe_active_boxes([_sweep]) == [_sweep]
     try:
         import numpy as np
         mask = np.zeros((20, 100), np.uint8); mask[5:15, 10:90] = 255
@@ -1604,7 +1611,7 @@ def _cover95_guards():
     import pathlib as _pl
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
-        assert 'segment-plate-v32-glyph-first' in pipe and 'partial_until' in pipe
+        assert 'segment-plate-v33-sweep-dedupe' in pipe and 'partial_until' in pipe
         assert "('detailed', 'ocr_bbox'" not in pipe
         assert "('simple', 'ocr_bbox'" not in pipe
 _cover95_guards()
