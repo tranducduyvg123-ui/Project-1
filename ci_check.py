@@ -148,7 +148,7 @@ def _cover95_guards():
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
         assert '_inpaint_roi_ns' in pipe and 'INPAINT_NS' in pipe
-        assert 'segment-plate-v38-batch2s-fullhash' in pipe and "('detailed', 'ocr_bbox'" not in pipe
+        assert 'segment-plate-v39-natural-telea-r2' in pipe and "('detailed', 'ocr_bbox'" not in pipe
 _cover95_guards()
 
 # translation-fidelity guards: no hallucinated/changed facts in subtitles
@@ -159,8 +159,11 @@ def _translation_fidelity_guards():
     if pipe:
         for needle in ('_translation_issues', '_number_values', '_translation_glossary',
                        'number_changed', 'negation_changed', 'must_keep',
+                       'wrong_language', 'validate_burned_subtitles',
+                       '_tts_speech_likeness_problem',
                        'TRUNG THỰC TUYỆT ĐỐI'):
             assert needle in pipe, f'translation fidelity guard lost: {needle}'
     if jobs:
-        assert 'fidelity-glossary-v8' in jobs
+        assert 'fidelity-glossary-v9-langid' in jobs
+        assert 'try_complete' in jobs
 _translation_fidelity_guards()

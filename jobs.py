@@ -98,6 +98,28 @@ class Store:
             self._save()
             return True
 
+    def try_complete(self, jid):
+        """Atomically transition running -> done iff not paused/cancelled.
+
+        The old tail (checkpoint(); update(status='done')) lost a cancel
+        or pause requested in between: request_cancel set the flag, then
+        the done update overwrote it and the job completed anyway.
+        Returns False when the caller must re-checkpoint (paused) or
+        honour the cancel; the flag check and the transition share the
+        store lock with request_cancel/set_paused, so no race remains.
+        """
+        with self.lock:
+            j = self.jobs.get(jid)
+            if not j or j.get('status') != 'running':
+                return False
+            if j.get('cancel_requested') or j.get('paused'):
+                return False
+            j.update(status='done', step=None, progress=100,
+                     stage_progress=100, detail=None, eta_seconds=0,
+                     finished_at=time.time(), paused=False)
+            self._save()
+            return True
+
     def retry(self, jid):
         with self.lock:
             j = self.jobs[jid]
@@ -171,7 +193,9 @@ def _stage_budgets(duration_seconds):
             'translate': 30 if dur > 60 else 15,
             'dub': 60 if dur > 60 else 30,
             'render': 110 if dur > 60 else 45,
-            'ocr_background': min(330, max(90, dur * 1.1)) if dur > 60 else 90,
+            # Render waits for OCR background, so its deadline must leave
+            # room inside the 300s total (300s video -> 240s, not 330s).
+            'ocr_background': min(240, max(90, dur * 0.8)) if dur > 60 else 90,
             'total': 300,
         }
     return {'download': 60, 'transcribe': dur * 0.35, 'translate': 60,
@@ -543,7 +567,7 @@ def process(jid):
                 model_key = '|'.join(os.environ.get(k, '') for k in (
                     'TRANSLATE_PROVIDER', 'CLAUDE_MODEL', 'GEMINI_MODEL', 'OPENAI_MODEL',
                     'DEEPSEEK_MODEL', 'OPENROUTER_MODEL', 'CUSTOM_MODEL', 'CUSTOM_BASE_URL'))
-                trkey = _digest({'segs': segs, 'lang': lang, 'models': model_key, 'sync': 'fidelity-glossary-v8'})
+                trkey = _digest({'segs': segs, 'lang': lang, 'models': model_key, 'sync': 'fidelity-glossary-v9-langid'})
                 translation_cache = DATA / 'cache' / 'translation' / f'{trkey}.json'
                 _tr_cached = _cache_load(translation_cache, trkey) or _cache_load(d / f'translation-cache-{lang}.json', trkey)
                 tr = None
@@ -588,7 +612,13 @@ def process(jid):
                                 raise
                             _wait = (20, 45)[_attempt]
                             log(f'Nhà cung cấp dịch lỗi tạm thời ({_exc}); chờ {_wait}s rồi dịch tiếp từ checkpoint (lần {_attempt + 2}/3).')
-                            time.sleep(_wait)
+                            # Sliced wait: pause/cancel honoured during
+                            # the provider backoff, not after 20/45s.
+                            _waited = 0.0
+                            while _waited < _wait:
+                                checkpoint()
+                                time.sleep(min(0.5, _wait - _waited))
+                                _waited += 0.5
                     _fallback_lines = sum(1 for _a, _b in zip(segs, tr)
                                           if _a.get('text') == _b.get('text')
                                           and re.search(r'[\u3400-\u9fff]', str(_b.get('text') or '')))
@@ -628,7 +658,23 @@ def process(jid):
                     if set(P._translation_issues(_a, _b.get('text'), lang)[0])
                     & {'empty', 'source_text_left', 'provider_artifact',
                        'repetition', 'number_changed', 'percent_dropped',
-                       'negation_changed'})
+                       'negation_changed', 'wrong_language',
+                       'duplicate_of_other_line'})
+                _agg_lang = P._wrong_language_aggregate(
+                    [_b.get('text') for _b in tr], lang)
+                if _agg_lang and not _unusable:
+                    _unusable = len(tr)  # systematic wrong language
+                # Duplicate output for different source lines (the
+                # per-line issue check cannot see this; translate()'s
+                # batch gate can, cached translations bypass it).
+                _dup_texts = {}
+                for _a, _b in zip(segs, tr):
+                    _key = str(_b.get('text') or '').strip().casefold()
+                    if _key:
+                        _dup_texts.setdefault(_key, set()).add(
+                            str(_a.get('text') or '').strip().casefold())
+                _unusable += sum(1 for _srcs in _dup_texts.values()
+                                 if len(_srcs) > 1)
                 if _unusable:
                     # Evict the bad cached translation or every retry
                     # reloads it and fails/completes identically forever.
@@ -640,7 +686,8 @@ def process(jid):
                             pass
                     raise P.QualityGateError(
                         f'Dịch còn {_unusable} câu trống/còn chữ gốc/lỗi nhà cung cấp/'
-                        'sai số/mất phủ định; không lồng tiếng/phụ đề bằng nội dung lỗi. '
+                        'sai số/mất phủ định/sai ngôn ngữ đích/trùng câu; không lồng '
+                        'tiếng/phụ đề bằng nội dung lỗi. '
                         'Cache dịch lỗi đã xóa, checkpoint câu đã dịch được giữ, '
                         'bấm Thử lại để dịch tiếp.')
             finish('translate',lang)
@@ -719,7 +766,7 @@ def process(jid):
                         _evict_dub_checkpoint()
                         _dub_reuse = False
                 if not _dub_reuse:
-                    _timed = P.build_dub(source, tr, lang, o['gender'], o['bg_volume'], d, d / wav, log, voice_profile=o.get('voice_profile','natural'), voice_rate=o.get('voice_rate'), voice_pitch=o.get('voice_pitch'), voice_volume=o.get('voice_volume'), locked_voice=(o.get('locked_voices') or {}).get(lang), tick=lambda c,t: cb('dub',lang)(c/max(1,t),c,t,'câu đã lồng tiếng'))
+                    _timed = P.build_dub(source, tr, lang, o['gender'], o['bg_volume'], d, d / wav, log, voice_profile=o.get('voice_profile','natural'), voice_rate=o.get('voice_rate'), voice_pitch=o.get('voice_pitch'), voice_volume=o.get('voice_volume'), locked_voice=(o.get('locked_voices') or {}).get(lang), tick=lambda c,t: cb('dub',lang)(c/max(1,t),c,t,'câu đã lồng tiếng'), checkpoint=checkpoint)
                     if _timed:
                         tr = _timed
                         try:
@@ -757,7 +804,22 @@ def process(jid):
                         # fresh budget window starting at render.
                         _wait = max(5.0, (ocr_deadline or time.monotonic())
                                     - time.monotonic() + 60)
-                        ocr_result = ocr_future.result(timeout=_wait)
+                        # Poll instead of one blocking result(_wait):
+                        # cancel/pause during the OCR wait was ignored
+                        # until render's first progress callback.
+                        _ocr_wait_end = time.monotonic() + _wait
+                        while not ocr_future.done():
+                            checkpoint()
+                            if time.monotonic() > _ocr_wait_end:
+                                raise TimeoutError(
+                                    'OCR/che text nền quá hạn chờ')
+                            time.sleep(0.25)
+                        ocr_result = ocr_future.result()
+                    except _Cancelled:
+                        if ocr_pool is not None:
+                            ocr_pool.shutdown(wait=False)
+                        ocr_future = None
+                        raise
                     except Exception as exc:
                         ocr_pool.shutdown(wait=False); ocr_future = None
                         raise P.QualityGateError(
@@ -783,7 +845,7 @@ def process(jid):
             # mid-export can never leave a corrupt file looking finished.
             tmp_out = f'out_{lang}.tmp.mp4'
             (d / tmp_out).unlink(missing_ok=True)
-            P.render(d, name, wav, srt, tmp_out, options=render_options, progress=cb('render',lang), log=log)
+            P.render(d, name, wav, srt, tmp_out, options=render_options, progress=cb('render',lang), log=log, checkpoint=checkpoint)
             _out_report = P.validate_output_media(
                 d / tmp_out, expected_duration=video_duration,
                 require_audio=bool(o['dub'] or o.get('music_enabled')),
@@ -810,9 +872,11 @@ def process(jid):
             verdict=(' Đạt mục tiêu tối đa 5 phút.' if total_elapsed<=budgets['total']
                      else f" Vượt mục tiêu {_format_seconds(total_elapsed-budgets['total'])}.")
         log(f'Tổng thời gian xử lý: {_format_seconds(total_elapsed)}' + (f' ({breakdown}).' if breakdown else '.') + verdict)
-        checkpoint()  # last cancel check before the done transition
+        # Atomic done transition: a cancel/pause landing after the
+        # last checkpoint must not be overwritten by status='done'.
+        while not store.try_complete(jid):
+            checkpoint()  # raises on cancel, blocks while paused
         _watchdog_stop.set(); _save_ckpt(status='done')
-        store.update(jid, status='done', step=None, progress=100, stage_progress=100, detail=None, eta_seconds=0, finished_at=time.time(), paused=False)
         _restore_env()
         log('Hoàn thành.')
     except _Cancelled as e:
@@ -821,6 +885,12 @@ def process(jid):
         if ocr_pool is not None: ocr_pool.shutdown(wait=False)
         store.update(jid, status='cancelled', step=None, eta_seconds=None, finished_at=time.time(), paused=False, error=None); log(str(e))
     except Exception as e:
+        if (store.get(jid) or {}).get('cancel_requested'):
+            _restore_env()
+            _watchdog_stop.set(); _save_ckpt(status='cancelled')
+            if ocr_pool is not None: ocr_pool.shutdown(wait=False)
+            store.update(jid, status='cancelled', step=None, eta_seconds=None, finished_at=time.time(), paused=False, error=None); log('Đã hủy theo yêu cầu.')
+            return
         _restore_env()
         _watchdog_stop.set(); _save_ckpt(status='error')
         if ocr_pool is not None: ocr_pool.shutdown(wait=False)

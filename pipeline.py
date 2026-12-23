@@ -1824,6 +1824,163 @@ def _negation_present(text):
         r"n't|don't|doesn't|didn't|can't|cannot|won't)\b", low))
 
 
+# Language-ID evidence for translated lines. A provider answering in the
+# wrong language (Vietnamese/English/Spanish for a Romanian job) used to
+# pass every fidelity check -- numbers/negation can match while the
+# subtitle+voice are simply not the requested language, a textbook
+# fake-COMPLETED. The check is positive-evidence only: a line is flagged
+# when another supported language scores strongly and the target does
+# not, never merely for lacking target diacritics (ASCII Romanian and
+# short lines like "Da."/"Bine." must not burn repairs or fail jobs).
+_LANG_STOPWORDS = {
+    'vi': 'tôi bạn chúng không đã đang sẽ của và là có này đó rồi với cho '
+          'người đi đến trong một các những được rất cũng nhưng vì nên khi '
+          'nếu thì mà ở về lên xuống vào lại còn chỉ hơn sau trước bây giờ '
+          'cô ấy anh chị em mở cửa nhà bước rồi không nói gì biết muốn '
+          'xin chào cảm ơn tạm biệt hôm nay ngày mai đây kia đâu sao thế '
+          'nào vậy chứ nhé ơi đừng hãy phải cần làm ăn uống ngủ ngồi đứng '
+          'chạy nhìn nghe thấy nghĩ tưởng nhớ quên yêu ghét sợ vui buồn',
+    'en': "the and you i he she we they is are was were have has had do "
+          "does did not what where when why how this that with for from "
+          "but if then than too very can could would should will my your "
+          "his her our their me him them us it its at on to of an be been "
+          "am don't can't won't didn't isn't let's know want said tell "
+          "thank please yes hello goodbye now here there come goes going "
+          "open opened door house home inside outside look see hear",
+    'es': 'el los las una unos unas y es está están yo tú él ella nosotros '
+          'ellos mi tu su con por para pero como cuando donde porque muy '
+          'más también sí gracias hola en al del lo le les se me te nos '
+          'abrió puerta entró casa quiero quieres tiene tienen voy vas va '
+          'vamos ahora aquí allí bien mal hoy mañana ayer siempre nunca',
+    'pt': 'o os as um uma eu você ele ela nós eles não está estão com por '
+          'para mas como quando onde porque muito também obrigado em ao '
+          'do da dos das no na nos nas se me te lhe abriu porta entrou '
+          'casa quero quer tem têm vou vai vamos agora aqui ali bem mal '
+          'hoje amanhã ontem sempre nunca sim olá',
+    'de': 'der die das und ist sind war ich du er sie wir ihr nicht ein '
+          'eine einen einem mit von zu den dem des sich auf für im am '
+          'auch aber wenn als nach bei noch nur schon sehr wie was wo '
+          'warum mein dein sein ihre uns euch mich dich ihm ihnen geht '
+          'gehen kommt öffnete tür haus jetzt hier dort gut heute morgen',
+    'fr': 'le les des une je tu il elle nous vous ils elles est sont était '
+          'et du au aux dans sur avec pour pas ne que qui quoi où quand '
+          'comment pourquoi très aussi mais comme chez mon ma mes ton ta '
+          'tes son sa ses notre votre leur merci bonjour ouvert porte '
+          'entrée maison veux veut ont maintenant ici là bien aujourd',
+    'id': 'yang dan di ke dari ini itu saya aku kamu dia kami kita mereka '
+          'tidak ada akan sudah dengan untuk pada adalah juga atau tapi '
+          'karena ketika sangat rumah pintu masuk dalam membuka buka '
+          'ingin mau bisa harus sekarang sini sana baik hari besok '
+          'kemarin selalu tidak pernah terima kasih halo',
+    'ro': 'și nu este sunt era eu tu el ea noi voi ei ele meu mea mei '
+          'mele tău lui nostru noastră cu de la în pe pentru dar că dacă '
+          'când unde cum foarte mai mult acasă ușa deschis intrat casă '
+          'bine da mulțumesc salut ce cine care acest aceasta acela acum '
+          'atunci aici acolo înainte după între fără despre prin spre '
+          'lângă vreau vrei vrea avem aveți au fost fi fost ne vă îți '
+          'îmi spune spus vine pleacă merge merg deschide închide',
+}
+_LANG_STOPWORDS = {k: set(v.split()) for k, v in _LANG_STOPWORDS.items()}
+# Ambiguous tokens count for every language that uses them; the margin
+# rule below decides, so shared words cannot convict on their own.
+for _tok, _langs in (('a', 'en es pt ro fr id'), ('la', 'ro es fr'),
+                     ('in', 'en ro'), ('si', 'ro es pt'), ('are', 'en ro'),
+                     ('casa', 'ro es pt id'), ('de', 'ro es pt fr'),
+                     ('en', 'es fr'), ('se', 'ro es pt fr'),
+                     ('este', 'ro es pt'), ('eu', 'ro pt'),
+                     ('el', 'ro es'), ('ea', 'ro'), ('da', 'ro pt')):
+    for _l in _langs.split():
+        _LANG_STOPWORDS.setdefault(_l, set()).add(_tok)
+# Diacritic signatures: (chars, weight per occurrence capped at 3).
+_LANG_SIGNATURES = {
+    'vi': 'đơưấầẩẫậắằẳẵặếềểễệốồổỗộớờởỡợứừửữựịọụỵảẻỉủỷạẹìòùỳ',
+    'ro': 'șțşţ',
+    'de': 'ßäöü',
+    'es': 'ñ¡¿',
+    'pt': 'ãõ',
+    'fr': 'çèêëîïùûÿœ',
+}
+
+
+def _language_scores(text):
+    """Stopword+signature evidence per supported Latin-script language."""
+    words = re.findall(r"[^\W\d_]+(?:'[^\W\d_]+)?",
+                       str(text or '').casefold(), flags=re.UNICODE)
+    scores = {}
+    for lang, stops in _LANG_STOPWORDS.items():
+        seen = {}
+        for w in words:
+            if w in stops:
+                seen[w] = min(2, seen.get(w, 0) + 1)
+        scores[lang] = float(sum(seen.values()))
+    low = str(text or '').casefold()
+    for lang, chars in _LANG_SIGNATURES.items():
+        hits = sum(low.count(ch) for ch in chars)
+        if hits:
+            scores[lang] = scores.get(lang, 0.0) + min(3.0, float(hits))
+    return scores, words
+
+
+def _wrong_language(text, target_code):
+    """True only on positive evidence the line is not target_code.
+
+    Script targets (ja/ko/th) require their script to dominate; Latin
+    targets reject a material share of non-Latin script. Latin-vs-Latin
+    needs >=3 evidence points for another language beating the target
+    by >=2, so names, numbers and 1-2 word lines never flag.
+    """
+    text = str(text or '')
+    letters = [ch for ch in text if ch.isalpha()]
+    if not letters:
+        return False
+    def _share(pattern):
+        return sum(1 for ch in letters if re.match(pattern, ch)) / len(letters)
+    if target_code == 'ja':
+        return _share(r'[぀-ヿ㐀-鿿]') < 0.5
+    if target_code == 'ko':
+        return _share(r'[가-힯]') < 0.5
+    if target_code == 'th':
+        return _share(r'[฀-๿]') < 0.5
+    # Latin incl. Extended Additional (Vietnamese ạ/ệ/ố are U+1EA0-1EF9).
+    non_latin = [ch for ch in letters
+                 if not re.match(r'[A-Za-zÀ-ɏḀ-ỿ]', ch)]
+    if len(non_latin) >= 2 and len(non_latin) > 0.2 * len(letters):
+        return True
+    scores, words = _language_scores(text)
+    if len(words) < 3 or target_code not in scores:
+        return False
+    target = scores.get(target_code, 0.0)
+    best_other = max((s for l, s in scores.items() if l != target_code),
+                     default=0.0)
+    return best_other >= 3.0 and best_other >= target + 2.0
+
+
+def _wrong_language_aggregate(texts, target_code):
+    """Systematic wrong language across lines (short lines included).
+
+    Per-line evidence needs >=3 words; a provider answering every short
+    line in English ("Thank you", "I know", "Come here") slips each
+    line yet is plainly not the requested language in aggregate.
+    Returns (lang, other_score, target_score) or None.
+    """
+    texts = [str(t or '') for t in texts if str(t or '').strip()]
+    if len(texts) < 3 or target_code not in _LANG_STOPWORDS:
+        return None
+    totals = {}
+    for text in texts:
+        scores, _words = _language_scores(text)
+        for lang, score in scores.items():
+            totals[lang] = totals.get(lang, 0.0) + score
+    target = totals.get(target_code, 0.0)
+    others = [(s, l) for l, s in totals.items() if l != target_code]
+    if not others:
+        return None
+    best, lang = max(others)
+    if best >= 6.0 and best >= 2.0 * target + 4.0:
+        return lang, best, target
+    return None
+
+
 def _translation_issues(source, translated, target_code='ro'):
     """(hard, soft) issue labels for one translated line.
 
@@ -1883,6 +2040,11 @@ def _translation_issues(source, translated, target_code='ro'):
         soft.append('exclamation_dropped')
     if re.search(r'[\u3400-\u9fff]', src) and re.search(r'[\u3400-\u9fff]', text):
         hard.append('source_text_left')
+    # Wrong target language is unusable even when every fact survives:
+    # subtitle+voice in Vietnamese/English for a Romanian job is a
+    # missing requested feature, not a completed translation.
+    if _wrong_language(text, target_code):
+        hard.append('wrong_language')
     if text.casefold() == src.strip().casefold() and len(text) > 3:
         soft.append('untranslated')
     if re.search(r'(?i)\b(json|translation|translated text|here is|as an ai)\b|[{}\[\]]', text):
@@ -1910,15 +2072,16 @@ def _translation_issues(source, translated, target_code='ro'):
     return hard, soft
 
 
-def _translation_issue_score(source, translated):
+def _translation_issue_score(source, translated, target_code='ro'):
     """0=good; higher=worse.  Hard fact errors outweigh style drift."""
-    hard, soft = _translation_issues(source, translated)
+    hard, soft = _translation_issues(source, translated, target_code)
     if 'empty' in hard:
         return 99.0
     score = 0.0
     for issue in hard:
         score += 4.0 if issue in ('provider_artifact', 'repetition',
-                                  'source_text_left') else 3.0
+                                  'source_text_left',
+                                  'wrong_language') else 3.0
     score += 1.0 * len(soft)
     if 'too_long_for_slot' in soft:
         text = _clean_translation_text(translated)
@@ -1995,7 +2158,7 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
     # translated by a previous provider (or an old unkeyed format) must
     # not silently complete a batch after Settings changed mid-retry.
     _partial_key = hashlib.sha256(json.dumps(
-        {'lang': target_code,
+        {'lang': target_code, 'v': 'langid-v1',
          'env': [os.environ.get(k, '') for k in (
              'TRANSLATE_PROVIDER', 'CLAUDE_MODEL', 'GEMINI_MODEL',
              'OPENAI_MODEL', 'DEEPSEEK_MODEL', 'OPENROUTER_MODEL',
@@ -2134,7 +2297,7 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
             for i, text in (candidate or {}).items():
                 if i not in range(len(batch)):
                     continue
-                score = _translation_issue_score(batch[i], text)
+                score = _translation_issue_score(batch[i], text, target_code)
                 # A candidate duplicating another line's output for a
                 # different source is penalised at merge time too, so a
                 # later repair cannot replace a good line with a copy.
@@ -2151,7 +2314,7 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
                     # as the (duplicate-penalised) incumbent it replaces.
                     old_hard, old_soft = issues_for(i)
                     new_hard, new_soft = _translation_issues(batch[i], cleaned, target_code)
-                    if score > _translation_issue_score(batch[i], cleaned):
+                    if score > _translation_issue_score(batch[i], cleaned, target_code):
                         new_hard = new_hard + ['duplicate_of_other_line']
                     if score < best_score[i] or (
                             score == best_score[i]
@@ -2178,7 +2341,7 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
         for i,seg in enumerate(batch):
             cached=_partial_get(seg['text'])
             if cached and not _translation_issues(seg,cached,target_code)[0]:
-                best[i]=cached; best_score[i]=_translation_issue_score(seg,cached)
+                best[i]=cached; best_score[i]=_translation_issue_score(seg,cached,target_code)
         if len(best)==len(batch):
             report_progress(batch_index,len(batch),final=True)
             return batch_index,[{**seg,'text':best[i]} for i,seg in enumerate(batch)]
@@ -2208,8 +2371,14 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
                 if log:
                     log(f'Dịch lô {batch_index + 1}: nhà cung cấp lỗi tạm thời ({exc}); '
                         f'thử lại sau {wait:.0f}s (lần {attempt + 2}/4), phần đã dịch được giữ nguyên.')
-                if wait:
-                    time.sleep(wait)
+                # Sliced sleep reporting progress: the jobs progress
+                # callback is the pause/cancel checkpoint, so a plain
+                # 25s sleep ignored cancel for its whole duration.
+                _slept = 0.0
+                while _slept < wait:
+                    time.sleep(min(0.5, wait - _slept))
+                    _slept += 0.5
+                    report_progress()
                 started = time.monotonic()  # renewed deadline per attempt
 
         # Attempt 2: repair only missing/questionable sentences, never the
@@ -2219,6 +2388,8 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
         if repair and within_deadline():
             try:
                 merge(call(repair, plain=len(best) < max(1, len(batch) // 2)))
+            except CancelledError:
+                raise  # cancel via progress checkpoint is not a provider error
             except Exception as exc:
                 last_err = exc
 
@@ -2234,6 +2405,7 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
                 except Exception as exc: return None, exc
             with _TPE(max_workers=min(3,len(unusable))) as _pool:
                 for cand,exc in _pool.map(_single,unusable):
+                    if isinstance(exc, CancelledError): raise exc
                     if cand: merge(cand)
                     elif exc: last_err=exc
 
@@ -2259,7 +2431,15 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
                 return i,(cand if len(cand)>=2 else None),None
             with _TPE2(max_workers=min(3,len(rescue))) as _pool:
                 for i,cand,exc in _pool.map(_rescue,rescue):
-                    if cand: best[i]=cand; best_score[i]=min(best_score.get(i,4.0),4.0)
+                    if isinstance(exc, CancelledError): raise exc
+                    # Rescue must not accept wrong-language/artifact text:
+                    # "any non-CJK" previously burned Vietnamese/English
+                    # into a Romanian subtitle+voice and completed.
+                    if cand and not (set(_translation_issues(
+                            batch[i], cand, target_code)[0])
+                            & {'wrong_language', 'source_text_left',
+                               'provider_artifact', 'empty'}):
+                        best[i]=cand; best_score[i]=min(best_score.get(i,4.0),4.0)
                     elif exc: last_err=exc
 
         fallback = 0
@@ -2290,7 +2470,7 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
                                             'provider_artifact', 'repetition',
                                             'number_changed', 'percent_dropped',
                                             'negation_changed',
-                                            'duplicate_of_other_line'})
+                                            'duplicate_of_other_line', 'wrong_language'})
         if provider_down and fallback:
             with _partial_lock:
                 _transient_fallback[0] += fallback
@@ -2337,9 +2517,20 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
         if _gate_counts['hard']:
             raise QualityGateError(
                 f"Dịch còn {_gate_counts['hard']} câu không dùng được "
-                '(trống/còn chữ gốc/lỗi nhà cung cấp/sai số/mất phủ định/trùng câu) '
+                '(trống/còn chữ gốc/lỗi nhà cung cấp/sai số/mất phủ định/trùng câu/'
+                'sai ngôn ngữ đích) '
                 'sau sửa; không xuất phụ đề/giọng sai nội dung. '
                 'Bấm Thử lại để dịch lại các câu này.')
+        # Systematic wrong language in short lines: each line alone is
+        # too short to convict, the whole translation is not.
+        _agg = _wrong_language_aggregate(
+            [seg.get('text') for seg in flat], target_code)
+        if _agg:
+            raise QualityGateError(
+                f'Bản dịch có dấu hiệu sai ngôn ngữ đích '
+                f'({LANG_NAMES[target_code]}): bằng chứng {_agg[0]} '
+                f'{_agg[1]:.0f} so với đích {_agg[2]:.0f}; không xuất '
+                'phụ đề/giọng sai ngôn ngữ. Bấm Thử lại để dịch lại.')
         return _canonicalize_names(normalize_segments(flat, resplit=False))
 
     if len(batches) <= 1:
@@ -2825,6 +3016,72 @@ def _evict_tts_cache(path):
         pass
 
 
+def _tts_speech_likeness_problem(audio):
+    """Reject non-speech audio passing as a voice clip, or None.
+
+    Coverage/duration alone let a pure 440Hz tone (or chirp, white
+    noise, DC offset) complete as "voiceover" for any text -- the same
+    clip validated for two different lines. Word-level proof needs ASR
+    back-transcription (model cost per clip; not claimed here), but
+    speech has syllabic envelope variation and a moving spectral
+    centroid that tones/noise lack. Thresholds are extreme-only
+    (envelope CV and centroid CV both <0.06 over >=0.8s; spectral
+    flatness p90 <0.002 with a flat envelope; median ZCR >0.40) so a
+    real Edge/gTTS read -- even monotone -- is never the casualty:
+    failing here evicts the cache and a retry would regenerate the
+    same legit clip into the same wall.
+    """
+    import numpy as np
+    a = np.asarray(audio, dtype=np.float64)
+    if len(a) < SR // 2:
+        return None
+    peak = float(np.abs(a).max()) if len(a) else 0.0
+    if peak <= 0:
+        return None  # silence is the caller's gate
+    # DC / constant offset: audible RMS, no waveform at all.
+    if abs(float(a.mean())) > 0.3 * peak and float(a.std()) < 0.1 * peak:
+        return 'không phải tiếng nói (âm thanh hằng/DC)'
+    dur = len(a) / SR
+    if dur < 0.8:
+        return None  # one short word can be a near-steady vowel
+    # Syllabic envelope: 0.1s RMS windows over the audible span.
+    win = SR // 10
+    env = np.array([np.sqrt(np.mean(a[i:i + win] ** 2))
+                    for i in range(0, len(a) - win + 1, win)])
+    env = env[env > 0.01]
+    if len(env) < 4:
+        return None
+    env_cv = float(env.std() / max(1e-9, env.mean()))
+    # Spectral shape per 46ms frame (audible frames only).
+    n, hop = 2048, 1024
+    window = np.hanning(n)
+    freqs = np.fft.rfftfreq(n, 1.0 / SR)
+    band = (freqs >= 80) & (freqs <= 8000)
+    flats, cents, zcrs = [], [], []
+    for start in range(0, len(a) - n + 1, hop):
+        frame = a[start:start + n]
+        if np.sqrt(np.mean(frame ** 2)) < 0.01:
+            continue
+        mag = np.abs(np.fft.rfft(frame * window)) + 1e-12
+        m, fr = mag[band], freqs[band]
+        flats.append(float(np.exp(np.mean(np.log(m))) / np.mean(m)))
+        cents.append(float((fr * m).sum() / m.sum()))
+        zcrs.append(float(np.mean(np.abs(np.diff(np.sign(frame))) > 0)))
+    if len(flats) < 8:
+        return None
+    cents = np.array(cents)
+    cent_cv = float(cents.std() / max(1.0, cents.mean()))
+    flat_p90 = float(np.percentile(flats, 90))
+    zcr_med = float(np.median(zcrs))
+    if zcr_med > 0.40:
+        return 'không phải tiếng nói (nhiễu trắng/xì)'
+    if env_cv < 0.06 and cent_cv < 0.06:
+        return 'không phải tiếng nói (âm đơn điệu/nhiễu hằng)'
+    if env_cv < 0.06 and flat_p90 < 0.002:
+        return 'không phải tiếng nói (âm đơn tần)'
+    return None
+
+
 def _validate_tts_clip(path, text, label='Giọng đọc', audio=None):
     """Fail closed on a silent/truncated/overlong TTS clip; evict cache.
 
@@ -2882,6 +3139,10 @@ def _validate_tts_clip(path, text, label='Giọng đọc', audio=None):
                    f'{interior_run:.1f}s)')
     elif lead > 1.0 or trail > 1.5:
         problem = 'lặng đầu/cuối quá dài (có thể là audio cũ/sai câu)'
+    else:
+        # Content proof, speech-likeness tier: a tone/chirp/noise clip
+        # at legal duration+coverage is not a voice reading this line.
+        problem = _tts_speech_likeness_problem(audio)
     if problem:
         _evict_tts_cache(path)
         raise QualityGateError(
@@ -2983,7 +3244,7 @@ def duration(path):
 
 
 
-def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=lambda *args: None, voice_profile='natural', voice_rate=None, voice_pitch=None, voice_volume=None, locked_voice=None):
+def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=lambda *args: None, voice_profile='natural', voice_rate=None, voice_pitch=None, voice_volume=None, locked_voice=None, checkpoint=None):
     """Tạo wav lồng tiếng; TTS song song có giới hạn, trộn theo thứ tự gốc."""
     segs = normalize_segments(segs, resplit=False)
     if not _speech_segments(segs):
@@ -3124,6 +3385,8 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
     # mix two voices inside one video/batch.
     _probe = next((it for it in items if it[3] is not None and not (it[5] and it[4])), None)
     _probe_done = set()
+    if checkpoint:
+        checkpoint()  # cancel before spending TTS calls, not after line 1
     if _probe is not None:
         _pi, _pclip, _pused, _pw = synth_item(_probe)
         results[_pi] = (_pclip, _pused); _probe_done.add(_pi)
@@ -3239,7 +3502,10 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         log(f'Đã dùng lại {reused}/{len(segs)} câu giọng đọc từ cache.')
     # Sequential mix keeps memory bounded and timing deterministic.
     timed = []
+    _clip_audio_seen = {}  # decoded-audio hash -> (text, clip)
     for i, seg in enumerate(segs):
+        if checkpoint:
+            checkpoint()  # pause/cancel between lines, not only at tick
         clip, _used = results.get(i, (None, None))
         if clip is None:
             if re.search(r'[^\W_]', str(seg.get('text') or ''), re.UNICODE):
@@ -3264,6 +3530,25 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         # so a retry regenerates instead of reusing it forever.
         _validate_tts_clip(clip, seg.get('text') or '',
                            f'Clip giọng câu {i + 1}', audio=a)
+        # Identical decoded audio for two different lines is a stale/
+        # collided cache clip speaking the wrong sentence: real TTS of
+        # different text is never bit-identical. Identical repeated
+        # lines legitimately share one clip and are exempt.
+        _norm_text = re.sub(r'\s+', ' ',
+                            str(seg.get('text') or '')).strip().casefold()
+        if len(_norm_text) >= 8:
+            _audio_hash = hashlib.sha256(
+                (np.clip(a, -1, 1) * 32767).astype(np.int16).tobytes()
+            ).hexdigest()
+            _seen = _clip_audio_seen.get(_audio_hash)
+            if _seen and _seen[0] != _norm_text:
+                _evict_tts_cache(clip)
+                _evict_tts_cache(_seen[1])
+                raise QualityGateError(
+                    f'Clip giọng câu {i + 1} trùng hệt audio của một câu '
+                    'khác (cache cũ/sai câu); đã xóa cache, không xuất '
+                    'giọng đọc sai nội dung. Bấm Thử lại để tạo lại giọng.')
+            _clip_audio_seen[_audio_hash] = (_norm_text, clip)
         # A cached multi-clause clip bypasses synth_item, so one silent
         # clause inside an otherwise loud concatenation was never checked.
         _plan = items[i][6] if i < len(items) else None
@@ -4967,34 +5252,35 @@ def _glyph_components(cv2, np, cand, h, w, strict=False):
     """
     count, labels, stats, _ = cv2.connectedComponentsWithStats(
         cand if cand.dtype == np.uint8 else (cand > 0).astype(np.uint8), 8)
-    keep = np.zeros(count, bool)
-    score = 0.0
-    comps = []
-    for i in range(1, count):
-        x, y, cw, ch, area = [int(v) for v in stats[i]]
-        if not ((0.10 * h if strict else 0.20 * h) <= ch <= 1.08 * h
-                and cw <= max(2.8 * h, 24)
-                and max(4, 0.0012 * w * h) <= area <= 0.18 * w * h
-                and area / max(1, cw * ch) <= 0.92):
-            continue
-        if strict and not (y >= 0.08 * h and y + ch <= 0.96 * h
-                           and ch <= 0.82 * h and cw <= 1.15 * h):
-            # Real subtitle glyphs sit on a baseline inside the padded
-            # ROI; bright/dark background masses touching the ROI top
-            # or spanning its full height are clothing/walls, and
-            # including them made the mask cover ~59% of the ROI --
-            # Telea then painted a flat rectangular smear (and cost
-            # ~28 ms/frame).  Strict geometry keeps only glyph cores.
-            continue
-        keep[i] = True
-        comps.append((x, y, cw, ch, area))
-        weight = 1.0
-        if x <= 1 or x + cw >= w - 1:
-            weight *= 0.35
-        if cw > 1.8 * h:
-            weight *= 0.5
-        score += area * weight
-    _lut = np.zeros(count, np.uint8); _lut[keep] = 255
+    if count <= 1:
+        return np.zeros((h, w), np.uint8), 0.0, []
+    # Vectorized form of the per-component loop (identical seed/comps;
+    # the Python loop over hundreds of background components cost
+    # ~0.17ms/call on real ROIs, ~6600 calls per 60s of video).
+    # Strict geometry keeps only glyph cores: real subtitle glyphs sit
+    # on a baseline inside the padded ROI; bright/dark background
+    # masses touching the ROI top or spanning its full height are
+    # clothing/walls, and including them made the mask cover ~59% of
+    # the ROI -- Telea then painted a flat rectangular smear.
+    _s = stats[1:].astype(np.float64)
+    _x, _y, _cw, _ch, _area = (_s[:, 0], _s[:, 1], _s[:, 2],
+                               _s[:, 3], _s[:, 4])
+    keep = (((0.10 * h if strict else 0.20 * h) <= _ch) & (_ch <= 1.08 * h)
+            & (_cw <= max(2.8 * h, 24))
+            & (_area >= max(4, 0.0012 * w * h)) & (_area <= 0.18 * w * h)
+            & (_area / np.maximum(1, _cw * _ch) <= 0.92))
+    if strict:
+        keep &= ((_y >= 0.08 * h) & (_y + _ch <= 0.96 * h)
+                 & (_ch <= 0.82 * h) & (_cw <= 1.15 * h))
+    _kept = stats[1:][keep]
+    comps = [(int(a), int(b), int(c), int(d), int(e))
+             for a, b, c, d, e in _kept]
+    _weight = np.ones(len(_kept))
+    _weight[(_kept[:, 0] <= 1)
+            | (_kept[:, 0] + _kept[:, 2] >= w - 1)] *= 0.35
+    _weight[_kept[:, 2] > 1.8 * h] *= 0.5
+    score = float((_kept[:, 4] * _weight).sum())
+    _lut = np.zeros(count, np.uint8); _lut[1:][keep] = 255
     seed = _lut[labels]
     return seed, score * (1.0 + min(len(comps), 14) / 14.0), comps
 
@@ -5017,7 +5303,14 @@ def _inpaint_backend_policy(mask_coverage, roi_shape, lama_available=False):
     h, w = [int(v) for v in roi_shape[:2]]
     if lama_available and mask_coverage >= 0.15:
         return 'lama_plate'
-    if mask_coverage > 0.55 or w * h > 1_200_000:
+    # Fill from 0.20 (was 0.55): with the radius-2 half-res Telea,
+    # glyph-stroke masks at coverage >=0.20 reconstruct white glyph
+    # cores as visible blobs (t2/t370), while filled glyph-cell
+    # masks pass residual+naturalness 39/56 vs glyph 29/56 on 74
+    # sampled present frames of Luis's video; sparse (<0.20) lines
+    # tie and keep the lower-collateral glyph mask.  The old 0.55
+    # threshold dated from fill+quarter-res/radius-4 = blur band.
+    if mask_coverage >= 0.20 or w * h > 1_200_000:
         return 'telea_fill'
     return 'telea_glyph'
 
@@ -5337,10 +5630,15 @@ def _subtitle_presence(cv2, np, roi, confirm=True, ocr_evidence=False):
     # skin) fail the strict cluster bar, so this also gates the sweep.
     _h, _w = roi.shape[:2]
     _gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-    for _cand in (cv2.inRange(_gray, 165, 255), cv2.inRange(_gray, 0, 70),
-                  cv2.inRange(_gray, 0, 140)):
+    _precomp = {}
+    for _lo, _hi in ((165, 255), (0, 70), (0, 140)):
         _seed, _score, _comps = _glyph_components(
-            cv2, np, _cand, _h, _w, strict=True)
+            cv2, np, cv2.inRange(_gray, _lo, _hi), _h, _w, strict=True)
+        if _lo == 0:
+            # The full-res confirm below re-labels these exact two
+            # candidates on the same ROI; hand it the results instead
+            # of paying two more connected-components passes.
+            _precomp[(_lo, _hi)] = (_seed, _comps)
         if _aligned_glyph_cluster(_comps, _h, _w, strict=True):
             return True
     if ocr_evidence:
@@ -5375,18 +5673,25 @@ def _subtitle_presence(cv2, np, roi, confirm=True, ocr_evidence=False):
     # verdicts only) flagged 10/10 such sampled lines with no false
     # positive on the other 100 absent samples (palm shorts, door
     # handles, brick, monitors) from those segments.
-    return _presence_at_scale(cv2, np, roi)
+    return _presence_at_scale(cv2, np, roi, _gray=_gray, _precomp=_precomp)
 
 
-def _presence_at_scale(cv2, np, small):
+def _presence_at_scale(cv2, np, small, _gray=None, _precomp=None):
     h, w = small.shape[:2]
-    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-    for cand, bright in ((cv2.inRange(gray, 195, 255), True),
-                         (cv2.inRange(gray, 0, 70), False)):
-        if float(np.mean(cand > 0)) < 0.006:
-            continue  # seed fraction <= raw fraction: floor unreachable
-        seed, _score, comps = _glyph_components(cv2, np, cand, h, w,
-                                                strict=True)
+    gray = _gray if _gray is not None else cv2.cvtColor(
+        small, cv2.COLOR_BGR2GRAY)
+    for (lo, hi), bright in (((195, 255), True), ((0, 70), False)):
+        if _precomp and (lo, hi) in _precomp:
+            # Identical candidate/strict geometry already labelled by
+            # the caller; the raw-fraction skip below is subsumed by
+            # the seed-fraction skip (seed is a subset of raw).
+            seed, comps = _precomp[(lo, hi)]
+        else:
+            cand = cv2.inRange(gray, lo, hi)
+            if float(np.mean(cand > 0)) < 0.006:
+                continue  # seed fraction <= raw fraction: floor unreachable
+            seed, _score, comps = _glyph_components(cv2, np, cand, h, w,
+                                                    strict=True)
         if not comps:
             continue
         frac = float(np.mean(seed > 0))
@@ -5419,11 +5724,14 @@ def _presence_at_scale(cv2, np, small):
     # components sharing one baseline.  On 62 labelled present / 24
     # absent grid frames from that video this lifts presence recall
     # 56/62 -> 61/62 with no new absent false positives.
-    _cand140 = cv2.inRange(gray, 0, 140)
-    if float(np.mean(_cand140 > 0)) < 0.01:
-        return False
-    seed, _score, comps = _glyph_components(
-        cv2, np, _cand140, h, w, strict=True)
+    if _precomp and (0, 140) in _precomp:
+        seed, comps = _precomp[(0, 140)]
+    else:
+        _cand140 = cv2.inRange(gray, 0, 140)
+        if float(np.mean(_cand140 > 0)) < 0.01:
+            return False
+        seed, _score, comps = _glyph_components(
+            cv2, np, _cand140, h, w, strict=True)
     if len(comps) >= 4 and float(np.mean(seed > 0)) >= 0.01:
         bottoms = np.array([y + ch for _x, y, _w, ch, _a in comps],
                            dtype=np.float64)
@@ -5515,6 +5823,52 @@ def _outline_residual(cv2, np, roi, zone=None):
         if cluster:
             best = max(best, sum(c[4] for c in cluster['comps']) / (h * w))
     return best
+
+
+def _cover_naturalness(cv2, np, fixed, mask):
+    """Measurable cover naturalness for one sampled covered ROI.
+
+    Returns (ok, tex_ratio, boundary) or None when unmeasurable
+    (mask/ring too small -- excluded from the denominator, never
+    counted as a pass).  Denominator definition (2026-12-24): gate-
+    sampled (1 fps) frames where a subtitle was present and a cover
+    was actually applied; absent frames are counted separately and
+    never dilute this rate.  A sample is natural only when BOTH:
+    - texture: Laplacian energy of the Gaussian-blurred (sigma 1.5)
+      result inside the mask is 0.35-2.2x the surrounding 15px ring.
+      Blurring first makes the detail-blend fine grain unable to
+      fake texture over a flat smudge blob (raw Laplacian read ~0.9
+      on blobs whose blurred ratio was 0.25-0.34).
+    - boundary: mean colour of the inner mask edge vs the outer
+      edge differs by <=3.0 (the pale rectangular seam read 6-15).
+    Readability (glyph/outline residual) is judged separately; a
+    frame must pass residual AND naturalness to count toward the
+    ~95% natural-cover goal.  Calibrated on 19 present frames of
+    Luis's 383.5s video incl. t366/t370 (see FAILURE_REPORT_AUDIT
+    section 10).
+    """
+    if mask is None or fixed is None or mask.shape[:2] != fixed.shape[:2]:
+        return None
+    inside = mask > 0
+    ring = (cv2.dilate(mask, np.ones((15, 15), np.uint8)) > 0) & ~inside
+    if int(inside.sum()) < 50 or int(ring.sum()) < 50:
+        return None
+    gray = cv2.cvtColor(fixed, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    lap = np.abs(cv2.Laplacian(cv2.GaussianBlur(gray, (0, 0), 1.5),
+                               cv2.CV_32F, ksize=3))
+    ring_tex = float(lap[ring].mean())
+    inside_tex = float(lap[inside].mean())
+    if ring_tex < 0.8:  # flat background: ratio is noise, seam decides
+        tex = 1.0 if inside_tex < 2.0 else inside_tex / 0.8
+    else:
+        tex = inside_tex / ring_tex
+    inner_edge = inside & ~(cv2.erode(mask, np.ones((3, 3), np.uint8)) > 0)
+    outer_edge = (cv2.dilate(mask, np.ones((3, 3), np.uint8)) > 0) & ~inside
+    if int(inner_edge.sum()) < 20 or int(outer_edge.sum()) < 20:
+        return None
+    boundary = float(abs(fixed[inner_edge].astype(np.float32).mean(0)
+                         - fixed[outer_edge].astype(np.float32).mean(0)).mean())
+    return (0.35 <= tex <= 2.2 and boundary <= 3.0), tex, boundary
 
 
 def _lama_model_path():
@@ -5773,9 +6127,12 @@ def _detail_blend(cv2, np, roi, fixed, mask):
         _ring = (cv2.dilate(mask, np.ones((15, 15), np.uint8)) > 0) & ~_inside
         _gate = np.clip(dist / 3.0, 0, 1).astype(np.float32)
         if len(_DETAIL_CACHE) > 4: _DETAIL_CACHE.clear()
-        _DETAIL_CACHE[id(mask)] = (mask, dist, _alpha, _inside, _ring, _gate)
+        _DETAIL_CACHE[id(mask)] = (mask, dist, _alpha, _inside, _ring,
+                                   _gate, 1.0 - _alpha,
+                                   int(_inside.sum()), int(_ring.sum()))
         _dc = _DETAIL_CACHE[id(mask)]
-    _, dist, _alpha_c, _inside_c, _ring_c, _gate_c = _dc
+    (_, dist, _alpha_c, _inside_c, _ring_c, _gate_c, _inv_alpha_c,
+     _inside_n, _ring_n) = _dc
     # Alpha must reach 1 within ~1px of the mask edge: the old dist/2
     # ramp blended the original dark outline back in at the boundary
     # and the unsharp below embossed it into a readable ghost
@@ -5784,7 +6141,7 @@ def _detail_blend(cv2, np, roi, fixed, mask):
     alpha = _alpha_c
     sharp = cv2.addWeighted(fixed, 2.0, cv2.GaussianBlur(fixed, (0, 0), 2),
                             -1.0, 0)
-    out = cv2.blendLinear(roi, sharp, 1.0 - alpha, alpha)
+    out = cv2.blendLinear(roi, sharp, _inv_alpha_c, alpha)
     # Smudge reduction (2026-12-23, 17 real frames): the blend alone
     # left interior texture at ~0.39x the surrounding ring, reading as
     # a pale flat smudge on clothing.  A finer unsharp (sigma 1.2)
@@ -5801,7 +6158,7 @@ def _detail_blend(cv2, np, roi, fixed, mask):
     lap = np.abs(cv2.Laplacian(gray, cv2.CV_32F, ksize=3))
     inside = _inside_c
     ring = _ring_c
-    if int(inside.sum()) >= 50 and int(ring.sum()) >= 50:
+    if _inside_n >= 50 and _ring_n >= 50:
         deficit = float(lap[ring].mean() - lap[inside].mean())
         amp = min(2.6, deficit * 0.18)
         if amp >= 0.7:
@@ -5814,15 +6171,27 @@ def _detail_blend(cv2, np, roi, fixed, mask):
 
 
 _BBOX_CACHE = {}
+_SMASK_CACHE = {}
 
 
-def _inpaint_roi(cv2, np, roi, mask):
-    """Half-resolution Telea on the glyph mask, feather-blended back.
+def _inpaint_roi(cv2, np, roi, mask, full=False):
+    """Telea on the glyph mask, feather-blended back.
 
     Works on the mask bounding box (+context margin) instead of the
-    whole padded ROI, and does not dilate again -- the mask builder
-    already swallowed the outline.  The extra 5px dilation plus
-    full-ROI float blending were pure cost and widened the smear.
+    whole padded ROI.  Half-resolution, radius 2, NO extra dilation
+    of the downscaled mask (2026-12-24, 19 present frames of Luis's
+    383.5s video): the old quarter/0.4-res + radius-4-at-small-scale
+    (=10-16px full-res) + 3x3 small-mask dilation was the smudge
+    itself -- blurred texture ratio median 0.34, boundary seam
+    median 2.7/p90 6.4, natural 6/19, at 7.5ms/ROI.  Half-res
+    radius-2 no-dilate: texture 0.66, seam 0.5/1.1, natural 16/19,
+    residual p90 0.0106 (gate 0.012), 4.7ms/ROI -- faster AND more
+    natural.  ``full=True`` is full-resolution radius-2 (natural
+    18/19, texture 0.88, residual p90 0.0092, ~12ms/ROI): the gate
+    escalates smudge/residual-failing segments to it instead of
+    paying full-res on every frame.  Radius 4+ at any scale and
+    small-mask dilation both measurably re-created the flat blob
+    (t370 seam 0.8 -> 6.8 with dilation alone).
     """
     h, w = roi.shape[:2]
     _bc = _BBOX_CACHE.get(id(mask))
@@ -5838,35 +6207,31 @@ def _inpaint_roi(cv2, np, roi, mask):
     y0, y1 = max(0, _bc[3] - my), min(h, _bc[4] + my + 1)
     crop, cmask = roi[y0:y1, x0:x1], mask[y0:y1, x0:x1]
     ch, cw = crop.shape[:2]
-    # Quarter-res Telea measured ~19x cheaper than half-res on the real
-    # 383s video with equal glyph residual/collateral; half-res was the
-    # deadline eater that forced the blur rectangle over the tail.
-    # Dense mask (370s): quarter-res Telea left a readable outline
-    # ghost; half-res removed it with no band.  Sparse masks keep
-    # quarter-res speed.
-    dense = float(np.mean(cmask > 0)) > 0.25
-    # Dense scale 0.4 (was 0.5): paired on 15/175/352/370s fill masks
-    # ~35% cheaper Telea, residual unchanged (0.0116-0.0068 vs 0.0119-0.0060).
-    scale = (0.4 if dense else 0.25) if cw >= 80 else 1.0
+    scale = 1.0 if (full or cw < 80) else 0.5
     if scale < 1.0:
         small = cv2.resize(crop, (max(8, int(cw * scale)), max(4, int(ch * scale))),
                            interpolation=cv2.INTER_AREA)
-        smask = cv2.resize(cmask, (small.shape[1], small.shape[0]),
-                           interpolation=cv2.INTER_NEAREST)
-        smask = cv2.dilate(smask, np.ones((3, 3), np.uint8))
-        fixed = cv2.resize(cv2.inpaint(small, smask, max(2, min(4, round(h / 16))), cv2.INPAINT_TELEA),
+        # Segment mask is static for ~0.5s; its downscaled form is
+        # identical every frame, so resize it once per mask object.
+        _sc = _SMASK_CACHE.get(id(mask))
+        if (_sc is None or _sc[0] is not mask
+                or _sc[1] != (x0, x1, y0, y1, small.shape[1], small.shape[0])):
+            smask = cv2.resize(cmask, (small.shape[1], small.shape[0]),
+                               interpolation=cv2.INTER_NEAREST)
+            if len(_SMASK_CACHE) > 8: _SMASK_CACHE.clear()
+            _SMASK_CACHE[id(mask)] = (
+                mask, (x0, x1, y0, y1, small.shape[1], small.shape[0]),
+                smask)
+        else:
+            smask = _sc[2]
+        fixed = cv2.resize(cv2.inpaint(small, smask, 2, cv2.INPAINT_TELEA),
                            (cw, ch), interpolation=cv2.INTER_LINEAR)
     else:
-        fixed = cv2.inpaint(crop, cmask, max(2, min(9, round(h / 10))), cv2.INPAINT_TELEA)
+        fixed = cv2.inpaint(crop, cmask, 2, cv2.INPAINT_TELEA)
     out = roi.copy()
-    if scale < 1.0:
-        # Downscaled Telea: feather-inside + detail restore instead of
-        # the hard binary edge that read as a rectangular streak.
-        out[y0:y1, x0:x1] = _detail_blend(cv2, np, crop, fixed, cmask)
-    else:
-        # Full-res Telea is already sharp; binary composite (alpha
-        # feathering let the dark outline ghost through at 370s).
-        out[y0:y1, x0:x1] = _composite_mask(cv2, np, crop, fixed, cmask, dilate=3)
+    # Feather-inside + detail restore at every scale: the hard binary
+    # composite (old full-res path, dilate=3) drew its own seam.
+    out[y0:y1, x0:x1] = _detail_blend(cv2, np, crop, fixed, cmask)
     return out
 
 
@@ -5944,13 +6309,19 @@ def _fragment_cleanup(cv2, np, roi, zone=None):
         work, work_zone = roi[oy:y1, ox:x1], zone[oy:y1, ox:x1]
     gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
     seed = cv2.inRange(gray, 200, 255)
+    if cv2.countNonZero(seed) <= 20:
+        # Kept-fragment mask is a subset of the seed and the zone
+        # restriction only shrinks it, so the <=20 exit below is
+        # already decided; skip the labelling pass (~35% of calls).
+        return roi
     count, labels, stats, _cent = cv2.connectedComponentsWithStats(seed, 8)
     keep = np.zeros(count, bool)
     if count > 1:
         s = stats[1:]
         keep[1:] = (s[:, cv2.CC_STAT_AREA] <= 80) & \
             (s[:, cv2.CC_STAT_WIDTH] <= 24) & (s[:, cv2.CC_STAT_HEIGHT] <= 16)
-    mask = np.where(keep[labels], 255, 0).astype(np.uint8)
+    _lut = np.zeros(count, np.uint8); _lut[keep] = 255
+    mask = _lut[labels]
     if work_zone is not None:
         # Tuple zone arrives pre-dilated; raw mask zone dilates here.
         allowed = work_zone if isinstance(zone, tuple) else \
@@ -6228,7 +6599,9 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                                            'blurred': 0, 'lama': 0,
                                            'telea_glyph': 0, 'telea_fill': 0,
                                            'mask_coverage_total': 0.0,
-                                           'mask_count': 0})
+                                           'mask_count': 0,
+                                           'natural_checked': 0,
+                                           'natural_failed': 0})
     plates = state.get('lama_plates') or {}
     boxes = sorted(boxes, key=lambda b: bool(
         _ocr_box_metadata(b).get('synthetic')))
@@ -6251,6 +6624,11 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             # only the first second) is the reported failure.
             frame[y0:y1, x0:x1] = _blur_roi(cv2, np, roi, None)
             quality['blurred'] += 1
+            if gate:  # exact-box blur is unnatural by construction
+                quality['natural_checked'] = int(
+                    quality.get('natural_checked') or 0) + 1
+                quality['natural_failed'] = int(
+                    quality.get('natural_failed') or 0) + 1
             used += 1
             continue
         # Segment key first: presence gate needs it before plates.
@@ -6309,7 +6687,8 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             # escalated strategy and reuse state into the new segment.
             seg['_refresh'] = True
             _carry = {k: seg.get(k) for k in
-                      ('strategy', 'last_fixed', 'last_ref', 'last_t')}
+                      ('strategy', 'last_fixed', 'last_ref', 'last_t',
+                       'full_telea')}
             seg = None
         else:
             _carry = {}
@@ -6442,6 +6821,14 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             if after > 0.012 and after > 0.25 * max(before, 1e-9):
                 quality['failed'] += 1
                 fixed = None
+            else:
+                _nat = _cover_naturalness(cv2, np, fixed, frag_zone)
+                if _nat is not None:
+                    quality['natural_checked'] = int(
+                        quality.get('natural_checked') or 0) + 1
+                    if not _nat[0]:
+                        quality['natural_failed'] = int(
+                            quality.get('natural_failed') or 0) + 1
         if fixed is None:
             # Mask/strategy per tracked interval + 1s bucket: merged
             # boxes span successive lines/scenes, and reusing an old
@@ -6501,6 +6888,8 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                 for _k in ('last_fixed', 'last_ref', 'last_t'):
                     if _carry.get(_k) is not None:
                         seg[_k] = _carry[_k]
+                if _carry.get('full_telea'):
+                    seg['full_telea'] = True
                 segments[key] = seg
                 if len(segments) > 48:  # prune stale masks/copies (RAM)
                     for _old in list(segments)[:-32]:
@@ -6536,11 +6925,11 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     quality['telea_fill' if seg['strategy'] == 'fill'
                             else 'telea_glyph'] += 1
                 else:
-                    fixed = (_edge_fill_roi(cv2, np, roi, seg['mask']) if seg['strategy'] == 'edge' else _inpaint_roi_ns(cv2, np, roi, seg['mask']) if seg['strategy'] == 'ns' else _inpaint_roi(cv2, np, roi, seg['mask']))
+                    fixed = (_edge_fill_roi(cv2, np, roi, seg['mask']) if seg['strategy'] == 'edge' else _inpaint_roi_ns(cv2, np, roi, seg['mask']) if seg['strategy'] == 'ns' else _inpaint_roi(cv2, np, roi, seg['mask'], full=bool(seg.get('full_telea'))))
                     quality['telea_fill' if seg['strategy'] == 'fill'
                             else 'telea_glyph'] += 1
             else:
-                fixed = (_edge_fill_roi(cv2, np, roi, seg['mask']) if seg['strategy'] == 'edge' else _inpaint_roi_ns(cv2, np, roi, seg['mask']) if seg['strategy'] == 'ns' else _inpaint_roi(cv2, np, roi, seg['mask']))
+                fixed = (_edge_fill_roi(cv2, np, roi, seg['mask']) if seg['strategy'] == 'edge' else _inpaint_roi_ns(cv2, np, roi, seg['mask']) if seg['strategy'] == 'ns' else _inpaint_roi(cv2, np, roi, seg['mask'], full=bool(seg.get('full_telea'))))
                 quality['telea_fill' if seg['strategy'] == 'fill'
                         else 'telea_glyph'] += 1
             if gate:
@@ -6566,7 +6955,18 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                         if fill is None:
                             break
                         seg['mask'], seg['strategy'] = fill, 'fill'
-                        cand = _inpaint_roi(cv2, np, roi, fill)
+                        cand = _inpaint_roi(cv2, np, roi, fill,
+                                            full=bool(seg.get('full_telea')))
+                        quality['telea_fill'] += 1
+                    elif seg['strategy'] == 'fill' and not seg.get('full_telea'):
+                        # Full-res radius-2 before wider dilation:
+                        # sharper reconstruction removes the outline
+                        # ghost the half-res pass left (t370 residual
+                        # 0.017 -> 0.010, seam 0.8 -> 0.1) without
+                        # widening the smudge.  Wider fill is next.
+                        cand = _inpaint_roi(cv2, np, roi, seg['mask'],
+                                            full=True)
+                        seg['_try_full'] = True
                         quality['telea_fill'] += 1
                     elif seg['strategy'] == 'fill':
                         # Wider fill dilation for edge fragments the
@@ -6577,7 +6977,8 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                         wide = cv2.dilate(
                             seg['mask'], np.ones((9, 25), np.uint8))
                         seg['mask'] = wide
-                        cand = _inpaint_roi(cv2, np, roi, wide)
+                        cand = _inpaint_roi(cv2, np, roi, wide,
+                                            full=bool(seg.get('full_telea')))
                         quality['telea_fill'] += 1
                     else:
                         break
@@ -6585,8 +6986,54 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     _gz = _band_zone(np, seg.get('mask'))
                     cand_after = max(_glyph_residual(cv2, np, cand, zone=_gz),
                                      _outline_residual(cv2, np, cand, zone=_gz))
-                    if cand_after < after:
+                    _cand_nat = _cover_naturalness(cv2, np, cand,
+                                                   seg.get('mask'))
+                    if cand_after < after or (
+                            _cand_nat is not None and _cand_nat[0]
+                            and cand_after <= max(after, 0.012) + 0.002):
                         fixed, after = cand, cand_after
+                        if seg.pop('_try_full', False):
+                            seg['full_telea'] = True
+                    else:
+                        seg.pop('_try_full', None)
+                # Naturalness escalation: readable-clean but smudgy
+                # (flat texture / seam) segments -- including sweep-
+                # only lines LaMa plates never cover (t366 class) --
+                # redo at full-res radius-2 and keep that strategy
+                # for the segment.  Accept only if naturalness
+                # passes without giving readability back.
+                _nat = _cover_naturalness(cv2, np, fixed, seg.get('mask'))
+                if (_nat is not None and not _nat[0]
+                        and seg['strategy'] in ('glyph', 'fill')
+                        and not seg.get('full_telea')):
+                    cand = _fragment_cleanup(
+                        cv2, np,
+                        _inpaint_roi(cv2, np, roi, seg['mask'], full=True),
+                        _frag_zone(cv2, np, seg))
+                    _gz = _band_zone(np, seg.get('mask'))
+                    cand_after = max(_glyph_residual(cv2, np, cand, zone=_gz),
+                                     _outline_residual(cv2, np, cand, zone=_gz))
+                    _cand_nat = _cover_naturalness(cv2, np, cand,
+                                                   seg.get('mask'))
+                    if (_cand_nat is not None and _cand_nat[0]
+                            and cand_after <= max(after, 0.012) + 0.002):
+                        fixed, after, _nat = cand, cand_after, _cand_nat
+                        seg['full_telea'] = True
+                        quality['telea_fill' if seg['strategy'] == 'fill'
+                                else 'telea_glyph'] += 1
+                if _nat is not None:
+                    quality['natural_checked'] = int(
+                        quality.get('natural_checked') or 0) + 1
+                    if not _nat[0]:
+                        quality['natural_failed'] = int(
+                            quality.get('natural_failed') or 0) + 1
+                elif seg['strategy'] == 'band':
+                    # Blur band shipped: unnatural by construction,
+                    # counted even though it has no glyph mask.
+                    quality['natural_checked'] = int(
+                        quality.get('natural_checked') or 0) + 1
+                    quality['natural_failed'] = int(
+                        quality.get('natural_failed') or 0) + 1
                 if after > 0.012 and after > 0.25 * max(before, 1e-9):
                     quality['failed'] += 1
             if t is not None and seg.get('mask') is not None \
@@ -6646,7 +7093,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v38-batch2s-fullhash'}
+               'version': 'segment-plate-v39-natural-telea-r2'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -6754,6 +7201,7 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
         cwd=job_dir, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL,
         **hidden_subprocess_kwargs())
     frame_bytes = w * h * 3
+    _active_index = [(b, _box_intervals(b)) for b in boxes]
     total_frames = max(1, int(dur * fps))
     state = {'lama_plates': {} if force_blur_from_start else plates,
              'cheap_deadline': force_blur_from_start}
@@ -6811,7 +7259,10 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
                     log(f'Che text tự nhiên chạm hạn chót tại {partial_until:.0f} giây; '
                         'phần còn lại chuyển sang inpaint glyph-mask tái dùng khung (không bỏ che, không vệt mờ chữ nhật).')
             t = done / fps
-            active = _active_ocr_boxes(boxes, t, tolerance=0.25)
+            # Boxes are static for the whole pass; re-coalescing every
+            # box's intervals per frame was ~0.1ms/frame of pure waste.
+            active = [b for b, _iv in _active_index
+                      if any(a - 0.25 <= t <= z + 0.25 for a, z in _iv)]
             if len(active) > 1:
                 active = _dedupe_active_boxes(active)
             state['cheap_deadline'] = force_blur_from_start or partial_until is not None
@@ -6926,6 +7377,9 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
             f'{checked - failed}/{checked} khung mẫu đạt, '
             f'{int(quality.get("absent_checked") or 0)} khung mẫu vắng chữ '
             f'đã xác nhận toàn độ phân giải, '
+            f'tự nhiên {int(quality.get("natural_checked") or 0) - int(quality.get("natural_failed") or 0)}/'
+            f'{int(quality.get("natural_checked") or 0)} khung mẫu có chữ '
+            f'(kết cấu+viền, không tính khung vắng chữ), '
             f'{time.monotonic() - started:.1f} giây); không dùng dải mờ.')
     return out_name
 
@@ -7021,6 +7475,24 @@ def _inpaint_unit_check():
         cv2.cvtColor(a, cv2.COLOR_BGR2GRAY).astype(np.float32),
         cv2.CV_32F, ksize=3))[_m > 0].mean())
     assert _lap(_blended) > _lap(_flat)
+    # Naturalness denominator guard: a flat smudge blob inside the
+    # mask must FAIL _cover_naturalness even though no glyph survives
+    # (readability-only gate shipped exactly this), while the
+    # textured reconstruction passes; unmeasurable masks return None
+    # (excluded from denominator, never a free pass).
+    _yy, _xx = np.mgrid[0:60, 0:400]
+    _pat = np.stack([100 + 40 * np.sin(_xx / 6.0) + _yy,
+                     110 + 35 * np.cos(_xx / 8.0),
+                     90 + 30 * np.sin((_xx + _yy) / 7.0)], -1)
+    _pat = np.clip(_pat, 0, 255).astype(np.uint8)
+    _blob = _pat.copy(); _blob[_m > 0] = (110, 110, 110)
+    _nat_flat = _cover_naturalness(cv2, np, _blob, _m)
+    assert _nat_flat is not None and not _nat_flat[0], _nat_flat
+    _nat_tex = _cover_naturalness(cv2, np, _pat, _m)
+    assert _nat_tex is not None and _nat_tex[0], _nat_tex
+    assert _cover_naturalness(cv2, np, _tex,
+                              np.zeros((60, 400), np.uint8)) is None
+    assert _cover_naturalness(cv2, np, _tex, None) is None
     # LaMa contract constants (download-on-demand, verified, local only).
     assert LAMA_MODEL_BYTES == 208044816 and len(LAMA_MODEL_SHA256) == 64
     assert _ocr_max_boxes(75) >= 64 and _ocr_max_boxes(300) >= 128
@@ -8474,6 +8946,143 @@ def validate_output_media(path, expected_duration=0, require_audio=False,
     return report
 
 
+def _hex_rgb(value, default=(255, 255, 255)):
+    m = re.fullmatch(r'#([0-9A-Fa-f]{6})', str(value or ''))
+    if not m:
+        return default
+    h = m.group(1)
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def validate_burned_subtitles(path, segs, options=None):
+    """Pixel-proof that subtitles were actually burned into the output.
+
+    SRT validation + output-media validation together still completed a
+    video with no subtitle pixels at all (filter regression, dropped
+    stage, stale tmp): each gate checked a different artifact and
+    neither looked at the picture. Sample up to 5 cue midpoints, look
+    in the subtitle band for primary-colour glyph pixels adjacent to
+    outline/box-colour pixels (the configured style), and fail closed
+    when most sampled cues show no such evidence. A busy scene can
+    false-pass a single frame, so the verdict is majority-of-samples;
+    total subtitle loss -- the fake-COMPLETED class -- fails.
+    """
+    path = Path(path)
+    cues = [s for s in (segs or [])
+            if re.search(r'[^\W_]', str(s.get('text') or ''), re.UNICODE)
+            and float(s.get('end', 0)) > float(s.get('start', 0))]
+    if not cues:
+        raise QualityGateError(
+            'Phụ đề đã bật nhưng không có câu nào để chứng minh đã burn '
+            'vào video; không đánh dấu hoàn thành.')
+    if not path.is_file() or path.stat().st_size < 1024:
+        raise QualityGateError('Video xuất ra thiếu/trống; không hoàn thành.')
+    o = normalize_render_options(options)
+    info = probe_media(path)
+    dur = float(info.get('duration') or 0)
+    if not info.get('width') or not dur:
+        raise QualityGateError(
+            'Không đọc được video xuất để kiểm tra phụ đề đã burn.')
+    # Evenly spaced sample of at most 5 cues (first/middle/last kept).
+    if len(cues) <= 5:
+        sample = list(cues)
+    else:
+        idx = sorted({round(k * (len(cues) - 1) / 4) for k in range(5)})
+        sample = [cues[i] for i in idx]
+    primary = _hex_rgb(o['sub_color'])
+    outline = _hex_rgb(o['sub_outline_color'], (0, 0, 0))
+    # BorderStyle=3 box / shadow provide the dark adjacency when the
+    # outline width itself is zero.
+    has_adjacency = bool(o['sub_outline'] > 0 or o['sub_box']
+                         or o.get('sub_shadow', 0) > 0)
+    if o['sub_box']:
+        outline = (0, 0, 0)
+    width = 480
+    passed = 0
+    evidence = []
+    for cue in sample:
+        t = (float(cue['start']) + float(cue['end'])) / 2.0
+        t = max(0.05, min(t, max(0.05, dur - 0.05)))
+        try:
+            proc = subprocess.run(
+                ['ffmpeg', '-v', 'error', '-ss', f'{t:.3f}', '-i', str(path),
+                 '-frames:v', '1', '-vf', f'scale={width}:-2',
+                 '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'],
+                capture_output=True, timeout=30,
+                **hidden_subprocess_kwargs())
+            raw = proc.stdout
+            if proc.returncode != 0 or len(raw) < width * 3 * 16:
+                raise RuntimeError('ffmpeg frame extract failed')
+        except Exception as exc:
+            raise QualityGateError(
+                f'Không trích được khung hình để kiểm tra phụ đề đã '
+                f'burn tại {t:.1f}s: {exc}')
+        height = len(raw) // (width * 3)
+        raw = raw[:height * width * 3]
+        band_h = max(8, int(height * 0.40))
+        if o['sub_position'] == 'top':
+            band = raw[:band_h * width * 3]
+        else:
+            band = raw[(height - band_h) * width * 3:]
+        rows = band_h
+        try:
+            import numpy as np
+            img = np.frombuffer(band, dtype=np.uint8).reshape(rows, width, 3)
+            img = img.astype(np.int16)
+            def _mask(rgb):
+                return (np.abs(img - np.array(rgb, dtype=np.int16))
+                        .max(axis=2) <= 60)
+            prim = _mask(primary)
+            prim_frac = float(prim.mean())
+            if has_adjacency and primary != outline:
+                outl = _mask(outline)
+                # Dilate outline by <=3px (8 shifts, radius 1 and 3):
+                # glyph cores sit within outline width of outline pixels.
+                dil = outl.copy()
+                for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0),
+                               (0, 3), (0, -3), (3, 0), (-3, 0),
+                               (2, 2), (2, -2), (-2, 2), (-2, -2)):
+                    dil |= np.roll(np.roll(outl, dy, axis=0), dx, axis=1)
+                prox_frac = float((prim & dil).mean())
+                outl_frac = float(outl.mean())
+                ok = (prim_frac >= 0.0008 and outl_frac >= 0.0008
+                      and prox_frac >= 0.0005)
+                evidence.append(round(prox_frac, 5))
+            else:
+                ok = 0.0015 <= prim_frac <= 0.40
+                evidence.append(round(prim_frac, 5))
+        except ImportError:
+            # Pre-dependency fallback: same colour evidence, no dilation.
+            prim_hits = outl_hits = 0
+            total = rows * width
+            for i in range(0, len(band), 3):
+                r, g, b = band[i], band[i + 1], band[i + 2]
+                if max(abs(r - primary[0]), abs(g - primary[1]),
+                       abs(b - primary[2])) <= 60:
+                    prim_hits += 1
+                if max(abs(r - outline[0]), abs(g - outline[1]),
+                       abs(b - outline[2])) <= 60:
+                    outl_hits += 1
+            prim_frac = prim_hits / max(1, total)
+            outl_frac = outl_hits / max(1, total)
+            ok = (prim_frac >= 0.0008 and outl_frac >= 0.0008
+                  if has_adjacency and primary != outline
+                  else 0.0015 <= prim_frac <= 0.40)
+            evidence.append(round(prim_frac, 5))
+        passed += 1 if ok else 0
+    # Majority of sampled cues must show glyph evidence; 1-2 cue videos
+    # need at least one (a single cue over a same-colour scene is the
+    # known false-fail risk, total loss still fails at 0).
+    needed = 1 if len(sample) <= 2 else (len(sample) // 2 + 1)
+    if passed < needed:
+        raise QualityGateError(
+            f'Phụ đề đã bật nhưng không thấy chữ phụ đề trong video xuất '
+            f'({passed}/{len(sample)} khung mẫu có bằng chứng pixel); '
+            'không đánh dấu hoàn thành video thiếu phụ đề. Thử lại; '
+            'nếu vẫn lỗi, đổi màu/viền phụ đề tương phản hơn.')
+    return {'sampled': len(sample), 'passed': passed, 'evidence': evidence}
+
+
 def validate_music_file(path):
     """Background music was requested: the file must actually be audible.
 
@@ -8748,7 +9357,7 @@ def run_unit_checks():
     # Cover contract regression: OCR cover is inpaint-plate or FAIL.
     # With boxes found but inpaint unavailable, render must raise the
     # quality gate (never export uncovered, never OCR blur band).
-    _saved={k:globals()[k] for k in ('_render_once','choose_video_encoder','ocr_segments_cached','inpaint_ocr_source')}
+    _saved={k:globals()[k] for k in ('_render_once','choose_video_encoder','ocr_segments_cached','inpaint_ocr_source','validate_burned_subtitles')}
     _attempts=[]
     def _fake_render_once(*args,**kwargs):
         oo=args[5] if len(args)>5 else kwargs.get('options') or {}
@@ -8759,6 +9368,7 @@ def run_unit_checks():
         globals()['choose_video_encoder']=lambda options=None:'h264_nvenc'
         globals()['ocr_segments_cached']=lambda *a,**k:[(0,4,.2,.82,.6,.05)]
         globals()['inpaint_ocr_source']=lambda *a,**k:None
+        globals()['validate_burned_subtitles']=lambda *a,**k:{'sampled':1,'passed':1,'evidence':[0.01]}
         try:
             render('/tmp','in.mp4','voice.wav','sub.srt','out.mp4',{'cover_mode':'ocr_bbox'})
             raise AssertionError('uncovered OCR export must fail the gate')
@@ -8771,6 +9381,7 @@ def run_unit_checks():
         import tempfile as _tf, os as _os
         with _tf.TemporaryDirectory() as _td:
             open(_os.path.join(_td,'cleaned.mp4'),'wb').write(b'x')
+            open(_os.path.join(_td,'sub.srt'),'w').write('1\n00:00:00,000 --> 00:00:01,000\nXin chào\n')
             assert render(_td,'in.mp4','voice.wav','sub.srt','out.mp4',{'cover_mode':'ocr_bbox'})=='ok'
         assert _attempts[0][0]=='inpaint' and all(a[1]=='none' for a in _attempts),_attempts
     finally:
@@ -8971,7 +9582,7 @@ def _ffmpeg_progress_position(stats,best_frame=-1,best_sec=-1.0):
             sec=max(sec,int(raw)/1e6)
     return frame,sec
 
-def _run_ffmpeg_progress(cmd, cwd, dur, progress=None, log=None, encoder='ffmpeg', stall_timeout=RENDER_STALL_TIMEOUT):
+def _run_ffmpeg_progress(cmd, cwd, dur, progress=None, log=None, encoder='ffmpeg', stall_timeout=RENDER_STALL_TIMEOUT, checkpoint=None):
     """Chạy FFmpeg với watchdog theo frame/out_time thật.
 
     Heartbeat vẫn gọi progress cùng mốc để UI bỏ ETA cũ khi đứng; log chỉ ghi
@@ -8996,13 +9607,13 @@ def _run_ffmpeg_progress(cmd, cwd, dur, progress=None, log=None, encoder='ffmpeg
     stats={}; started=time.monotonic(); last_advance=started; last_log=started
     best_frame=-1; best_sec=-1.0; last_reported=-1.0; last_heartbeat=started; logged_advance=False
     try:
-        return _ffmpeg_progress_loop(proc, lines, errors, stats, dur, progress, log, encoder, stall_timeout, started)
+        return _ffmpeg_progress_loop(proc, lines, errors, stats, dur, progress, log, encoder, stall_timeout, started, checkpoint=checkpoint)
     except BaseException:
         _terminate_process(proc)  # cancel/pause must not orphan FFmpeg
         raise
 
 
-def _ffmpeg_progress_loop(proc, lines, errors, stats, dur, progress, log, encoder, stall_timeout, started):
+def _ffmpeg_progress_loop(proc, lines, errors, stats, dur, progress, log, encoder, stall_timeout, started, checkpoint=None):
     import queue
     last_advance=started; last_log=started
     best_frame=-1; best_sec=-1.0; last_reported=-1.0; last_heartbeat=started; logged_advance=False
@@ -9012,6 +9623,11 @@ def _ffmpeg_progress_loop(proc, lines, errors, stats, dur, progress, log, encode
         except queue.Empty:
             line=''
         now=time.monotonic()
+        if checkpoint:
+            # Pause/cancel every loop turn (0.25s), not only when FFmpeg
+            # emits progress or the 5s heartbeat fires: a stalled encode
+            # previously ignored cancel until the stall watchdog.
+            checkpoint()
         if line is None:
             break
         if line and '=' in line:
@@ -9086,7 +9702,7 @@ def _watchdog_unit_check():
                                 "subtitles=secret.srt:force_style='FontName=Arial'",'out.mp4'])
     assert 'private-name' not in safe and 'secret.srt' not in safe and '<output>' in safe
 
-def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=None, progress=None, log=None, encoder=None):
+def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=None, progress=None, log=None, encoder=None, checkpoint=None):
     """Chạy ffmpeg trong thư mục job; options=None giữ nguyên hành vi cũ.
 
     Nhạc nền (music_enabled + music_file trong thư mục job): lặp tới hết video,
@@ -9207,11 +9823,11 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
                 f"trên khung xuất {out_size[0]}x{out_size[1]}, font {o['sub_font']}, đậm {o['sub_weight']}.")
         log('Lệnh FFmpeg (đã ẩn tên file): ' + _sanitized_ffmpeg_cmd(cmd))
     cmd[1:1]=['-progress','pipe:1','-nostats']
-    _run_ffmpeg_progress(cmd, job_dir, source_dur, progress=progress, log=log, encoder=encoder)
+    _run_ffmpeg_progress(cmd, job_dir, source_dur, progress=progress, log=log, encoder=encoder, checkpoint=checkpoint)
 
 
 
-def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, progress=None, log=None):
+def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, progress=None, log=None, checkpoint=None):
     """Export: exact subtitle-zone inpaint plate, or no cover -- never a band.
 
     OCR cover has exactly one path: the inpainted cleaned source.  The old
@@ -9271,8 +9887,32 @@ def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, pro
             oo = dict(o); oo['cover_mode'] = cover_mode; oo['_cover_stage'] = stage
             if ocr_segs is not None: oo['_ocr_segments'] = ocr_segs
             try:
-                return _render_once(job_dir, stage_source, wav_name, srt_name, out_name,
-                                    oo, progress, log=log, encoder=encoder)
+                if checkpoint:
+                    checkpoint()
+                result = _render_once(job_dir, stage_source, wav_name, srt_name, out_name,
+                                    oo, progress, log=log, encoder=encoder,
+                                    checkpoint=checkpoint)
+                if srt_name:
+                    # Pixel proof before this stage may succeed: an SRT
+                    # gate + output gate never looked at the picture, so
+                    # a render that dropped the subtitles filter still
+                    # completed. Gate failure is not an encoder failure.
+                    try:
+                        _cues = _parse_srt_strict(
+                            (Path(job_dir) / srt_name).read_text('utf-8'))
+                    except Exception as exc:
+                        raise QualityGateError(
+                            f'Không đọc được phụ đề để chứng minh đã burn: '
+                            f'{exc}') from exc
+                    _proof = validate_burned_subtitles(
+                        Path(job_dir) / out_name, _cues, oo)
+                    if log:
+                        log(f"Kiểm tra phụ đề đã burn đạt: "
+                            f"{_proof['passed']}/{_proof['sampled']} khung mẫu "
+                            'có chữ phụ đề.')
+                if checkpoint:
+                    checkpoint()
+                return result
             except RenderStalledError as e:
                 last = e; stalled.add(encoder)
                 frame0 = getattr(e, 'frame', -1) <= 1

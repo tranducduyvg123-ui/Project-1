@@ -484,7 +484,7 @@ def check_voice_ocr_aspect_subtitle_regressions():
     assert P.INPAINT_MAX_MASK_COVERAGE <= 0.62
     pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
     for needle in ('inpaint_ocr_source', '_text_glyph_mask', 'INPAINT_TELEA',
-                   'segment-plate-v38-batch2s-fullhash', "('inpaint', 'none', cleaned)"):
+                   'segment-plate-v39-natural-telea-r2', "('inpaint', 'none', cleaned)"):
         assert needle in pipe_src, needle
     assert 'opencv-python-headless' in (ROOT / 'requirements.txt').read_text(encoding='utf-8')
     # Speed: detector-only OCR (no cls/rec), parallel engines, learned
@@ -741,7 +741,7 @@ def check_performance_pipeline_regressions():
     def slow_generate(system, payload, max_tokens=4096, **_kw):
         time.sleep(0.20)
         batch = json.loads(payload)['lines']
-        return json.dumps([{'i': x['i'], 't': 'dịch ' + x['t']} for x in batch],
+        return json.dumps([{'i': x['i'], 't': 'propoziția ' + x['t'].split()[-1]} for x in batch],
                           ensure_ascii=False)
     try:
         P.provider_generate = slow_generate
@@ -750,7 +750,7 @@ def check_performance_pipeline_regressions():
         elapsed = time.monotonic() - started
     finally:
         P.provider_generate = old_generate
-    assert [x['text'] for x in translated] == [f'dịch câu {i}' for i in range(60)]
+    assert [x['text'] for x in translated] == [f'propoziția {i}' for i in range(60)]
     # 6 batches x 0.20s on 3 workers = 2 waves (~0.4s); serial = 1.2s.
     assert elapsed < 0.75, f'parallel translation regressed: {elapsed:.2f}s'
 
@@ -771,7 +771,21 @@ def check_performance_pipeline_regressions():
             return voice
         try:
             P.duration = lambda _p: 24.0
-            P.decode = lambda _p, tempo=1.0: np.full(P.SR // 2, 0.2, dtype=np.float32)  # audible mock voice (gate rejects silence)
+            def _mock_decode(_p, tempo=1.0):
+                # Speech-like mock voice: varying f0/envelope per clip.
+                # A constant/tone mock is now rejected by the TTS
+                # speech-likeness gate, and identical audio for
+                # different lines by the duplicate-clip gate.
+                import hashlib as _hl
+                seed = int(_hl.sha256(str(_p).encode()).hexdigest()[:6], 16)
+                tt = np.arange(P.SR // 2) / P.SR
+                f0 = 100 + seed % 60 + 30 * np.sin(2 * np.pi * 1.7 * tt)
+                ph = np.cumsum(f0) / P.SR + (seed % 628) / 100.0
+                sig = sum((0.25 / h) * np.sin(2 * np.pi * h * ph + h * seed % 7)
+                          for h in range(1, 12))
+                sig = sig * (0.3 + 0.7 * np.abs(np.sin(2 * np.pi * 2.2 * tt)))
+                return sig.astype(np.float32)
+            P.decode = _mock_decode
             P.synth = slow_synth
             with tempfile.TemporaryDirectory() as td, _Env(VDT_TTS_CACHE=str(pathlib.Path(td) / 'tts')):
                 dub_segs = [{'start': i * 2.0, 'end': i * 2.0 + 1.5,
@@ -858,6 +872,7 @@ def check_performance_pipeline_regressions():
     budgets = jobs._stage_budgets(300)
     assert budgets['total'] == 300
     assert budgets['transcribe'] + budgets['translate'] + budgets['dub'] + budgets['render'] <= 280
+    assert budgets['ocr_background'] <= 240, budgets
     assert jobs._stage_budgets(60)['total'] == 300
     jobs_src = (ROOT / 'jobs.py').read_text(encoding='utf-8')
     for needle in ('Thời gian {labels.get(name,name)}', 'Tổng thời gian xử lý',
@@ -1014,7 +1029,7 @@ def check_segment_sync_regressions():
     src = (ROOT / 'pipeline.py').read_text('utf-8')
     for needle in ('word_timestamps=True', 'context_before', 'max_chars',
                    'Hard no-overlap guard', 'Bit-reversal',
-                   'residual quality gate runs only on sampled frames', 'segment-plate-v38-batch2s-fullhash',
+                   'residual quality gate runs only on sampled frames', 'segment-plate-v39-natural-telea-r2',
                    'Judge the frame that actually ships', '_frag_zone'):
         assert needle in src, needle
     assert 'state.clear()' not in src
@@ -1156,7 +1171,7 @@ def check_core_reset_acceptance():
     assert "('detailed', 'ocr_bbox'" not in pipe_src
     assert "('simple', 'ocr_bbox'" not in pipe_src
     assert "tag='ocrsimple'" not in pipe_src and "tag='ocr', use_enable" not in pipe_src
-    assert 'segment-plate-v38-batch2s-fullhash' in pipe_src and 'partial_until' in pipe_src
+    assert 'segment-plate-v39-natural-telea-r2' in pipe_src and 'partial_until' in pipe_src
     # Defaults agree: OCR inpaint everywhere, reset preset included.
     assert "'cover_mode': 'ocr_bbox'" in pipe_src
     assert "= 'ocr_bbox'" in main_src
@@ -1285,7 +1300,9 @@ def check_local_ocr_optimization_spec():
         [([[0, 0], [10, 0], [10, 10]], '', .91)], 960, 720) == []
     # Backend policy is deterministic and mask validation is strict.
     assert P._inpaint_backend_policy(.05, (50, 600)) == 'telea_glyph'
-    assert P._inpaint_backend_policy(.6, (50, 600)) == 'telea_fill'  # dense-mask threshold raised: 370s glyph mask 0.48 must not fill-band
+    assert P._inpaint_backend_policy(.6, (50, 600)) == 'telea_fill'
+    assert P._inpaint_backend_policy(.48, (50, 600)) == 'telea_fill'  # 370s: fill+r2 Telea, glyph mask left white core blobs
+    assert P._inpaint_backend_policy(.19, (50, 600)) == 'telea_glyph'  # sparse line: glyph/fill tie, less collateral
     assert P._inpaint_backend_policy(.5, (50, 600), True) == 'lama_plate'
     # Sweep box must never swallow real lines in containment dedupe:
     # that starved LaMa plates (lama=0) and left glyphs on real renders.
@@ -1511,7 +1528,7 @@ def check_translation_fidelity_regressions():
     # Unresolved fidelity errors are never cached as a good translation,
     # and the cache key moved so pre-fidelity translations are not reused.
     jobs_src = (ROOT / 'jobs.py').read_text('utf-8')
-    assert 'fidelity-glossary-v8' in jobs_src
+    assert 'fidelity-glossary-v9-langid' in jobs_src
     assert '_translation_issues(_a, _b.get' in jobs_src
     assert 'không lưu cache dịch' in jobs_src
 
@@ -1654,6 +1671,13 @@ def check_release_gate_f1_regressions():
     assert '_lama_inpaint_rois' in src and 'start + 2.0' in src
     assert "len(_tr_cached['segs']) == len(segs)" in jobs
     assert 'failed >= 1 and failed > 0.15 * checked' in src
+    # Adversarial follow-up: wrong-language translation, tone-as-voice,
+    # unburned subtitles and cancel-at-done must stay fail-closed.
+    for needle in ('wrong_language', '_wrong_language_aggregate',
+                   '_tts_speech_likeness_problem',
+                   'validate_burned_subtitles', 'checkpoint=checkpoint'):
+        assert needle in src, f'adversarial guard lost: {needle}'
+    assert 'try_complete' in jobs and 'wrong_language' in jobs
 
 
 CHECKS = (
@@ -1729,7 +1753,7 @@ def _cover95_guards():
     import pathlib as _pl
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
-        assert 'segment-plate-v38-batch2s-fullhash' in pipe and 'partial_until' in pipe
+        assert 'segment-plate-v39-natural-telea-r2' in pipe and 'partial_until' in pipe
         assert "('detailed', 'ocr_bbox'" not in pipe
         assert "('simple', 'ocr_bbox'" not in pipe
 _cover95_guards()

@@ -271,3 +271,125 @@ translation language-ID, burned-subtitle pixel proof, deadlines/
 pause/cancel hardening, and all Acer Nitro evidence (NVENC, real
 API/TTS, UI, batch, Luis confirmation) remain open. Do not send a
 non-final build to Luis.
+
+## 10. Adversarial fake-COMPLETED follow-up (2026-12-24, not final)
+
+Reproduced before fixing (script evidence): Vietnamese/English returned
+for a Romanian job passed `_translation_issues` with no hard issue; a
+pure 440Hz tone validated as a TTS clip for two different lines; an
+output with no burned subtitles passed SRT + output-media gates (no
+pixel proof existed); a cancel landing after the final checkpoint was
+overwritten by `status='done'`.
+
+Fixed in this round:
+- Translation language-ID: `_wrong_language` (positive-evidence only --
+  script dominance for ja/ko/th, non-Latin share for Latin targets,
+  stopword+diacritic-signature scoring for vi/en/es/pt/de/fr/id/ro;
+  short lines and ASCII Romanian never flag) is a hard
+  `wrong_language` issue in `_translation_issues`, threaded through
+  `_translation_issue_score(target_code)`, merge/partial-cache/rescue
+  (rescue no longer accepts any non-CJK text), the translate gate and
+  the jobs cached-translation gate (plus duplicate-output counting
+  there). `_wrong_language_aggregate` catches systematic wrong
+  language across short lines. Partial/translation cache keys bumped
+  (`langid-v1`, `fidelity-glossary-v9-langid`).
+- TTS content proof (speech-likeness tier): `_tts_speech_likeness_problem`
+  rejects DC/constant, white-noise hiss (median ZCR >0.40), flat
+  envelope+centroid tones/noise and single-frequency chirps
+  (extreme-only thresholds, >=0.8s) inside `_validate_tts_clip` with
+  cache eviction; `build_dub` rejects bit-identical decoded audio for
+  two different lines (stale/collided clip speaking the wrong
+  sentence). Word-level proof still needs ASR back-transcription --
+  not claimed.
+- Burned-subtitle pixel proof: `validate_burned_subtitles` samples up
+  to 5 cue midpoints and requires majority evidence of configured
+  primary-colour glyph pixels adjacent to outline/box colour in the
+  subtitle band; `render()` runs it after every successful
+  `_render_once` when an SRT was requested (gate failure is not an
+  encoder failure, no fallback retry).
+- Deadlines/pause/cancel: `Store.try_complete` makes the done
+  transition atomic vs cancel/pause; error path no longer overwrites
+  a requested cancel; checkpoint plumbing through
+  render/_render_once/_run_ffmpeg_progress (every 0.25s loop turn,
+  stall included) and build_dub (before probe, per mix line);
+  translate retry backoff and jobs provider/OCR waits are sliced/
+  polled with checkpoint; CancelledError is re-raised, not swallowed
+  as a provider error, in translate repair/single/rescue and the OCR
+  wait.
+
+QA: qa_check PASS (new wrong-language, tone-clip, duplicate-clip,
+pixel-proof, try_complete, render-cancel cases; speech-like surrogate
+replaces sine-as-good-voice), regression 19/19, ci_check OK. Pre-existing snapshot
+inconsistency fixed to run the gates: inpaint cache version is
+`segment-plate-v39-natural-telea-r2` while regression/ci guards still
+asserted v38.
+
+Still NOT final: ASR word-level TTS proof, language-ID for
+kanji-only Japanese vs Chinese and very short wrong-language lines,
+pixel proof false-pass on busy same-colour scenes / false-fail risk
+on single-cue same-colour scenes, provider/TTS/ASR calls remain
+bounded-but-uninterruptible (45s/90s), stage budgets remain advisory,
+and all Acer Nitro evidence remains open. Do not send a non-final
+build to Luis.
+
+## 11. Cover naturalness denominator + smudge fix (2026-12-24, not final)
+
+Naturalness denominator defined and implemented (`_cover_naturalness`):
+gate-sampled (1 fps) frames where a subtitle was present and a cover
+was actually applied (plate, Telea, or blur band -- blur counts as
+natural-failed); absent frames stay in `absent_checked` and never
+dilute it; unmeasurable masks (mask/ring <50px) are excluded, never
+free passes. A sample is natural only if blurred-Laplacian texture
+inside the mask is 0.35-2.2x the 15px ring (sigma-1.5 blur first, so
+detail-blend grain cannot fake texture over a flat blob) AND inner/
+outer mask-edge mean colour differs <=3.0 (pale seam). Readability
+(residual) is separate; ~95% natural means passing both. Counters
+`natural_checked/natural_failed` are logged every inpaint run; job
+failure still keys on residual >15% only (naturalness is reported,
+not yet a hard job gate -- Luis's laptop scoring decides).
+
+Smudge root cause was the Telea parameters, not only plate coverage:
+quarter/0.4-res + radius 4 at small scale (10-16px full-res) + 3x3
+small-mask dilation. On 19 present frames: natural 6/19, texture
+median 0.34, seam median 2.7/p90 6.4, 7.5ms/ROI. Half-res radius-2
+no-dilate: natural 16/19, texture 0.66, seam 0.5/1.1, 4.7ms/ROI.
+Full-res radius-2: 18/19, texture 0.88, ~12ms/ROI -- now the gate
+escalation for residual/natural-failing segments (kept per segment,
+incl. sweep-only lines plates never cover, t366 class; no sweep
+LaMa plates added). Glyph-stroke masks at coverage >=0.20 left white
+core blobs under sharp Telea (t2/t370); filled glyph-cell masks pass
+residual+natural 39/56 vs glyph 29/56 (74 sampled present frames),
+so fill threshold lowered 0.55 -> 0.20 (sparse lines tie, keep
+glyph). Cache version bumped to v39 so stale smudge is not reused.
+
+Evidence (Luis's 383.5s original, cached OCR boxes): sampled gate
+path every 4s + hard times, Telea-only: natural 71/74 (95.9%),
+residual 67/74, t366/t370 natural-pass and visually clean of text
+(small seam remains t370). Full inpaint run under heavy VM
+contention from parallel slices: 9 LaMa plates (was 22), deadline
+hit at 257s, partial tail, wall 421.7s -- NOT comparable for speed;
+natural 256/263 (97.3%), residual 230/264 (87.1%, was 248/266 with
+22 plates/no contention; sharper Telea raises outline residual and
+the cheap tail was unchecked-quality before). Regression 19/19 +
+ci_check OK at time of writing (concurrent slices editing same
+files). Still NOT final: residual rate needs a contention-free full
+rerun, naturalness metric averages can miss small core blobs
+(residual gate is the companion), Acer Nitro evidence unchanged.
+
+
+## 12. Speed identical-output + budget math (2026-12-24, not final)
+
+Six pixel-identical inpaint-loop optimizations (vectorized glyph
+components, presence labelling reuse, fragment-cleanup precheck/LUT,
+detail-blend and downscaled-mask caches, precomputed box intervals):
+A/B on the 200-260s real slice, 3 interleaved rounds, loop CPU
+21.63s -> 19.84s (1.09x), all 1204 output frames hash-identical,
+quality counters identical. Detail in SPEED_PROFILE.md.
+
+Wall model (VM, 383.5s): background OCR+plates+inpaint ~1.05x
+duration sequential in one thread, plus final export; VM total
+~1.3x duration (300s video ~390s, misses target; 180s/90s inside).
+Budget math fixed: a 300s video previously allowed ocr_background
+330s inside a 300s total while render waits for it; now capped at
+240s (0.8x duration). Laptop (8c/16t, NVENC, GPU ASR) expected
+materially faster but unmeasured -- still NOT final.

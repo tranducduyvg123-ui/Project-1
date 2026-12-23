@@ -57,6 +57,43 @@ def _write_wav(path, seconds=DUR, freq=220.0, amp=0.3, windows=None):
         w.writeframes(struct.pack('<%dh' % len(frames), *frames))
 
 
+def _write_speech_like(path, seconds=2.0, seed=2):
+    """Formant-ish speech surrogate (stdlib only, no numpy in pre-dep CI).
+
+    A pure sine used to stand in for a good TTS clip; the speech-
+    likeness gate now rejects tones, so the surrogate must have the
+    syllabic envelope + moving spectrum of real speech.
+    """
+    import random
+    import struct
+    rate = 44100
+    rng = random.Random(seed)
+    phases = [rng.uniform(0, 6.28) for _ in range(16)]
+    frames = []
+    phase = 0.0
+    for i in range(int(seconds * rate)):
+        t = i / rate
+        f0 = 120 + 40 * math.sin(2 * math.pi * 0.7 * t) \
+            + 20 * math.sin(2 * math.pi * 2.3 * t)
+        phase += f0 / rate
+        v = 0.0
+        for h in range(1, 16):
+            formant = math.exp(-((h * 130 - 500) / 350) ** 2) \
+                + 0.6 * math.exp(-((h * 130 - 1500) / 500) ** 2)
+            v += (formant / h) * math.sin(2 * math.pi * h * phase
+                                          + phases[h])
+        env = 0.25 + 0.75 * abs(math.sin(2 * math.pi * 2.2 * t)) ** 1.5
+        v *= env
+        if i % 13000 < 2500:  # fricative-ish bursts
+            v += 0.08 * rng.uniform(-1, 1)
+        frames.append(int(max(-1.0, min(1.0, v * 0.5)) * 32767))
+    with wave.open(str(path), 'wb') as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(struct.pack('<%dh' % len(frames), *frames))
+
+
 def check_subtitle_gate(td):
     srt = td / 'subs_ro.srt'
     P.write_srt(SEGS, srt)
@@ -173,7 +210,28 @@ def check_translation_gate():
         ([{'start': 0, 'end': 2, 'text': '她今年6岁'}], 'Are 8 ani.'),
         # Dropped negation on every attempt.
         ([{'start': 0, 'end': 2, 'text': '你不要去那里'}], 'Du-te acolo acum.'),
+        # Wrong target language on every attempt (facts intact).
+        ([{'start': 0, 'end': 3, 'text': '她打开了门，走进屋里'}],
+         'Cô ấy mở cửa rồi bước vào trong nhà.'),
+        ([{'start': 0, 'end': 3, 'text': '她打开了门，走进屋里'}],
+         'She opened the door and went inside the house.'),
     ]
+    # Language-ID unit evidence: wrong language flags, short/ASCII
+    # Romanian and correct target lines do not.
+    _seg = {'start': 0, 'end': 3, 'text': '她打开了门'}
+    assert 'wrong_language' in P._translation_issues(
+        _seg, 'Ella abrió la puerta y entró en la casa.', 'ro')[0]
+    assert 'wrong_language' in P._translation_issues(
+        _seg, 'Ea a deschis ușa și a intrat în casă.', 'ja')[0]
+    for good in ('Ea a deschis ușa și a intrat în casă.',
+                 'Ea a deschis usa si a intrat in casa.', 'Bine.', 'Da.'):
+        assert 'wrong_language' not in P._translation_issues(
+            _seg, good, 'ro')[0], good
+    assert P._wrong_language_aggregate(
+        ['Thank you', 'I know', 'Come here', 'Please wait'], 'ro')
+    assert not P._wrong_language_aggregate(
+        ['Mulțumesc mult', 'Știu bine', 'Vino aici', 'Te rog așteaptă'],
+        'ro')
     try:
         for segs, bad in cases:
             P.provider_generate = lambda s, p, _bad=bad, **k: (
@@ -215,6 +273,31 @@ def check_store_claim():
         assert store.claim(jid) is False
     finally:
         store.delete(jid)
+    # Done transition is atomic vs cancel/pause: neither may be
+    # overwritten by status='done' (cancel race at the job tail).
+    jid = store.create('https://example.test/v3', 'https://example.test/v3',
+                       {'langs': ['ro']}, enqueue=False)
+    try:
+        assert store.claim(jid) is True
+        store.set_paused(jid, True)
+        assert store.try_complete(jid) is False
+        assert store.get(jid)['status'] == 'running'
+        store.set_paused(jid, False)
+        store.request_cancel(jid)
+        assert store.try_complete(jid) is False
+        assert store.get(jid)['status'] == 'running'
+        assert store.get(jid)['cancel_requested'] is True
+    finally:
+        store.delete(jid)
+    jid = store.create('https://example.test/v4', 'https://example.test/v4',
+                       {'langs': ['ro']}, enqueue=False)
+    try:
+        assert store.claim(jid) is True
+        assert store.try_complete(jid) is True
+        assert store.get(jid)['status'] == 'done'
+        assert store.try_complete(jid) is False
+    finally:
+        store.delete(jid)
 
 
 def _ffmpeg(args):
@@ -243,6 +326,33 @@ def check_render_and_output_gate(td):
     assert report['vcodec'] and report['acodec'], report
     assert abs(report['duration'] - DUR) <= 1.5, report
     assert report['max_volume_db'] > -50, report
+    # Burned-subtitle pixel proof: rendered output shows glyph pixels
+    # at cue midpoints; the same timeline without subtitles burned
+    # (solid scene, audible audio, valid SRT on disk) must fail --
+    # SRT+output gates alone previously completed it.
+    proof = P.validate_burned_subtitles(out, SEGS, {'cover_mode': 'none'})
+    assert proof['passed'] >= 2, proof
+    nosub = td / 'nosub.mp4'
+    _ffmpeg(['-f', 'lavfi', '-i',
+             'color=c=0x336699:size=640x360:rate=25:duration=6',
+             '-f', 'lavfi', '-i', 'sine=frequency=330:duration=6',
+             '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+             '-c:a', 'aac', '-shortest', str(nosub)])
+    assert P.validate_output_media(
+        nosub, expected_duration=DUR, require_audio=True)['vcodec']
+    _expect_gate(lambda: P.validate_burned_subtitles(
+        nosub, SEGS, {'cover_mode': 'none'}),
+        'output without burned subtitles')
+    # Cancel checkpoint reaches render before/within ffmpeg.
+    def _cancel():
+        raise P.CancelledError('Đã hủy theo yêu cầu.')
+    try:
+        P.render(td, 'source.mp4', 'dub_ro.wav', 'subs_ro.srt',
+                 'cancelled.mp4', options={'cover_mode': 'none'},
+                 checkpoint=_cancel)
+        raise AssertionError('render ignored cancel checkpoint')
+    except P.CancelledError:
+        pass
 
     # Silent audio track must not pass as a dubbed output.
     silent = td / 'silent.mp4'
@@ -330,10 +440,20 @@ def check_render_and_output_gate(td):
                  'tts clip overlong for text')
     assert not long_clip.exists()
     ok_clip = td / 'tts_ok.mp3'
-    _ffmpeg(['-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
+    _write_speech_like(td / 'tts_ok.wav', seconds=2.0)
+    _ffmpeg(['-i', str(td / 'tts_ok.wav'),
              '-codec:a', 'libmp3lame', '-q:a', '4', str(ok_clip)])
     assert P._validate_tts_clip(
         ok_clip, 'Mama a deschis ușa încet și a intrat.') > 1.5
+    # A pure tone at legal duration/coverage is not a voice reading
+    # the line (it previously validated for any text).
+    tone_clip = td / 'tts_tone.mp3'
+    _ffmpeg(['-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
+             '-codec:a', 'libmp3lame', '-q:a', '4', str(tone_clip)])
+    _expect_gate(lambda: P._validate_tts_clip(
+        tone_clip, 'Mama a deschis ușa încet și a intrat.'),
+        'tts tone clip as voice')
+    assert not tone_clip.exists()
     # Cached clip with no recorded voice is evicted + regenerated,
     # never reused on a guessed voice.
     unknown = td / 'tts_unknown.mp3'
@@ -344,7 +464,8 @@ def check_render_and_output_gate(td):
     try:
         def fake_chunk(text, voices, out_path, *a, **kw):
             calls.append(text)
-            _ffmpeg(['-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
+            _write_speech_like(td / 'fake_chunk.wav', seconds=2.0, seed=5)
+            _ffmpeg(['-i', str(td / 'fake_chunk.wav'),
                      '-codec:a', 'libmp3lame', '-q:a', '4', str(out_path)])
             return voices[0]
         P._synth_chunk = fake_chunk
@@ -420,6 +541,25 @@ def check_render_and_output_gate(td):
         leftovers = [p.name for p in (td / 'tts_cache').glob('*.mp3')
                      if 'silence' not in p.name]
         assert not leftovers, f'bad tts clips not evicted: {leftovers}'
+        # Identical audio for two different lines = stale clip speaking
+        # the wrong sentence; build_dub must fail, not mix it twice.
+        _write_speech_like(td / 'dup_voice.wav', seconds=1.6, seed=7)
+        _ffmpeg(['-i', str(td / 'dup_voice.wav'),
+                 '-codec:a', 'libmp3lame', '-q:a', '4',
+                 str(td / 'dup_voice.mp3')])
+        dup_bytes = (td / 'dup_voice.mp3').read_bytes()
+        def dup_synth(text, voice, out, **kw):
+            pathlib.Path(out).write_bytes(dup_bytes)
+            return voice
+        P.synth = dup_synth
+        _expect_gate(lambda: P.build_dub(
+            src, [{'start': 0.2, 'end': 2.0,
+                   'text': 'Mama a deschis ușa încet dimineața.'},
+                  {'start': 2.4, 'end': 4.2,
+                   'text': 'Tatăl a plecat la piață după pâine.'}],
+            'ro', 'female', 0.0, td, td / 'dupdub.wav',
+            log=lambda m: None),
+            'build_dub identical clip for different lines')
     finally:
         P.synth = orig_synth
 

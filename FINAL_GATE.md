@@ -35,6 +35,11 @@ alone never marks a build final or synced.
       ~90s video toward 2-2.5 min.
 - [ ] Cover judged ~95% natural on a real render (no readable original
       text, no visible rectangular blur/smudge) at Luis's own scoring.
+      Measurable denominator (2026-12-24): gate-sampled present covered
+      frames only (absent excluded), natural = blurred-texture ratio
+      0.35-2.2x ring AND mask-edge seam <=3.0, plus residual pass;
+      logged as natural X/Y every run. VM sampled 71/74, full-run
+      256/263 under contention -- laptop render + Luis scoring decide.
 - [ ] Batch of several videos with one setting, no per-video tuning,
       consistent voice/subtitles across the batch.
 - [ ] Luis confirms the installed build himself. Only then: final.
