@@ -459,6 +459,9 @@ def process(jid):
                 checkpoint(); step('dub',lang); log(f'Đang tạo giọng đọc {P.LANG_NAMES[lang]}...')
                 wav = f'dub_{lang}.wav'
                 _dub_key = _digest({'tr': tr, 'lang': lang, 'gender': o.get('gender'),
+                                    # Wav embeds source duration + background
+                                    # audio: never reuse across sources.
+                                    'source': _source_fingerprint(source),
                                     'voice': (o.get('locked_voices') or {}).get(lang),
                                     'profile': o.get('voice_profile'), 'rate': o.get('voice_rate'),
                                     'pitch': o.get('voice_pitch'), 'vol': o.get('voice_volume'),
@@ -468,14 +471,29 @@ def process(jid):
                               and _dub_key_file.is_file()
                               and _dub_key_file.read_text('utf-8').strip() == _dub_key)
                 _timings_file = d / f'dub_{lang}.timings.json'
+                _saved_timed = None
+                if _dub_reuse:
+                    try:
+                        _cand_timed = json.loads(_timings_file.read_text('utf-8'))
+                        # Reuse only with complete voice_end timings for
+                        # every line; a missing/corrupt timings file used
+                        # to silently restore the old sub/voice drift.
+                        # Rebuild is cheap: TTS clips are cached per line.
+                        if (isinstance(_cand_timed, list)
+                                and len(_cand_timed) == len(tr)
+                                and all(isinstance(_s, dict)
+                                        and isinstance(_s.get('voice_end'), (int, float))
+                                        for _s in _cand_timed)):
+                            _saved_timed = _cand_timed
+                    except Exception:
+                        _saved_timed = None
+                    if _saved_timed is None:
+                        _dub_reuse = False
+                        log('Checkpoint giọng đọc thiếu timings đầy đủ; tạo lại '
+                            'từ cache từng câu để giữ đồng bộ phụ đề/giọng.')
                 if _dub_reuse:
                     log('Checkpoint: dùng lại giọng đọc đã hoàn thành từ lần chạy trước.')
-                    try:
-                        _timed = json.loads(_timings_file.read_text('utf-8'))
-                        if isinstance(_timed, list) and _timed:
-                            tr = _timed
-                    except Exception:
-                        pass
+                    tr = _saved_timed
                 else:
                     _timed = P.build_dub(source, tr, lang, o['gender'], o['bg_volume'], d, d / wav, log, voice_profile=o.get('voice_profile','natural'), voice_rate=o.get('voice_rate'), voice_pitch=o.get('voice_pitch'), voice_volume=o.get('voice_volume'), locked_voice=(o.get('locked_voices') or {}).get(lang), tick=lambda c,t: cb('dub',lang)(c/max(1,t),c,t,'câu đã lồng tiếng'))
                     if _timed:

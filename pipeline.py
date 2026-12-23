@@ -1041,35 +1041,50 @@ def transcribe(path, progress=None, log=None):
             # turbo/GPU is accurate with beam 2, CPU small with beam 1.
             # Disabling previous-text conditioning also prevents long-context
             # stalls/repetition on short-form video.
-            it, info = model.transcribe(
-                str(path), vad_filter=True,
-                vad_parameters={'min_silence_duration_ms': 300,
-                                'speech_pad_ms': 120},
-                word_timestamps=True,
-                beam_size=2 if device == 'cuda' else 1,
-                best_of=1, temperature=0,
-                condition_on_previous_text=False,
-                without_timestamps=False,
-                language='en' if name == 'distil-large-v3' else None)
-            segs = []
-            for seg in it:
-                # Drop music/noise hallucinations instead of speaking them.
-                if (getattr(seg, 'no_speech_prob', 0) or 0) > 0.6 and (getattr(seg, 'avg_logprob', 0) or 0) < -1.0:
-                    continue
-                if (getattr(seg, 'compression_ratio', 0) or 0) > 2.4:
-                    continue
-                if seg.text.strip():
-                    words = [{'start': float(w.start), 'end': float(w.end),
-                              'word': str(w.word)} for w in (getattr(seg, 'words', None) or [])]
-                    segs.append({'start': float(seg.start), 'end': float(seg.end),
-                                 'text': seg.text.strip(), 'words': words})
-                if progress and getattr(info, 'duration', 0):
-                    progress(min(1, float(seg.end) / info.duration),
-                             round(float(seg.end), 1),
-                             round(float(info.duration), 1),
-                             'giây đã nhận lời')
+            def _collect(vad, strict):
+                it, info = model.transcribe(
+                    str(path), vad_filter=vad,
+                    vad_parameters={'min_silence_duration_ms': 300,
+                                    'speech_pad_ms': 120},
+                    word_timestamps=True,
+                    beam_size=2 if device == 'cuda' else 1,
+                    best_of=1, temperature=0,
+                    condition_on_previous_text=False,
+                    without_timestamps=False,
+                    language='en' if name == 'distil-large-v3' else None)
+                found = []
+                for seg in it:
+                    # Drop music/noise hallucinations instead of speaking them.
+                    if strict and (getattr(seg, 'no_speech_prob', 0) or 0) > 0.6 \
+                            and (getattr(seg, 'avg_logprob', 0) or 0) < -1.0:
+                        continue
+                    if strict and (getattr(seg, 'compression_ratio', 0) or 0) > 2.4:
+                        continue
+                    if seg.text.strip():
+                        words = [{'start': float(w.start), 'end': float(w.end),
+                                  'word': str(w.word)} for w in (getattr(seg, 'words', None) or [])]
+                        found.append({'start': float(seg.start), 'end': float(seg.end),
+                                      'text': seg.text.strip(), 'words': words})
+                    if progress and getattr(info, 'duration', 0):
+                        progress(min(1, float(seg.end) / info.duration),
+                                 round(float(seg.end), 1),
+                                 round(float(info.duration), 1),
+                                 'giây đã nhận lời')
+                return found, info
+            segs, info = _collect(True, True)
             if not segs:
-                raise RuntimeError('Không nhận ra lời nói nào trong video.')
+                # VAD + hallucination filter can swallow quiet/whispered
+                # speech whole; one relaxed pass on the same loaded model
+                # is cheaper than failing the job outright.
+                if log:
+                    log('Chưa nhận ra lời ở lượt lọc chặt; thử lại không VAD '
+                        'và nới bộ lọc nhiễu...')
+                segs, info = _collect(False, False)
+            if not segs:
+                raise RuntimeError(
+                    'Không nhận ra lời nói nào trong video (đã thử cả lượt '
+                    'không VAD). Video có thể chỉ có nhạc/không có tiếng '
+                    'người; hãy kiểm tra âm thanh gốc rồi thử lại.')
             return normalize_segments(segs), ('en' if name == 'distil-large-v3' else info.language)
         except Exception as exc:
             # Only CUDA/library/OOM failures fall back. Download, decode and
@@ -2241,17 +2256,36 @@ def _pitch_shift_audio(path, factor=0.82):
 
 
 def _gtts_once(text, lang, out):
-    """Một lần gọi gTTS, ghi file tạm rồi thay đích khi hợp lệ."""
+    """Một lần gọi gTTS, ghi file tạm rồi thay đích khi hợp lệ.
+
+    gTTS/requests has no timeout: a stalled connection used to hang the
+    whole job forever (watchdog only warns). Save on a daemon thread to a
+    unique tmp and replace only from this thread, so a timed-out attempt
+    can never overwrite a later good clip.
+    """
     from gtts import gTTS
-    tmp = out.with_name(out.name + '.gtts.part.mp3')
-    tmp.unlink(missing_ok=True)
+    import threading, uuid
+    tmp = out.with_name(f'{out.name}.gtts-{uuid.uuid4().hex[:8]}.part.mp3')
+    error = []
+    def _save():
+        try:
+            gTTS(text=text, lang=lang).save(str(tmp))
+        except Exception as exc:
+            error.append(exc)
+    worker = threading.Thread(target=_save, daemon=True, name='vdt-gtts')
+    worker.start()
+    worker.join(_env_float('GTTS_TIMEOUT', 60.0, 5.0, 180.0))
     try:
-        gTTS(text=text, lang=lang).save(str(tmp))
+        if worker.is_alive():
+            raise RuntimeError('gTTS không phản hồi trong thời gian chờ')
+        if error:
+            raise error[0]
         if not _valid_audio(tmp):
             raise RuntimeError('gTTS không trả về âm thanh hợp lệ')
         tmp.replace(out)
     finally:
-        tmp.unlink(missing_ok=True)
+        if not worker.is_alive():
+            tmp.unlink(missing_ok=True)
 
 
 def _tts_job_state(prefer_gtts=False):

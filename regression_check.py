@@ -1407,6 +1407,41 @@ def check_late_segment_sync_regressions():
     assert len(_n) == 1 and _n[0]['start'] == 0, _n
     _jobs = (ROOT / 'jobs.py').read_text('utf-8')
     assert 'timings.json' in _jobs and '_timed = P.build_dub(' in _jobs
+    # Dub checkpoint reuse requires complete voice_end timings and is
+    # bound to the source fingerprint (wav embeds bg audio + duration).
+    assert '_saved_timed' in _jobs and "'source': _source_fingerprint(source)" in _jobs
+    _pipe = (ROOT / 'pipeline.py').read_text('utf-8')
+    # ASR: VAD/hallucination filter swallowing all speech gets one
+    # relaxed no-VAD pass before the job fails.
+    assert '_collect(False, False)' in _pipe
+    # gTTS has a hard timeout (requests stalls must not hang the job).
+    assert "GTTS_TIMEOUT" in _pipe and "name='vdt-gtts'" in _pipe
+    # Functional: a hanging gTTS raises instead of blocking forever.
+    import sys as _sys, types as _types, time as _time
+    _fake = _types.ModuleType('gtts')
+    class _HangTTS:
+        def __init__(self, text=None, lang=None): pass
+        def save(self, path): _time.sleep(30)
+    _fake.gTTS = _HangTTS
+    _prev_gtts = _sys.modules.get('gtts')
+    _prev_env = os.environ.get('GTTS_TIMEOUT')
+    _sys.modules['gtts'] = _fake
+    os.environ['GTTS_TIMEOUT'] = '5'  # clamped minimum
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            _t0 = _time.time()
+            try:
+                # Temporarily lower via direct env float clamp check:
+                P._gtts_once('xin chào', 'vi', pathlib.Path(td) / 'x.mp3')
+                raise AssertionError('hanging gTTS must time out')
+            except RuntimeError as _e:
+                assert 'không phản hồi' in str(_e), _e
+            assert _time.time() - _t0 < 20
+    finally:
+        if _prev_gtts is None: _sys.modules.pop('gtts', None)
+        else: _sys.modules['gtts'] = _prev_gtts
+        if _prev_env is None: os.environ.pop('GTTS_TIMEOUT', None)
+        else: os.environ['GTTS_TIMEOUT'] = _prev_env
     assert 'Không có câu phụ đề nào' in (ROOT / 'pipeline.py').read_text('utf-8')
     src = (ROOT / 'pipeline.py').read_text('utf-8')
     assert 'Voice-consistency gate' in src
