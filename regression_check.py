@@ -293,10 +293,9 @@ def check_provider_errors_are_vietnamese_and_secret_free():
     finally:
         urllib.request.urlopen = old_urlopen
 
-    # One batch dying on persistent empty/503 must not kill the job:
-    # other batches finish, clean lines are checkpointed per sentence,
-    # and a retry only re-asks the missing lines.  Provider-wide
-    # outage still stops with a checkpoint message.
+    # One batch dying on persistent empty/503 must FAIL translation
+    # (never complete 24/36): clean lines are checkpointed per sentence
+    # and a retry only re-asks the missing lines.
     import tempfile as _tf
     orig_generate = P.provider_generate
     segs = [{'start': float(i * 2), 'end': float(i * 2 + 1),
@@ -322,9 +321,11 @@ def check_provider_errors_are_vietnamese_and_secret_free():
         with _tf.TemporaryDirectory() as td, _Env(VDT_TRANSLATE_RETRY_DELAY='0',
                                                   VDT_TRANSLATE_WORKERS='3'):
             cache = str(pathlib.Path(td) / 'partial.json')
-            out = P.translate(segs, 'ro', logs.append, partial_cache=cache)
-            done = [x for x in out if x['text'].strip()]
-            assert len(done) == 24, (len(done), out)  # 1 of 3 batches degraded, empties dropped
+            try:
+                P.translate(segs, 'ro', logs.append, partial_cache=cache)
+                raise AssertionError('degraded translation must fail the gate')
+            except RuntimeError as exc:
+                assert 'checkpoint' in str(exc), exc
             saved = json.loads(pathlib.Path(cache).read_text('utf-8'))
             assert len(saved) >= 20, saved  # per-sentence checkpoint
             # Retry with a healthy provider fills only the missing batch.
@@ -769,7 +770,7 @@ def check_performance_pipeline_regressions():
             return voice
         try:
             P.duration = lambda _p: 24.0
-            P.decode = lambda _p, tempo=1.0: np.zeros(P.SR // 2, dtype=np.float32)
+            P.decode = lambda _p, tempo=1.0: np.full(P.SR // 2, 0.2, dtype=np.float32)  # audible mock voice (gate rejects silence)
             P.synth = slow_synth
             with tempfile.TemporaryDirectory() as td, _Env(VDT_TTS_CACHE=str(pathlib.Path(td) / 'tts')):
                 dub_segs = [{'start': i * 2.0, 'end': i * 2.0 + 1.5,
@@ -1096,27 +1097,31 @@ def check_final_acceptance_regressions():
     assert calls['n'] == 2 and 2 in calls['repair'] and 5 in calls['repair'], calls
     assert out[2]['text'] == 'Are 8 ani, ce vrei 2?' and out[5]['text'] == 'Are 11 ani, ce vrei 5?', out
     assert any(0 < f < 1 for f in progress_seen) and progress_seen[-1] == 1, progress_seen
-    # Garbage provider: bounded calls (batch + plain repair + capped
-    # per-sentence fallback), source-text fallback, never a retry loop.
+    # Garbage provider: bounded calls, then FAIL the gate (never complete
+    # with source-text fallback lines).
     calls = {'n': 0}
     P.provider_generate = lambda *a, **k: (calls.__setitem__('n', calls['n'] + 1), '???')[1]
     try:
-        out = P.translate(
-            [{'start': i * 2, 'end': i * 2 + 1.5, 'text': f'Câu gốc {i}'}
-             for i in range(6)], 'ro', lambda m: None)
+        try:
+            P.translate([{'start': i * 2, 'end': i * 2 + 1.5, 'text': f'Câu gốc {i}'}
+                         for i in range(6)], 'ro', lambda m: None)
+            raise AssertionError('garbage translation must fail')
+        except RuntimeError:
+            pass
     finally:
         P.provider_generate = orig
     assert calls['n'] <= 8, calls
-    assert [x['text'] for x in out] == [f'Câu gốc {i}' for i in range(6)], out
-    # CJK source + dead provider: never burn Chinese into sub/voice.
+    # CJK source + dead provider: fail, never burn Chinese into sub/voice.
     P.provider_generate = lambda *a, **k: ''
     try:
-        out = P.translate([{'start': 0, 'end': 2, 'text': '我们都在议论我'}],
-                          'ro', lambda m: None)
+        try:
+            P.translate([{'start': 0, 'end': 2, 'text': '我们都在议论我'}],
+                        'ro', lambda m: None)
+            raise AssertionError('dead-provider translation must fail')
+        except RuntimeError:
+            pass
     finally:
         P.provider_generate = orig
-    assert all(not any('\u3400' <= ch <= '\u9fff' for ch in x['text'])
-               for x in out), out
     # 1-2 word subtitle fragments merge with neighbours (Luis 5/10 render).
     frag = P.normalize_segments([
         {'start': 0, 'end': 1.0, 'text': 'Eu'},
@@ -1638,6 +1643,8 @@ CHECKS = (
      check_translation_fidelity_regressions),
     ('late sync: repair mapping/voice unify/OCR deadline',
      check_late_segment_sync_regressions),
+    ('quality gate: voice/subtitle/cover/output fail-closed (synthetic media)',
+     lambda: __import__('qa_check').run_qa_checks()),
 )
 
 
@@ -1674,7 +1681,7 @@ def _stability_guards():
     if jobs:
         assert 'checkpoint.json' in jobs and '_save_ckpt' in jobs
         assert 'vdt-watchdog' in jobs and 'WATCHDOG' in jobs
-        assert '.tmp.mp4' in jobs and '_artifact_ok(tmp_out)' in jobs
+        assert '.tmp.mp4' in jobs and 'validate_output_media' in jobs
         assert 'không quét lại' in jobs
 _stability_guards()
 

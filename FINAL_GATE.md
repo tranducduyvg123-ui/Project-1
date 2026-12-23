@@ -6,7 +6,10 @@ alone never marks a build final or synced.
 
 ## Proven on VM / CI
 
-- [x] Regression suite 17/17 + `ci_check OK` before packaging.
+- [x] Regression suite 18/18 (incl. qa_check quality gate) + `ci_check OK` before packaging.
+- [x] Fail-closed quality gate: missing/silent voice, empty/partial subtitles,
+      untranslated lines, unavailable OCR cover, silent/truncated output all
+      FAIL the job instead of completing degraded (FAILURE_REPORT_AUDIT.md).
 - [x] Original-text cover on Luis's real 383.5s video: inpaint 148.8s,
       internal gate 190/190 sampled frames, no blur band, original text
       unreadable; detail-blend texture 0.39x -> 0.93x of surroundings.

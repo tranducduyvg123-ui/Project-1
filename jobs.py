@@ -80,6 +80,24 @@ class Store:
             j = self.jobs.get(jid)
             return copy.deepcopy(j) if j else None
 
+    def claim(self, jid):
+        """Atomically claim a queued job; stale queue entries no-op.
+
+        Cancel leaves the old queue entry behind and retry enqueues a
+        second one; without a claim both entries ran the job (duplicate
+        API/TTS spend and duplicate export). Only queued/paused jobs can
+        be claimed, exactly once.
+        """
+        with self.lock:
+            j = self.jobs.get(jid)
+            if not j or j.get('status') not in ('queued', 'paused'):
+                return False
+            if j.get('cancel_requested'):
+                return False
+            j['status'] = 'running'
+            self._save()
+            return True
+
     def retry(self, jid):
         with self.lock:
             j = self.jobs[jid]
@@ -214,9 +232,9 @@ def export_copy(src, title, lang):
 
 
 def process(jid):
+    if not store.claim(jid):
+        return  # stale/duplicate queue entry or already finished
     job = store.get(jid)
-    if not job or job.get('status')=='cancelled':
-        return
     o = {**P.RENDER_DEFAULTS, 'langs': ['vi'], 'dub': True, 'subs': True,
          'gender': 'female', 'bg_volume': 0.12, 'voice_profile':'natural','voice_rate':0,'voice_pitch':0,'voice_volume':0, **(job.get('options') or {})}
     d = store.dir(jid)
@@ -315,7 +333,8 @@ def process(jid):
         done_weight+=weights[name]; report(1)
     def cb(name,lang=None):
         return lambda frac,current=None,total_count=None,label=None: (cur.__setitem__(0,name),cur.__setitem__(1,lang),report(frac,current,total_count,label))[2]
-    ocr_pool=None; ocr_future=None; ocr_started=None
+    ocr_pool=None; ocr_future=None; ocr_started=None; ocr_deadline=None
+    ocr_result=None  # (segs, cleaned) hoisted: every language reuses it
     _env_restore=[None]
     def _restore_env():
         before=_env_restore[0]
@@ -431,6 +450,11 @@ def process(jid):
             _cache_save(transcript_cache, tkey, {'segs': segs, 'lang': src_lang}); _cache_save(d / 'transcript-cache.json', tkey, {'segs': segs, 'lang': src_lang})
             log(f'Nhận được {len(segs)} câu, ngôn ngữ gốc: {src_lang}')
         finish('transcribe')
+        if (o['dub'] or o['subs']) and not P._speech_segments(segs):
+            raise P.QualityGateError(
+                'Không nhận được câu thoại nào nhưng lồng tiếng/phụ đề đang bật; '
+                'không xuất video thiếu giọng/phụ đề. Tắt hai chức năng này '
+                'nếu video thật sự không có lời.')
 
         outputs = []
         for lang in langs:
@@ -477,6 +501,16 @@ def process(jid):
                         log(f'{max(_fallback_lines, _unresolved)} câu dịch chưa đạt trung thực nên không lưu cache dịch; thử lại sẽ dịch lại các câu này.')
                     else:
                         _cache_save(translation_cache, trkey, tr); _cache_save(d / f'translation-cache-{lang}.json', trkey, tr)
+            if lang != src_lang:
+                _unusable = sum(
+                    1 for _a, _b in zip(segs, tr)
+                    if set(P._translation_issues(_a, _b.get('text'), lang)[0])
+                    & {'empty', 'source_text_left', 'provider_artifact'})
+                if _unusable:
+                    raise P.QualityGateError(
+                        f'Dịch còn {_unusable} câu trống/còn chữ gốc/lỗi nhà cung cấp; '
+                        'không lồng tiếng/phụ đề bằng nội dung lỗi. '
+                        'Checkpoint câu đã dịch được giữ, bấm Thử lại để dịch tiếp.')
             finish('translate',lang)
 
             wav = None
@@ -531,6 +565,10 @@ def process(jid):
                         except Exception:
                             pass
                     _dub_key_file.write_text(_dub_key, encoding='utf-8')
+                _voice_report = P.validate_voice_wav(d / wav, tr, video_duration)
+                log(f"Kiểm tra giọng đọc đạt: {_voice_report['audible']}/"
+                    f"{_voice_report['speech']} câu có tiếng, "
+                    f"peak {_voice_report['peak']}.")
                 finish('dub',lang)
 
             checkpoint(); step('render',lang); log('Đang xuất video...')
@@ -538,36 +576,52 @@ def process(jid):
             if o['subs']:
                 srt = f'subs_{lang}.srt'
                 P.write_srt(tr, d / srt)
+                _sub_report = P.validate_subtitle_file(d / srt, tr, video_duration)
+                log(f"Kiểm tra phụ đề đạt: {_sub_report['cues']} câu, "
+                    f"đến {_sub_report['last_end']:.1f}s.")
             out = f'out_{lang}.mp4'
             render_options = dict(o)
-            if ocr_future is not None:
-                try:
-                    ocr_segs, cleaned = ocr_future.result(timeout=max(30, budgets.get('ocr_background', 90) + 60))
-                    render_options['_ocr_segments'] = ocr_segs
-                    # Background already attempted inpaint once; render must
-                    # never retry it (that retry added ~3 minutes and made
-                    # a 9m01 job). Blur chain is the fallback instead.
-                    render_options['_disable_inpaint'] = True
-                    if cleaned:
-                        # Pre-cleaned source: render skips cover entirely.
-                        render_options['_cleaned_source'] = cleaned
+            if ocr_future is not None or ocr_result is not None:
+                if ocr_result is None:
+                    try:
+                        # Remaining time from the original deadline, not a
+                        # fresh budget window starting at render.
+                        _wait = max(5.0, (ocr_deadline or time.monotonic())
+                                    - time.monotonic() + 60)
+                        ocr_result = ocr_future.result(timeout=_wait)
+                    except Exception as exc:
+                        ocr_pool.shutdown(wait=False); ocr_future = None
+                        raise P.QualityGateError(
+                            f'OCR/che text nền lỗi ({type(exc).__name__}); '
+                            'không quét lại, không xuất video còn chữ gốc. '
+                            'Bấm Thử lại để chạy lại che text.') from exc
+                    finally:
+                        if ocr_future is not None:
+                            ocr_pool.shutdown(wait=False); ocr_future = None
                     timings['ocr_background'] = round(time.monotonic() - ocr_started, 2)
-                    log(f"OCR nền xong: {len(ocr_segs)} vùng che, bản đã che: {cleaned or 'không có'}, {_format_seconds(timings['ocr_background'])} (chạy song song).")
                     _meta(timings=dict(timings))
-                except Exception as exc:
-                    # Deterministic fallback: no rescan, no inpaint retry.
-                    render_options['_ocr_segments'] = []
-                    render_options['_disable_inpaint'] = True
-                    log(f'OCR nền lỗi ({type(exc).__name__}); xuất không che text, không quét lại, không dùng dải mờ.')
-                finally:
-                    ocr_pool.shutdown(wait=False); ocr_future = None
+                ocr_segs, cleaned = ocr_result
+                render_options['_ocr_segments'] = ocr_segs
+                # Background already attempted inpaint once; render must
+                # never retry it (that retry added ~3 minutes and made
+                # a 9m01 job). No cleaned source + boxes = render fails
+                # the quality gate instead of exporting uncovered.
+                render_options['_disable_inpaint'] = True
+                if cleaned:
+                    render_options['_cleaned_source'] = cleaned
+                log(f"OCR nền xong: {len(ocr_segs)} vùng che, bản đã che: {cleaned or 'không có'}, {_format_seconds(timings.get('ocr_background', 0))} (chạy song song).")
             # Atomic output: render to .tmp, validate, then replace. A crash
             # mid-export can never leave a corrupt file looking finished.
             tmp_out = f'out_{lang}.tmp.mp4'
             (d / tmp_out).unlink(missing_ok=True)
             P.render(d, name, wav, srt, tmp_out, options=render_options, progress=cb('render',lang), log=log)
-            if not _artifact_ok(tmp_out):
-                raise RuntimeError('Video xuất ra không hợp lệ; checkpoint giữ nguyên để thử lại.')
+            _out_report = P.validate_output_media(
+                d / tmp_out, expected_duration=video_duration,
+                require_audio=bool(o['dub'] or o.get('music_enabled')))
+            log(f"Kiểm tra video xuất đạt: {_out_report['width']}x{_out_report['height']}, "
+                f"{_out_report['duration']:.1f}s, codec {_out_report['vcodec']}"
+                + (f"/{_out_report['acodec']}, âm lượng max {_out_report.get('max_volume_db')} dB."
+                   if _out_report.get('acodec') else '.'))
             (d / tmp_out).replace(d / out)
             finish('render',lang)
             title = store.get(jid)['title']

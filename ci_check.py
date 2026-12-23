@@ -7,7 +7,7 @@ for _s in (sys.stdout, sys.stderr):
     try: _s.reconfigure(encoding='utf-8', errors='replace')
     except Exception: pass
 ROOT=pathlib.Path(__file__).parent
-for name in ('desktop.py','pipeline.py','jobs.py','main.py','paths.py','settings.py','regression_check.py','VideoDubTool.spec'):
+for name in ('desktop.py','pipeline.py','jobs.py','main.py','paths.py','settings.py','regression_check.py','qa_check.py','VideoDubTool.spec'):
     ast.parse((ROOT/name).read_text(encoding='utf-8'),filename=name,feature_version=(3,11))  # CI runs Python 3.11: catches f-string backslash etc.
 sys.path.insert(0,str(ROOT))
 import pipeline as P  # flat root module; stdlib-only at import time
@@ -137,7 +137,7 @@ def _stability_guards():
     if jobs:
         assert 'checkpoint.json' in jobs and '_save_ckpt' in jobs
         assert 'vdt-watchdog' in jobs and 'WATCHDOG' in jobs
-        assert '.tmp.mp4' in jobs and '_artifact_ok(tmp_out)' in jobs
+        assert '.tmp.mp4' in jobs and 'validate_output_media' in jobs
         assert 'không quét lại' in jobs
 _stability_guards()
 

@@ -1942,6 +1942,7 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
     # every retry; used at the end to tell one bad batch (degrade and
     # finish) apart from a provider-wide outage (stop, keep checkpoint).
     _transient_fallback=[0]
+    _gate_counts={'fallback':0,'hard':0}
     def _partial_get(src):
         v=_partial_data.get(src)
         return v if isinstance(v,str) and v.strip() else None
@@ -2200,6 +2201,12 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
                 text = '' if re.search(r'[㐀-鿿]', src_text) else src_text
                 fallback += 1
             translated.append({**seg, 'text': text})
+        with _partial_lock:
+            _gate_counts['fallback'] += fallback
+            _gate_counts['hard'] += sum(
+                1 for i in range(len(batch))
+                if set(issues_for(i)[0]) & {'empty', 'source_text_left',
+                                            'provider_artifact', 'repetition'})
         if provider_down and fallback:
             with _partial_lock:
                 _transient_fallback[0] += fallback
@@ -2224,16 +2231,21 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
         return batch_index, translated
 
     def _finish(flat):
-        # One degraded batch finishes the job; a provider-wide outage
-        # (everything, or at least half the video, untranslated) stops
-        # with the partial checkpoint intact so Thử lại resumes instead
-        # of rendering a mostly-empty video.
-        fb = _transient_fallback[0]
-        if fb and (fb >= len(segs) or (fb >= 12 and fb * 2 >= len(segs))):
+        # Release gate: ANY untranslated/fallback line or unresolved hard
+        # fidelity error fails translation (checkpoint intact) instead of
+        # completing with missing/wrong subtitle+voice lines. The jobs
+        # layer retries transient failures from the partial checkpoint.
+        fb = _gate_counts['fallback']
+        if fb:
             raise RuntimeError(
-                f'Nhà cung cấp dịch đang lỗi tạm thời (HTTP 503/rỗng) cho {fb}/{len(segs)} câu '
+                f'Nhà cung cấp trả nội dung rỗng (HTTP 503) cho {fb}/{len(segs)} câu '
                 'sau nhiều lần thử lại. Phần đã dịch đã lưu checkpoint; chờ ít phút rồi bấm Thử lại, '
                 'job sẽ dịch tiếp phần còn thiếu thay vì dịch lại từ đầu.')
+        if _gate_counts['hard']:
+            raise QualityGateError(
+                f"Dịch còn {_gate_counts['hard']} câu không dùng được "
+                '(trống/còn chữ gốc/lỗi nhà cung cấp) sau sửa; không xuất phụ đề/giọng '
+                'sai nội dung. Bấm Thử lại để dịch lại các câu này.')
         return _canonicalize_names(normalize_segments(flat, resplit=False))
 
     if len(batches) <= 1:
@@ -2719,6 +2731,11 @@ def duration(path):
 def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=lambda *args: None, voice_profile='natural', voice_rate=None, voice_pitch=None, voice_volume=None, locked_voice=None):
     """Tạo wav lồng tiếng; TTS song song có giới hạn, trộn theo thứ tự gốc."""
     segs = normalize_segments(segs, resplit=False)
+    if not _speech_segments(segs):
+        # Dub requested but nothing speakable: previously this produced a
+        # background-only WAV and the job completed without voiceover.
+        raise QualityGateError('Lồng tiếng đã bật nhưng không có câu thoại nào '
+                               'để đọc; kiểm tra nhận lời/dịch rồi thử lại.')
     work = Path(work)
     total = duration(source)
     import numpy as np
@@ -2928,9 +2945,29 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
     for i, seg in enumerate(segs):
         clip, _used = results.get(i, (None, None))
         if clip is None:
+            if re.search(r'[^\W_]', str(seg.get('text') or ''), re.UNICODE):
+                raise QualityGateError(
+                    f'Lồng tiếng thiếu clip giọng cho câu {i + 1}; '
+                    'không xuất video thiếu giọng.')
             timed.append({**seg, 'voice_end': seg['end']})
             continue
-        a = decode(clip)
+        try:
+            a = decode(clip)
+        except Exception as exc:
+            # Corrupt cached clip (size-only cache check passed it):
+            # evict so retry regenerates instead of failing forever.
+            try:
+                Path(clip).unlink(missing_ok=True)
+                Path(str(clip) + '.voice').unlink(missing_ok=True)
+            except Exception:
+                pass
+            raise QualityGateError(
+                f'Clip giọng câu {i + 1} hỏng, đã xóa cache; '
+                'bấm Thử lại để tạo lại giọng.') from exc
+        if not len(a) or float(np.abs(a).max()) < 0.005:
+            raise QualityGateError(
+                f'Clip giọng câu {i + 1} im lặng/không giải mã được; '
+                'không xuất video thiếu giọng.')
         nxt = segs[i + 1]['start'] if i + 1 < len(segs) else total
         # Use the free gap before speeding up: only compress when the next
         # turn actually forces it. Cap atempo at 1.3 for naturalness.
@@ -2945,6 +2982,14 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         # Hard no-overlap guard: a still-too-long clip fades out before the
         # next line instead of stacking voices/subtitles out of sync.
         hard = max(0.3, nxt - seg['start'] - 0.03)
+        if len(a) / SR > hard + 0.25:
+            # Discarding >0.25s of speech is a missing-voice failure,
+            # not a sync adjustment. Fail instead of completing with
+            # cut-off words.
+            raise QualityGateError(
+                f'Giọng câu {i + 1} dài hơn khung thoại '
+                f'({len(a) / SR:.1f}s > {hard:.1f}s) và sẽ bị cắt cụt; '
+                'không xuất video mất lời. Rút gọn bản dịch/thử lại.')
         if len(a) / SR > hard:
             a = a[:int(hard * SR)].copy()
             fade = min(len(a), int(0.08 * SR))
@@ -2952,12 +2997,19 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
                 a[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
         st = int(seg['start'] * SR)
         end = min(st + len(a), len(mix))
+        if st >= len(mix):
+            raise QualityGateError(
+                f'Câu {i + 1} nằm ngoài thời lượng video; '
+                'không xuất video thiếu giọng/phụ đề câu này.')
         if end > st:
             mix[st:end] += a[:end - st]
             timed.append({**seg, 'voice_end': round(end / SR, 3)})
         else:
             timed.append({**seg, 'voice_end': seg['start']})
     peak = float(np.abs(mix).max()) if len(mix) else 0.0
+    if peak < 0.01:
+        raise QualityGateError('Bản trộn lồng tiếng gần như im lặng; '
+                               'không đánh dấu hoàn thành.')
     if peak > 0.98:
         mix *= 0.98 / peak
     with wave.open(str(out_wav), 'wb') as w:
@@ -3611,6 +3663,11 @@ def _sanitize_ocr_box(box, score=None, text=None, sensitivity=50, pad=True):
     tall_caption = _is_tall_caption_box(x, y, w, h, score=score)
     max_height = OCR_MAX_CAPTION_HEIGHT if tall_caption else OCR_MAX_HEIGHT
     max_area = OCR_MAX_CAPTION_AREA if tall_caption else OCR_MAX_AREA
+    _cy0 = y + h / 2
+    if (_cy0 >= 0.62 or _cy0 <= 0.20) and w / max(h, 1e-9) >= 5.0:
+        # Full-width line in the subtitle zone (w=.95,h=.09): a real
+        # caption, not a face band. Mid-frame wide bands stay rejected.
+        max_area = max(max_area, OCR_MAX_CAPTION_AREA)
     if w > OCR_MAX_WIDTH or h > max_height or w * h > max_area:
         return None
     if w / h < 0.8 or w / h > 45:
@@ -3621,7 +3678,9 @@ def _sanitize_ocr_box(box, score=None, text=None, sensitivity=50, pad=True):
     # (small, bottom-zone) original subtitles stayed visible.
     if 0.22 < cy < 0.62 and w > 0.55 and not (score is not None and float(score) >= 0.94 and h <= 0.055):
         return None
-    if w > 0.86 and h > 0.085:
+    if w > 0.86 and h > 0.085 and not (
+            (cy >= 0.62 or cy <= 0.20) and h <= OCR_MAX_HEIGHT
+            and w / max(h, 1e-9) >= 5.0):
         return None
     if x < 0:
         w += x; x = 0.0
@@ -5850,7 +5909,13 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
     if _io_error and log:
         log(f'Che text tự nhiên lỗi pipe: {_io_error[0]}')
     tmp = job / (out_name + '.tmp.mp4')
-    if encode.returncode or not tmp.is_file() or tmp.stat().st_size == 0 or not inpainted:
+    _cleaned_ok = True
+    if tmp.is_file() and tmp.stat().st_size > 0:
+        try:
+            _cleaned_ok = duration(tmp) >= max(0.5, dur - 1.0)
+        except Exception:
+            _cleaned_ok = False
+    if encode.returncode or not tmp.is_file() or tmp.stat().st_size == 0 or not inpainted or not _cleaned_ok:
         tmp.unlink(missing_ok=True)
         if log:
             log('Che text tự nhiên không tái tạo được vùng chữ nào.')
@@ -5858,11 +5923,16 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
     quality = state.get('quality') or {}
     checked = int(quality.get('checked') or 0)
     failed = int(quality.get('failed') or 0)
-    if checked >= 4 and failed > 0.15 * checked and log:
-        # Keep the inpainted result: discarding it for a blur band was
-        # strictly worse on every real render.  Warn, do not degrade.
-        log(f'CẢNH BÁO che text: {failed}/{checked} khung mẫu còn sót chữ gốc; '
-            'giữ bản inpaint (sạch hơn dải mờ), hãy kiểm tra video xuất.')
+    if checked >= 4 and failed > 0.15 * checked:
+        # Release gate: >15% sampled frames still show original text.
+        # Returning this as "cleaned" completed jobs with readable
+        # original text; fail closed instead (render gate then stops
+        # the job rather than exporting uncovered/partial cover).
+        tmp.unlink(missing_ok=True)
+        if log:
+            log(f'Che text chưa đạt: {failed}/{checked} khung mẫu còn sót '
+                'chữ gốc (>15%); không xuất bản che lỗi.')
+        return None
     tmp.replace(out_path)
     if partial_until is not None:
         # Partial cover must never enter the shared/job cache as if it
@@ -6900,6 +6970,167 @@ def probe_media(path):
             info['acodec'] = st.get('codec_name') or ''
     return info
 
+
+# ---------- Quality gate (release gate) ----------
+# A feature that was requested but did not actually happen must FAIL the
+# job, never silently degrade to a "completed" output (2026-12-23 failure
+# report: voice/subtitle/cover intermittently missing in finished videos).
+class QualityGateError(RuntimeError):
+    """Requested feature missing/invalid in output: job must not complete."""
+
+
+def _speech_segments(segs):
+    """Segments that carry speakable text (not punctuation-only)."""
+    out = []
+    for seg in normalize_segments(segs or [], resplit=False):
+        if re.search(r'[^\W_]', str(seg.get('text') or ''), re.UNICODE):
+            out.append(seg)
+    return out
+
+
+def validate_subtitle_file(path, segs=None, duration_seconds=0):
+    """Verify an SRT really covers the speech timeline. Returns report dict.
+
+    Raises QualityGateError when subtitles were requested (this is only
+    called then) but the file is missing/empty, cues are non-monotonic or
+    out of range, or cue count/text does not cover the speech segments.
+    """
+    path = Path(path)
+    if not path.is_file() or path.stat().st_size == 0:
+        raise QualityGateError('Phụ đề đã bật nhưng file phụ đề trống/thiếu; '
+                               'không xuất video thiếu phụ đề.')
+    try:
+        text = path.read_text('utf-8')  # strict: broken encoding must fail
+    except Exception as exc:
+        raise QualityGateError(f'File phụ đề lỗi mã hóa UTF-8: {exc}')
+    cues = _parse_srt(text)
+    if not cues:
+        raise QualityGateError('Phụ đề đã bật nhưng không có câu phụ đề nào '
+                               'đọc được; không xuất video thiếu phụ đề.')
+    prev_start = -1.0
+    for cue in cues:
+        if cue['end'] <= cue['start'] or cue['start'] < prev_start:
+            raise QualityGateError('Phụ đề có mốc thời gian không hợp lệ '
+                                   '(không tăng dần hoặc kết thúc trước bắt đầu).')
+        prev_start = cue['start']
+        if duration_seconds and cue['start'] > float(duration_seconds) + 1.0:
+            raise QualityGateError('Phụ đề có câu nằm ngoài thời lượng video.')
+    speech = _speech_segments(segs) if segs is not None else []
+    if speech:
+        # write_srt normalizes the same way, so cue count must match the
+        # normalized speech lines; a shortfall means lines vanished.
+        expected = len(normalize_segments(segs, resplit=False))
+        if len(cues) < expected:
+            raise QualityGateError(
+                f'Phụ đề thiếu câu: {len(cues)}/{expected} câu thoại có phụ đề.')
+        cue_text = ' '.join(c['text'] for c in cues)
+        missing = [s['text'] for s in speech
+                   if re.sub(r'\s+', ' ', s['text']).strip() not in
+                   re.sub(r'\s+', ' ', cue_text)]
+        if missing:
+            raise QualityGateError(
+                f'Phụ đề thiếu nội dung {len(missing)} câu thoại '
+                f'(ví dụ: {missing[0][:60]}).')
+    return {'cues': len(cues), 'first': cues[0]['start'],
+            'last_end': cues[-1]['end']}
+
+
+def validate_voice_wav(path, segs=None, duration_seconds=0):
+    """Verify the dub WAV contains real, placed voice. Returns report dict.
+
+    Catches: missing/empty file, wrong duration, all-silence mix, and
+    speech segments whose window contains no audible signal. Background
+    audio is mixed at low volume, so a healthy dub clears the RMS floor
+    in every speech window; 100% must be audible.
+    """
+    path = Path(path)
+    if not path.is_file() or path.stat().st_size < 1024:
+        raise QualityGateError('Lồng tiếng đã bật nhưng file giọng đọc '
+                               'thiếu/trống; không xuất video thiếu giọng.')
+    try:
+        import wave as _wave
+        with _wave.open(str(path), 'rb') as w:
+            channels, width, rate, frames = (w.getnchannels(), w.getsampwidth(),
+                                             w.getframerate(), w.getnframes())
+            raw = w.readframes(frames)
+    except Exception as exc:
+        raise QualityGateError(f'File giọng đọc không đọc được: {exc}')
+    if rate <= 0 or frames <= 0 or width != 2:
+        raise QualityGateError('File giọng đọc không có dữ liệu âm thanh hợp lệ.')
+    import numpy as np
+    audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    if channels > 1:
+        audio = audio.reshape(-1, channels).mean(axis=1)
+    wav_dur = len(audio) / float(rate)
+    if duration_seconds and abs(wav_dur - float(duration_seconds)) > max(2.0, 0.05 * float(duration_seconds)):
+        raise QualityGateError(
+            f'Thời lượng giọng đọc ({wav_dur:.1f}s) lệch video '
+            f'({float(duration_seconds):.1f}s); không xuất lệch đồng bộ.')
+    peak = float(np.abs(audio).max()) if len(audio) else 0.0
+    rms = float(np.sqrt(np.mean(np.square(audio)))) if len(audio) else 0.0
+    if peak < 0.01 or rms < 0.0005:
+        raise QualityGateError('Giọng đọc gần như im lặng (không có tiếng thật); '
+                               'không đánh dấu hoàn thành.')
+    speech = _speech_segments(segs) if segs is not None else []
+    audible = 0
+    for seg in speech:
+        a = int(max(0.0, float(seg['start'])) * rate)
+        b = int(min(wav_dur, float(seg.get('voice_end') or seg['end']) + 0.4) * rate)
+        window = audio[a:max(b, a + 1)]
+        if len(window) and float(np.sqrt(np.mean(np.square(window)))) > 0.003:
+            audible += 1
+    if speech and audible < len(speech):
+        raise QualityGateError(
+            f'Giọng đọc thiếu tiếng ở {len(speech) - audible}/{len(speech)} câu; '
+            'không xuất video lồng tiếng không đầy đủ.')
+    return {'duration': round(wav_dur, 2), 'peak': round(peak, 3),
+            'rms': round(rms, 4), 'audible': audible, 'speech': len(speech)}
+
+
+def validate_output_media(path, expected_duration=0, require_audio=False):
+    """Final-output gate: playable container, video stream, duration, audio.
+
+    Audio loudness is measured with volumedetect (decodes the audio track)
+    so a present-but-silent audio stream cannot pass as a dubbed video.
+    """
+    path = Path(path)
+    if not path.is_file() or path.stat().st_size < 1024:
+        raise QualityGateError('Video xuất ra thiếu/trống; không hoàn thành.')
+    info = probe_media(path)
+    if not info.get('vcodec') or not info.get('width') or not info.get('height'):
+        raise QualityGateError('Video xuất ra không có luồng hình hợp lệ.')
+    if not info.get('duration'):
+        raise QualityGateError('Video xuất ra không đọc được thời lượng.')
+    if expected_duration and abs(info['duration'] - float(expected_duration)) > max(1.5, 0.03 * float(expected_duration)):
+        raise QualityGateError(
+            f"Thời lượng video xuất ({info['duration']:.1f}s) lệch nguồn "
+            f"({float(expected_duration):.1f}s).")
+    report = dict(info)
+    if require_audio:
+        if not info.get('acodec'):
+            raise QualityGateError('Video xuất ra thiếu luồng âm thanh '
+                                   '(lồng tiếng/nhạc đã bật).')
+        try:
+            proc = subprocess.run(
+                ['ffmpeg', '-v', 'info', '-i', str(path), '-map', '0:a:0',
+                 '-af', 'volumedetect', '-f', 'null', '-'],
+                capture_output=True, timeout=300, **hidden_subprocess_kwargs())
+            err = proc.stderr.decode('utf-8', 'replace')
+        except Exception as exc:
+            raise QualityGateError(f'Không kiểm tra được âm thanh đầu ra: {exc}')
+        m = re.search(r'mean_volume:\s*(-?[\d.]+) dB', err)
+        x = re.search(r'max_volume:\s*(-?[\d.]+) dB', err)
+        if not m or not x:
+            raise QualityGateError('Không đo được âm lượng đầu ra; '
+                                   'không xác nhận hoàn thành.')
+        report['mean_volume_db'] = float(m.group(1))
+        report['max_volume_db'] = float(x.group(1))
+        if report['max_volume_db'] < -50.0:
+            raise QualityGateError('Âm thanh video xuất gần như im lặng; '
+                                   'không đánh dấu hoàn thành.')
+    return report
+
+
 def make_preview_thumbnail(src, dst, duration=0):
     """Extract a representative (non-black) frame with FFmpeg.
 
@@ -7139,9 +7370,9 @@ def run_unit_checks():
     assert _expand_ocr_line_box((0,1,.02,.7,.9,.1),200)[4]<=.995
     _dd=_dedupe_detections([(0,1,.1,.8,.5,.05,(),.7,'a'),(0,1,.11,.8,.5,.05,(),.95,'b')])
     assert len(_dd)==1 and _dd[0][8]=='b'
-    # Cover contract regression: OCR cover is inpaint-plate or nothing.
-    # With inpaint unavailable, render must go straight to no-cover and
-    # must NEVER attempt an OCR blur stage (the broad-band failure).
+    # Cover contract regression: OCR cover is inpaint-plate or FAIL.
+    # With boxes found but inpaint unavailable, render must raise the
+    # quality gate (never export uncovered, never OCR blur band).
     _saved={k:globals()[k] for k in ('_render_once','choose_video_encoder','ocr_segments_cached','inpaint_ocr_source')}
     _attempts=[]
     def _fake_render_once(*args,**kwargs):
@@ -7153,8 +7384,12 @@ def run_unit_checks():
         globals()['choose_video_encoder']=lambda options=None:'h264_nvenc'
         globals()['ocr_segments_cached']=lambda *a,**k:[(0,4,.2,.82,.6,.05)]
         globals()['inpaint_ocr_source']=lambda *a,**k:None
-        assert render('/tmp','in.mp4','voice.wav','sub.srt','out.mp4',{'cover_mode':'ocr_bbox'})=='ok'
-        assert _attempts==[('none','none','h264_nvenc')],_attempts
+        try:
+            render('/tmp','in.mp4','voice.wav','sub.srt','out.mp4',{'cover_mode':'ocr_bbox'})
+            raise AssertionError('uncovered OCR export must fail the gate')
+        except QualityGateError:
+            pass
+        assert _attempts==[],_attempts
         # With a cleaned plate source, exactly one inpaint stage is tried.
         _attempts.clear()
         globals()['inpaint_ocr_source']=lambda *a,**k:'cleaned.mp4'
@@ -7490,16 +7725,19 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
         except Exception:
             _srt_text = ''
         if '-->' not in _srt_text:
-            # No-speech video: write_srt produced an empty file and the
-            # subtitles filter fails the whole export on it.  Export
-            # without subtitles instead of losing the render.
-            if log:
-                log('Không có câu phụ đề nào; xuất video không phụ đề.')
-            srt_name = None
+            # Subtitles were requested (an SRT was passed in) but there is
+            # nothing to burn.  Silently exporting without subtitles was a
+            # core failure mode; fail so the job is not marked completed.
+            # Callers with genuinely speechless video must not pass an SRT.
+            raise QualityGateError('Không có câu phụ đề nào: phụ đề đã bật nhưng file phụ đề trống; '
+                                   'không xuất video thiếu phụ đề.')
     music = bool(o['music_enabled'] and o['music_file']
                  and (Path(job_dir) / o['music_file']).is_file())
     if o['music_enabled'] and not music:
         raise RuntimeError('Đã bật nhạc nền nhưng không tìm thấy file nhạc. Hãy chọn lại file nhạc.')
+    if wav_name and not (Path(job_dir) / wav_name).is_file():
+        raise QualityGateError('Lồng tiếng đã bật nhưng thiếu file giọng đọc; '
+                               'không xuất video thiếu giọng.')
     threads = 4  # filter graph is CPU-bound; 4 threads still modest RAM
     cmd = ['ffmpeg', '-y', '-v', 'error', '-threads', '4', '-filter_complex_threads', str(threads), '-i', source_name]
     main_idx = None
@@ -7628,18 +7866,26 @@ def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, pro
                 progress=(lambda f: progress(f * 0.3)) if progress else None)
         except CancelledError:
             raise
-        except Exception:
-            cleaned = None
+        except Exception as exc:
+            raise QualityGateError(
+                f'Che text gốc thất bại ({type(exc).__name__}: {exc}); '
+                'không xuất video còn chữ gốc.') from exc
     if o['cover_mode'] == 'ocr_bbox':
         if cleaned:
-            stages = [('inpaint', 'none', cleaned), ('none', 'none', source_name)]
+            # No uncovered fallback stage: if the cleaned-source export
+            # stalls/fails on every encoder the job FAILS instead of
+            # completing with original text visible.
+            stages = [('inpaint', 'none', cleaned)]
+        elif ocr_segs:
+            raise QualityGateError(
+                f'Che text gốc không hoàn thành cho {len(ocr_segs)} vùng chữ; '
+                'không xuất video còn chữ gốc. Thử lại để che tiếp.')
         else:
             if log:
-                log('CẢNH BÁO: che text tự nhiên không khả dụng cho video này; '
-                    'xuất không che (không dùng dải mờ). Chữ gốc có thể còn hiện.')
+                log('OCR không phát hiện chữ gốc nào; xuất không cần che.')
             stages = [('none', 'none', source_name)]
     elif o['cover_mode'] == 'blur':
-        stages = [('detailed', 'blur', source_name), ('none', 'none', source_name)]
+        stages = [('detailed', 'blur', source_name)]
     else:
         stages = [('none', 'none', source_name)]
     last = None
@@ -7651,8 +7897,6 @@ def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, pro
                 continue
             oo = dict(o); oo['cover_mode'] = cover_mode; oo['_cover_stage'] = stage
             if ocr_segs is not None: oo['_ocr_segments'] = ocr_segs
-            if stage == 'none' and o['cover_mode'] != 'none' and log:
-                log('CẢNH BÁO: che text gốc đã bị tắt ở giai đoạn dự phòng cuối; chữ gốc có thể còn hiện. Hãy kiểm tra video xuất.')
             try:
                 return _render_once(job_dir, stage_source, wav_name, srt_name, out_name,
                                     oo, progress, log=log, encoder=encoder)
@@ -7666,8 +7910,8 @@ def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, pro
                         log(f"{encoder} bị đứng khung hình nên bị loại trong giai đoạn này; tự chuyển encoder dự phòng tiếp theo.")
                 if frame0 and stage_index < len(stages) - 1:
                     break  # same graph would stall other encoders too; simplify first
-            except CancelledError:
-                raise
+            except (CancelledError, QualityGateError):
+                raise  # gate/cancel failures are not encoder failures
             except Exception as e:
                 last = e
                 if log:
