@@ -161,10 +161,15 @@ def _translation_fidelity_guards():
                        'number_changed', 'negation_changed', 'must_keep',
                        'wrong_language', 'validate_burned_subtitles',
                        '_tts_speech_likeness_problem',
+                       '_TRANSLATION_GATE_ISSUES', '_is_strong_must_keep',
+                       '_source_number_lang', 'validate_input_video',
+                       '_download_rejection',
                        'TRUNG THỰC TUYỆT ĐỐI'):
             assert needle in pipe, f'translation fidelity guard lost: {needle}'
     if jobs:
-        assert 'fidelity-glossary-v9-langid' in jobs
+        assert 'fidelity-glossary-v10-sign-namegate' in jobs
+        assert '_TRANSLATION_GATE_ISSUES' in jobs
+        assert 'validate_input_video' in jobs
         assert 'try_complete' in jobs
 _translation_fidelity_guards()
 

@@ -546,13 +546,45 @@ def _cookie_unit_check():
         assert classify_cookie_error(msg) == want, msg
         assert 'secret' not in cookie_error_message(want, 'coccoc')
 
+def _download_rejection(info):
+    """Admission reason for a yt-dlp info dict, or None to proceed.
+
+    Checked from metadata before any bytes move: a live stream or a
+    multi-hour video must not download for an hour and then burn
+    ASR/translate spend.  Unknown duration proceeds (the post-download
+    validate_input_video in jobs is the backstop).
+    """
+    info = info or {}
+    if info.get('is_live') or info.get('live_status') == 'is_live':
+        return ('Link là livestream đang phát trực tiếp; hãy chờ phát '
+                'xong rồi dùng link bản ghi lại.')
+    try:
+        dur = float(info.get('duration') or 0)
+    except (TypeError, ValueError):
+        dur = 0
+    if dur > input_max_seconds():
+        return (f'Video dài {dur / 60:.0f} phút, vượt mức tối đa '
+                f'{input_max_seconds() / 60:.0f} phút mỗi job. Hãy cắt '
+                'video thành đoạn ngắn hơn (hoặc tăng '
+                'VDT_MAX_INPUT_SECONDS).')
+    return None
+
+
 def download(url, job_dir, progress=None):
     import yt_dlp
     url = normalize_video_url(url)
+    _rejected = []
+    def _match_filter(info, incomplete=False):
+        reason = _download_rejection(info)
+        if reason:
+            _rejected.append(reason)
+        return reason
     base = {
         'outtmpl': str(Path(job_dir) / 'source.%(ext)s'),
         'format': 'bv*[height<=1080]+ba/b[height<=1080]/b',
         'merge_output_format': 'mp4',
+        'max_filesize': input_max_bytes(),
+        'match_filter': _match_filter,
         'noplaylist': True, 'quiet': True, 'no_warnings': True, 'socket_timeout': 30, 'retries': 3, 'fragment_retries': 3,
         'progress_hooks': [lambda d: progress and progress(min(1,(d.get('downloaded_bytes') or 0)/max(1,d.get('total_bytes') or d.get('total_bytes_estimate') or 1)), d.get('downloaded_bytes'), d.get('total_bytes') or d.get('total_bytes_estimate'), 'byte đã tải')] if progress else [],
     }
@@ -591,6 +623,8 @@ def download(url, job_dir, progress=None):
             raise
     files = [f for f in Path(job_dir).glob('source.*') if f.suffix.lower() in ('.mp4', '.mkv', '.webm', '.mov')]
     if not files:
+        if _rejected:
+            raise RuntimeError(_rejected[0])
         raise RuntimeError('Tải xong nhưng không tìm thấy file video.')
     return files[0].name, (info or {}).get('title') or url
 
@@ -1499,8 +1533,12 @@ _CN_DIGITS = {'零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '兩': 2,
               '九': 9}
 _CN_UNITS = {'十': 10, '百': 100, '千': 1000, '万': 10000, '萬': 10000,
              '亿': 100000000, '億': 100000000}
-_WORD_NUMBERS = {
-    # Romanian (target in the current production workflow)
+# Number words are language-scoped: counting all three languages at
+# once parsed Romanian chant "hai hai hai" as Vietnamese hai=2 (x6=12)
+# and flagged a correct line number_changed. _WORD_NUMBERS (merged)
+# stays only for distinctive-token language voting / legacy callers.
+_WORD_NUMBERS_BY_LANG = {
+ 'ro': {
     'zero': 0, 'unu': 1, 'una': 1, 'doi': 2, 'două': 2, 'doua': 2,
     'trei': 3, 'patru': 4, 'cinci': 5, 'șase': 6, 'sase': 6,
     'șapte': 7, 'sapte': 7, 'opt': 8, 'nouă': 9, 'noua': 9, 'zece': 10,
@@ -1513,12 +1551,14 @@ _WORD_NUMBERS = {
     'saptezeci': 70, 'optzeci': 80, 'nouăzeci': 90, 'nouazeci': 90,
     'sută': 100, 'suta': 100, 'sute': 100, 'întâi': 1, 'intai': 1, 'mie': 1000, 'mii': 1000,
     'milion': 1000000, 'milioane': 1000000,
-    # Vietnamese
+ },
+ 'vi': {
     'không': 0, 'một': 1, 'mốt': 1, 'hai': 2, 'ba': 3, 'bốn': 4,
     'năm': 5, 'lăm': 5, 'sáu': 6, 'bảy': 7, 'tám': 8, 'chín': 9,
     'mười': 10, 'mươi': 10, 'trăm': 100, 'nghìn': 1000, 'ngàn': 1000,
     'triệu': 1000000, 'tỷ': 1000000000,
-    # English
+ },
+ 'en': {
     'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5, 'six': 6,
     'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10, 'eleven': 11,
     'twelve': 12, 'thirteen': 13, 'fourteen': 14, 'fifteen': 15,
@@ -1526,8 +1566,47 @@ _WORD_NUMBERS = {
     'twenty': 20, 'thirty': 30, 'forty': 40, 'fifty': 50, 'sixty': 60,
     'seventy': 70, 'eighty': 80, 'ninety': 90, 'hundred': 100,
     'thousand': 1000, 'million': 1000000, 'billion': 1000000000,
+ },
 }
+_WORD_NUMBERS_BY_LANG.update({
+ 'es': {'cero':0,'uno':1,'dos':2,'tres':3,'cuatro':4,'cinco':5,'seis':6,
+        'siete':7,'ocho':8,'nueve':9,'diez':10,'once':11,'doce':12,
+        'trece':13,'catorce':14,'quince':15,'dieciséis':16,'diecisiete':17,
+        'dieciocho':18,'diecinueve':19,'veinte':20,'treinta':30,
+        'cuarenta':40,'cincuenta':50,'sesenta':60,'setenta':70,
+        'ochenta':80,'noventa':90,'cien':100,'ciento':100,'mil':1000,
+        'millón':1000000,'millones':1000000},
+ 'pt': {'zero':0,'dois':2,'duas':2,'três':3,'quatro':4,'cinco':5,'seis':6,
+        'sete':7,'oito':8,'nove':9,'dez':10,'onze':11,'doze':12,'treze':13,
+        'catorze':14,'quinze':15,'dezesseis':16,'dezessete':17,'dezoito':18,
+        'dezenove':19,'vinte':20,'trinta':30,'quarenta':40,'cinquenta':50,
+        'sessenta':60,'setenta':70,'oitenta':80,'noventa':90,'cem':100,
+        'cento':100,'mil':1000,'milhão':1000000,'milhões':1000000},
+ 'de': {'null':0,'eins':1,'zwei':2,'drei':3,'vier':4,'fünf':5,'sechs':6,
+        'sieben':7,'acht':8,'neun':9,'zehn':10,'elf':11,'zwölf':12,
+        'dreizehn':13,'vierzehn':14,'fünfzehn':15,'sechzehn':16,
+        'siebzehn':17,'achtzehn':18,'neunzehn':19,'zwanzig':20,
+        'dreißig':30,'vierzig':40,'fünfzig':50,'sechzig':60,'siebzig':70,
+        'achtzig':80,'neunzig':90,'hundert':100,'tausend':1000,
+        'million':1000000,'millionen':1000000},
+ 'fr': {'zéro':0,'deux':2,'trois':3,'quatre':4,'cinq':5,'six':6,'sept':7,
+        'huit':8,'neuf':9,'dix':10,'onze':11,'douze':12,'treize':13,
+        'quatorze':14,'quinze':15,'seize':16,'vingt':20,'trente':30,
+        'quarante':40,'cinquante':50,'soixante':60,'cent':100,'mille':1000,
+        'million':1000000,'millions':1000000},
+ 'id': {'nol':0,'satu':1,'dua':2,'tiga':3,'empat':4,'lima':5,'enam':6,
+        'tujuh':7,'delapan':8,'sembilan':9,'sepuluh':10,'sebelas':11,
+        'belas':10,'puluh':10,'ratus':100,'ribu':1000,'juta':1000000},
+})
+_WORD_NUMBERS = {tok: val for _d in _WORD_NUMBERS_BY_LANG.values()
+                 for tok, val in _d.items()}
+_ALL_NUMBER_WORDS_RE = '|'.join(
+    sorted(map(re.escape, _WORD_NUMBERS), key=len, reverse=True))
 _HALF_WORDS = {'jumătate', 'jumatate', 'nửa', 'half'}
+_HALF_WORDS_BY_LANG = {'ro': {'jumătate', 'jumatate'},
+                       'vi': {'nửa'}, 'en': {'half'}, 'es': {'mitad'},
+                       'pt': {'metade'}, 'de': {'halb', 'hälfte'},
+                       'fr': {'moitié', 'demi'}, 'id': {'setengah'}}
 
 
 def _cn_number_value(text):
@@ -1575,47 +1654,97 @@ def _cn_number_value(text):
     return float(total + section + number) if seen else None
 
 
-def _number_values(text):
+def _number_values(text, lang=None):
     """Multiset of numeric values: digits, Chinese numerals, number words.
 
     Comparing values (not merely "some number exists") is what catches
-    六岁 -> "Are 8 ani" and invented numbers.  Spelled-out Romanian /
-    Vietnamese / English numbers count the same as digits.
+    六岁 -> "Are 8 ani" and invented numbers.  Spelled-out numbers count
+    the same as digits, but only in `lang`'s own vocabulary: counting
+    every language at once read Romanian chant "hai hai hai" as
+    Vietnamese hai=2.  lang=None keeps the legacy merged vocabulary for
+    direct callers; a lang with no word table (zh/ja/ko/th) counts
+    digits + Chinese numerals only.  Sign is part of the value:
+    -5 / âm năm / minus cinci / 负五 are -5, never 5.
     """
     from collections import Counter
     src = str(text or '')
+    _words = (_WORD_NUMBERS if lang is None
+              else _WORD_NUMBERS_BY_LANG.get(lang, {}))
+    _half_words = (_HALF_WORDS if lang is None
+                   else _HALF_WORDS_BY_LANG.get(lang, set()))
+    # Mark an explicit negative sign with a private-use sentinel glued to
+    # the number it negates, so every extraction path below (digits,
+    # Chinese numerals, fractions, number words) can apply it by span.
+    # Hyphen only when attached to a digit/Chinese numeral and not
+    # preceded by a word char: "5-10" (range) and "2026-12-24" (date)
+    # stay positive, dialogue dashes never negate a following word.
+    _SIGN = '\ue001'
+    src = re.sub(r'(?:零下|负|負)(?=[零〇一二两兩三四五六七八九十百千万萬亿億点點\d])',
+                 _SIGN, src)
+    src = re.sub(r'(?i)\b(?:âm|minus|negative|negativ|negativă|negativul)'
+                 r'\s+(?=\d|[零〇一二两兩三四五六七八九十百千万萬亿億点點]|(?:'
+                 + _ALL_NUMBER_WORDS_RE + r')\b)', _SIGN, src)
+    src = re.sub(r'(?<![\w])[-−](?=\d|[零〇一二两兩三四五六七八九十百千万萬亿億点點])',
+                 _SIGN, src)
+    def _sign(pos):
+        return -1.0 if pos > 0 and src[pos - 1] == _SIGN else 1.0
     # Vietnamese homographs that are not facts: năm nay (this year, not 5),
     # ba mẹ (parents, not 3), thứ hai (Monday, not 2).  Masking them stops
     # correct lines burning repair calls and being degraded by the repair.
-    src = re.sub(r'(?i)\bnăm\s+(nay|ngoái|trước|sau|kia|đó|ấy)\b', 'thời gian', src)
+    if lang in (None, 'vi'):
+        src = re.sub(r'(?i)\bnăm\s+(nay|ngoái|trước|sau|kia|đó|ấy)\b', 'thời gian', src)
     # năm as the noun "year", not the digit 5: năm 2026, đầu/cuối/mỗi năm,
     # năm mới/học, and durations (ba năm = 3 years, mười năm = 10,
     # năm mươi năm = 50, 3 năm).  Without this the parser summed the
     # digit into the duration (ba năm -> 8) and correct translations
     # were flagged number_changed and sent to repair.  năm tuổi/người/
     # giờ/ngày and tháng năm (May) keep the digit reading.
-    src = re.sub(r'(?i)\bnăm\s+(?=\d{4}\b)', 'thời gian ', src)
-    src = re.sub(r'(?i)\b(đầu|cuối|giữa|mỗi|cả|quanh|hằng|hàng|suốt|trong|vào)\s+năm\b',
-                 r'\1 thời gian', src)
-    src = re.sub(r'(?i)\bnăm\s+(mới|học)\b', 'thời gian', src)
-    src = re.sub(r'(?i)\b(không|một|mốt|hai|ba|bốn|năm|lăm|sáu|bảy|tám|chín|'
-                 r'mười|mươi|trăm|nghìn|ngàn|triệu|tỷ|nửa|\d+)\s+năm\b'
-                 r'(?!\s+(?:mươi|trăm|nghìn|ngàn|triệu|tỷ)\b)',
-                 r'\1 thời gian', src)
-    src = re.sub(r'(?i)\bba\s+(mẹ|bố|má|cha|mẹ chồng|mẹ vợ)\b', 'phụ huynh', src)
-    src = re.sub(r'(?i)\bthứ\s+(hai|ba|tư|năm|sáu|bảy)\b', 'thứ', src)
-    src = re.sub(r'(?i)\bmột\s+(khi|chút|ít|lúc|mình)\b', 'một ít', src)
+        src = re.sub(r'(?i)\bnăm\s+(?=\d{4}\b)', 'thời gian ', src)
+        src = re.sub(r'(?i)\b(đầu|cuối|giữa|mỗi|cả|quanh|hằng|hàng|suốt|trong|vào)\s+năm\b',
+                     r'\1 thời gian', src)
+        src = re.sub(r'(?i)\bnăm\s+(mới|học)\b', 'thời gian', src)
+        src = re.sub(r'(?i)\b(không|một|mốt|hai|ba|bốn|năm|lăm|sáu|bảy|tám|chín|'
+                     r'mười|mươi|trăm|nghìn|ngàn|triệu|tỷ|nửa|\d+)\s+năm\b'
+                     r'(?!\s+(?:mươi|trăm|nghìn|ngàn|triệu|tỷ)\b)',
+                     r'\1 thời gian', src)
+        src = re.sub(r'(?i)\bba\s+(mẹ|bố|má|cha|mẹ chồng|mẹ vợ)\b', 'phụ huynh', src)
+        src = re.sub(r'(?i)\bthứ\s+(hai|ba|tư|năm|sáu|bảy)\b', 'thứ', src)
+        src = re.sub(r'(?i)\bmột\s+(khi|chút|ít|lúc|mình)\b', 'một ít', src)
     # Romanian mai = May only in a date (5 mai, luna mai); mai târziu =
     # later and mai mult = more are not the month, so handle it apart.
-    src = re.sub(r'(?i)(\d{1,2}\s+|luna\s+)mai\b', r'\g<1>5', src)
-    _months = {'ianuarie':1,'februarie':2,'martie':3,'aprilie':4,
-               'iunie':6,'iulie':7,'august':8,'septembrie':9,'octombrie':10,
-               'noiembrie':11,'decembrie':12,'january':1,'february':2,
-               'march':3,'april':4,'june':6,'july':7,'september':9,
-               'october':10,'november':11,'december':12}
-    src = re.sub(r'(?i)\b(' + '|'.join(_months) + r')\b',
-                 lambda m: str(_months[m.group(1).casefold()]), src)
-    src = re.sub(r'(?i)\b(một|o|un)\s+(nửa|jumătate|jumatate)\b', '0,5', src)
+    if lang in (None, 'ro'):
+        src = re.sub(r'(?i)(\d{1,2}\s+|luna\s+)mai\b', r'\g<1>5', src)
+    _months_by_lang = {
+        'ro': {'ianuarie':1,'februarie':2,'martie':3,'aprilie':4,'iunie':6,
+               'iulie':7,'august':8,'septembrie':9,'octombrie':10,
+               'noiembrie':11,'decembrie':12},
+        'en': {'january':1,'february':2,'march':3,'april':4,'june':6,
+               'july':7,'september':9,'october':10,'november':11,
+               'december':12},
+        'es': {'enero':1,'febrero':2,'marzo':3,'abril':4,'mayo':5,'junio':6,
+               'julio':7,'agosto':8,'septiembre':9,'octubre':10,
+               'noviembre':11,'diciembre':12},
+        'pt': {'janeiro':1,'fevereiro':2,'março':3,'abril':4,'maio':5,
+               'junho':6,'julho':7,'agosto':8,'setembro':9,'outubro':10,
+               'novembro':11,'dezembro':12},
+        'de': {'januar':1,'februar':2,'märz':3,'april':4,'mai':5,'juni':6,
+               'juli':7,'august':8,'september':9,'oktober':10,'november':11,
+               'dezember':12},
+        'fr': {'janvier':1,'février':2,'mars':3,'avril':4,'mai':5,'juin':6,
+               'juillet':7,'août':8,'septembre':9,'octobre':10,'novembre':11,
+               'décembre':12},
+        'id': {'januari':1,'februari':2,'maret':3,'april':4,'mei':5,'juni':6,
+               'juli':7,'agustus':8,'september':9,'oktober':10,'november':11,
+               'desember':12}}
+    _months = ({k: v for _d in _months_by_lang.values() for k, v in _d.items()}
+               if lang is None else _months_by_lang.get(lang, {}))
+    if _months:
+        src = re.sub(r'(?i)\b(' + '|'.join(map(re.escape, _months)) + r')\b',
+                     lambda m: str(_months[m.group(1).casefold()]), src)
+    if lang in (None, 'vi'):
+        src = re.sub(r'(?i)\bmột\s+nửa\b', '0,5', src)
+    if lang in (None, 'ro'):
+        src = re.sub(r'(?i)\b(o|un)\s+(jumătate|jumatate)\b', '0,5', src)
     values = []
     # Chinese percent: 百分之六点五 = 6.5 (the % itself is checked apart).
     consumed = []
@@ -1632,11 +1761,13 @@ def _number_values(text):
             continue  # 百分之X is percent, handled below, not X/100 here
         den, num = _cn_number_value(m.group(1)), _cn_number_value(m.group(2))
         if den and num is not None:
-            values.append(round(num / den, 4)); consumed.append(m.span())
+            values.append(round(_sign(m.start()) * num / den, 4))
+            consumed.append(m.span())
     for m in re.finditer(r'百分之([零〇一二两兩三四五六七八九十百千万萬亿億点點]+)', src):
         value = _cn_number_value(m.group(1))
         if value is not None:
-            values.append(round(value, 4)); consumed.append(m.span())
+            values.append(round(_sign(m.start()) * value, 4))
+            consumed.append(m.span())
     # Chinese numerals only where they carry a fact: a unit/measure/age/
     # money/time follows, an ordinal 第 precedes, or the run itself has a
     # place unit/decimal.  一下/一起/一个/一点 are grammar, not numbers.
@@ -1647,7 +1778,8 @@ def _number_values(text):
         before = src[m.start() - 1:m.start()]
         if run == '一' and after in '个個下起点儿些样樣边邊':
             continue
-        factual = (before == '第' or after in '岁歲年个月個月日号號天小时時分钟分鐘秒元块塊钱錢'
+        factual = (before in ('第', _SIGN)
+                   or after in '岁歲年个月個月日号號天小时時分钟分鐘秒元块塊钱錢'
                    '人次倍公里米厘米斤公斤克升毫升楼樓层層%％' or
                    any(ch in run for ch in '十百千万萬亿億点點') or
                    (len(run) >= 2 and after in '，。！？!?；;：:、 '))
@@ -1658,20 +1790,27 @@ def _number_values(text):
             continue
         if after == '半' or src[m.end() + 1:m.end() + 2] == '半':
             value += 0.5  # 六岁半 / 三个半小时: 半 belongs to the value
-        values.append(round(value, 4))
+        values.append(round(_sign(m.start()) * value, 4))
     # Standalone 半 before a time unit is a fact (半小时 = 0.5h); 半夜 is not.
     for _m in re.finditer(r'(?<![零〇一二两兩三四五六七八九十百千万萬亿億0-9个個])半(?=小时|小時|天|年|个月|個月)', src):
-        values.append(0.5)
+        values.append(_sign(_m.start()) * 0.5)
     # Written fractions: 2/3, două treimi, trei sferturi, một nửa handled
     # by the half-word logic below.  Consumed so parts are not recounted.
-    for m in re.finditer(r'(?i)\b([^\W\d_]+|\d+)\s+phần\s+([^\W\d_]+|\d+)\b', src):
-        _n = float(m.group(1)) if m.group(1).isdigit() else _WORD_NUMBERS.get(m.group(1).casefold())
-        _d = float(m.group(2)) if m.group(2).isdigit() else _WORD_NUMBERS.get(m.group(2).casefold())
-        if _n and _d:
-            values.append(round(_n / _d, 4)); consumed.append(m.span())
-    _den_words = {'treimi': 3, 'sferturi': 4, 'cincimi': 5, 'șesimi': 6,
-                  'sesimi': 6, 'șeptimi': 7, 'septimi': 7, 'optimi': 8,
-                  'noimi': 9, 'zecimi': 10, 'thirds': 3, 'quarters': 4}
+    if lang in (None, 'vi'):
+        for m in re.finditer(r'(?i)\b([^\W\d_]+|\d+)\s+phần\s+([^\W\d_]+|\d+)\b', src):
+            _vi = _WORD_NUMBERS_BY_LANG['vi']
+            _n = float(m.group(1)) if m.group(1).isdigit() else _vi.get(m.group(1).casefold())
+            _d = float(m.group(2)) if m.group(2).isdigit() else _vi.get(m.group(2).casefold())
+            if _n and _d:
+                values.append(round(_sign(m.start()) * _n / _d, 4))
+                consumed.append(m.span())
+    _den_by_lang = {'ro': {'treimi': 3, 'sferturi': 4, 'cincimi': 5,
+                           'șesimi': 6, 'sesimi': 6, 'șeptimi': 7,
+                           'septimi': 7, 'optimi': 8, 'noimi': 9,
+                           'zecimi': 10},
+                    'en': {'thirds': 3, 'quarters': 4}}
+    _den_words = ({k: v for _d in _den_by_lang.values() for k, v in _d.items()}
+                  if lang is None else _den_by_lang.get(lang, {}))
     for m in re.finditer(r'(\d+)\s*/\s*(\d+)', src):
         _a, _b = int(m.group(1)), int(m.group(2))
         # 23/12 and 12/23 are dates, not fractions: both parts are facts.
@@ -1679,14 +1818,17 @@ def _number_values(text):
                 or re.search(r'(?i)(ngày|tháng)\s*$', src[:m.start()]):
             values.extend([float(_a), float(_b)]); consumed.append(m.span()); continue
         if int(m.group(2)):
-            values.append(round(int(m.group(1)) / int(m.group(2)), 4))
+            values.append(round(_sign(m.start()) * int(m.group(1))
+                                / int(m.group(2)), 4))
             consumed.append(m.span())
-    for m in re.finditer(r'\b([^\W\d_]+)\s+(' + '|'.join(_den_words) + r')\b',
-                         src.casefold(), flags=re.UNICODE):
-        num = _WORD_NUMBERS.get(m.group(1))
-        if num:
-            values.append(round(num / _den_words[m.group(2)], 4))
-            consumed.append(m.span())
+    if _den_words:
+        for m in re.finditer(r'\b([^\W\d_]+)\s+(' + '|'.join(_den_words) + r')\b',
+                             src.casefold(), flags=re.UNICODE):
+            num = _words.get(m.group(1))
+            if num:
+                values.append(round(_sign(m.start()) * num
+                                    / _den_words[m.group(2)], 4))
+                consumed.append(m.span())
     # Arabic digits, Romanian/Vietnamese decimal comma and thousand dots.
     for m in re.finditer(r'\d+(?:[.,]\d+)*', src):
         if any(a <= m.start() < b for a, b in consumed):
@@ -1699,34 +1841,63 @@ def _number_values(text):
                 value = float(raw.replace(',', '.'))
         except ValueError:
             continue
-        values.append(round(value, 4))
+        values.append(round(_sign(m.start()) * value, 4))
     # Number words with simple compounds (douăzeci și unu, hai mươi mốt,
     # twenty-one, două sute).  Connectors only join number words.
     _word_src = list(src.casefold())
     for a, b in consumed:
         for i in range(max(0, a), min(len(_word_src), b)):
             _word_src[i] = ' '
-    tokens = re.findall(r"[^\W\d_]+(?:-[^\W\d_]+)?", ''.join(_word_src), flags=re.UNICODE)
+    _word_text = ''.join(_word_src).replace(_SIGN, ' zznegsignzz ')
+    tokens = re.findall(r"[^\W\d_]+(?:-[^\W\d_]+)?", _word_text, flags=re.UNICODE)
     flat = []
     for tok in tokens:
         flat.extend(tok.split('-'))
+    # Chant/stutter: the same number word 3+ times in a row ("hai hai
+    # hai", "trei trei trei") is vocalisation, not a summed quantity.
+    # Collapsing on both sides keeps a faithful chant number-neutral;
+    # a genuine count repeated in source and target collapses equally.
+    _collapsed, _i = [], 0
+    while _i < len(flat):
+        _j = _i
+        while _j < len(flat) and flat[_j] == flat[_i]:
+            _j += 1
+        if _j - _i >= 3 and flat[_i] in _words:
+            _collapsed.append('zzchantzz')
+        else:
+            _collapsed.extend(flat[_i:_j])
+        _i = _j
+    flat = _collapsed
+    _connectors = {'ro': {'și', 'si'}, 'vi': {'và', 'lẻ', 'linh'},
+                   'en': {'and'}, 'es': {'y'}, 'pt': {'e'}, 'de': {'und'},
+                   'fr': {'et'}, 'id': {'dan'}}
+    _connectors = (set().union(*_connectors.values()) if lang is None
+                   else _connectors.get(lang, set()))
     total = current = 0.0
     in_number = False
     half = False
+    half_negative = False
+    pending_negative = False
     last_digit = None  # unit digit just added, for the mươi tens fix
     def flush():
-        nonlocal total, current, in_number, last_digit
+        nonlocal total, current, in_number, last_digit, pending_negative
         if in_number:
-            values.append(round(total + current, 4))
+            _v = total + current
+            values.append(round(-_v if pending_negative else _v, 4))
         total = current = 0.0; in_number = False; last_digit = None
+        pending_negative = False
     for tok in flat:
-        if tok in _HALF_WORDS or tok == 'rưỡi':
+        if tok == 'zznegsignzz':
+            flush(); pending_negative = True; continue
+        if tok in _half_words or (tok == 'rưỡi' and lang in (None, 'vi')):
+            if pending_negative and not in_number:
+                half_negative = True
             half = True; flush(); continue
-        if tok in ('și', 'si', 'và', 'and', 'lẻ', 'linh') and in_number:
+        if tok in _connectors and in_number:
             continue  # một nghìn không trăm lẻ năm = 1005, one number
-        if tok not in _WORD_NUMBERS:
+        if tok not in _words:
             flush(); continue
-        value = _WORD_NUMBERS[tok]
+        value = _words[tok]
         if tok == 'mươi' and last_digit:
             # hai mươi = 20, bốn trăm năm mươi = 450: the digit before
             # mươi is tens, not units (parser used to give 215/421).
@@ -1748,29 +1919,86 @@ def _number_values(text):
     if half:
         integers = [i for i, v in enumerate(values) if float(v).is_integer()]
         if integers:
-            values[integers[-1]] = round(values[integers[-1]] + 0.5, 4)
+            _last = values[integers[-1]]
+            values[integers[-1]] = round(
+                _last - 0.5 if _last < 0 else _last + 0.5, 4)
         else:
-            values.append(0.5)
+            values.append(-0.5 if half_negative else 0.5)
     return Counter(values)
 
 
 def _must_keep_terms(text):
     """Latin proper names / brands / codes that must survive verbatim."""
     src = str(text or '')
-    terms = []
     patterns = (
-        r'\b[A-ZĂÂÎȘȚ][a-zăâîșț]+(?: [A-ZĂÂÎȘȚ][a-zăâîșț]+)+\b',  # Qiu Shui
-        r'\b[A-Z][a-z]+[A-Z][A-Za-z]*\b',                            # iPhone-like
-        r'\b[A-Z]{2,}(?:[- ][A-Z0-9]{1,})*\b',                       # acronyms
-        r'\b[A-Za-z]+[- ][A-Z0-9]+\b',                               # model codes
+        # (?<![-\w]): "Jean-Luc Qiu Shui" must not yield "Luc Qiu Shui".
+        r'(?<![-\w])[A-ZĂÂÎȘȚ][a-zăâîșț]+(?: [A-ZĂÂÎȘȚ][a-zăâîșț]+)+\b',
+        r'\b[A-ZĂÂÎȘȚ][a-zăâîșț]+(?:-[A-ZĂÂÎȘȚ][a-zăâîșț]+)+\b',  # Jean-Luc
+        r'\b(?:[A-Z][a-z]+|[a-z]+)[A-Z][A-Za-z]*\b',                 # iPhone, DeepSeek
+        r'\b[A-Z]{2,}(?:-[A-Z0-9]{1,})*\b',                          # acronyms
+        # Model codes only when the tail carries a digit or is a lone
+        # letter (iPhone 15, Galaxy S24, Model X): "Shui NASA" is a
+        # name next to an acronym, not one must-keep phrase.
+        r'\b[A-Za-z]+(?:[- ][A-Z]?\d[A-Za-z0-9]*|[- ][A-Z])\b',
         r'\b[A-Za-z]+\d+(?:[-.][A-Za-z0-9]+)*\b',                    # RTX3050, X2
     )
+    found = []
     for pattern in patterns:
-        for term in re.findall(pattern, src):
-            term = term.strip()
-            if len(term) >= 3 and term.casefold() not in {t.casefold() for t in terms}:
-                terms.append(term)
+        for m in re.finditer(pattern, src):
+            term = m.group(0).strip()
+            if len(term) >= 3:
+                found.append((m.span(), term))
+    # Longest span wins; overlapping sub-terms (iPhone inside
+    # "iPhone 15") are dropped so one rename is one issue, and a
+    # faithful rendering is not failed for a phrase nobody said.
+    terms, kept_spans = [], []
+    for span, term in sorted(found, key=lambda x: -(x[0][1] - x[0][0])):
+        if any(span[0] < b and a < span[1] for a, b in kept_spans):
+            continue
+        if term.casefold() in {t.casefold() for t in terms}:
+            continue
+        kept_spans.append(span); terms.append(term)
     return terms
+
+
+def _is_strong_must_keep(term):
+    """Terms whose loss/rename is a release-gating fact change.
+
+    Multi-word names (Qiu Shui), digit-bearing codes (RTX3050,
+    iPhone 15) and CamelCase brands (iPhone, DeepSeek) must survive
+    verbatim.  A bare acronym stays repair-only: acronyms legitimately
+    localise (UN -> ONU) and gating them failed correct jobs.  A single
+    capitalised word is likewise repair-only (sentence-initial grammar
+    words and localised spellings are too common to gate on).
+    """
+    term = str(term or '').strip()
+    if not term:
+        return False
+    if any(ch.isdigit() for ch in term):
+        return True
+    if re.search(r'[a-zăâîșț][A-ZĂÂÎȘȚ]', term):
+        return True  # CamelCase
+    words = term.split()
+    if len(words) >= 2 and not all(w.isupper() for w in words):
+        return True  # multi-word name, not an acronym phrase
+    if '-' in term and re.search(r'-[A-ZĂÂÎȘȚ]', term):
+        return True  # Jean-Luc
+    return False
+
+
+# Issue labels that must FAIL the job (after repair attempts) instead of
+# completing with wrong subtitle+voice.  name_or_brand_changed is only
+# emitted as hard for strong terms (see _is_strong_must_keep), and
+# possible_dropped_content only as hard for long sources truncated
+# below 0.35x, so gating both no longer blocks legit localisation or
+# concise-but-complete lines.  Shared by pipeline.translate() and the
+# jobs-layer cached-translation check so the two gates cannot drift.
+_TRANSLATION_GATE_ISSUES = frozenset({
+    'empty', 'source_text_left', 'provider_artifact', 'repetition',
+    'number_changed', 'percent_dropped', 'negation_changed',
+    'name_or_brand_changed', 'question_changed',
+    'possible_dropped_content', 'duplicate_of_other_line',
+    'wrong_language'})
 
 
 def _translation_glossary(segs):
@@ -1981,6 +2209,40 @@ def _wrong_language_aggregate(texts, target_code):
     return None
 
 
+def _source_number_lang(text):
+    """Language whose number words to count in a source line.
+
+    CJK sources count digits/Chinese numerals only ('zh').  Otherwise
+    stopword/diacritic evidence plus distinctive number-word tokens
+    vote among the supported Latin languages; a lone distinctive token
+    ("five people", "cinci oameni") still decides, because that token
+    is exactly the fact being checked.  No evidence -> 'zh' (digits
+    only), never the merged vocabulary that read Romanian "hai" as
+    Vietnamese 2.
+    """
+    text = str(text or '')
+    cjk = sum(1 for ch in text if '\u3400' <= ch <= '\u9fff')
+    latin = sum(1 for ch in text if ch.isalpha() and ord(ch) < 0x250)
+    if cjk >= 2 and cjk >= latin:
+        return 'zh'
+    scores, words = _language_scores(text)
+    totals = {}
+    for lang, table in _WORD_NUMBERS_BY_LANG.items():
+        # A token votes when every language using it agrees on the
+        # value (cinco = 5 in es and pt alike); counting it for both
+        # is harmless because either winner parses the same fact.
+        distinctive = {tok for tok, val in table.items()
+                       if all(t[tok] == val for t in
+                              _WORD_NUMBERS_BY_LANG.values() if tok in t)}
+        votes = len({w for w in words if w in distinctive})
+        totals[lang] = scores.get(lang, 0.0) + 2.0 * votes
+    if totals:
+        best_lang, best = max(totals.items(), key=lambda kv: kv[1])
+        if best >= 2.0:
+            return best_lang
+    return 'zh'
+
+
 def _translation_issues(source, translated, target_code='ro'):
     """(hard, soft) issue labels for one translated line.
 
@@ -2001,7 +2263,8 @@ def _translation_issues(source, translated, target_code='ro'):
         soft.append('too_long_for_slot')
     # Numbers: exact value multiset, both directions (changed, dropped
     # and invented numbers are all major mistranslations).
-    want, have = _number_values(src), _number_values(text)
+    want = _number_values(src, _source_number_lang(src))
+    have = _number_values(text, target_code)
     if want != have:
         # A lone spelled "một/one" is often just an article; do not burn a
         # repair on it when the source carried no number at all.
@@ -2015,10 +2278,16 @@ def _translation_issues(source, translated, target_code='ro'):
     if re.search(r'百分|%|％', src) and not re.search(
             r'(?i)%|\b(procent|percent|phần trăm)\b', text):
         hard.append('percent_dropped')
-    for term in _must_keep_terms(src):
-        if term.casefold() not in text.casefold():
-            hard.append('name_or_brand_changed')
-            break
+    _missing_terms = [t for t in _must_keep_terms(src)
+                      if t.casefold() not in text.casefold()]
+    if any(_is_strong_must_keep(t) for t in _missing_terms):
+        # Renamed protagonist / dropped brand code: gating (see
+        # _TRANSLATION_GATE_ISSUES), not repair-and-ship-anyway.
+        hard.append('name_or_brand_changed')
+    elif _missing_terms:
+        # Bare acronym / single capitalised word: may be legit
+        # localisation, so repair-hint only, never a job failure.
+        soft.append('name_or_brand_changed')
     # Idioms like 未必/无所谓/没关系/不错 carry no main-clause negation in
     # Chinese, yet their natural Romanian rendering uses "nu"
     # ("Nu neapărat", "Nu contează", "Nu e nimic", "Nu e rău").
@@ -2047,27 +2316,56 @@ def _translation_issues(source, translated, target_code='ro'):
         hard.append('wrong_language')
     if text.casefold() == src.strip().casefold() and len(text) > 3:
         soft.append('untranslated')
-    if re.search(r'(?i)\b(json|translation|translated text|here is|as an ai)\b|[{}\[\]]', text):
+    # A token that is in the source dialogue is content, not provider
+    # leakage: "nói về JSON" -> "despre JSON" is a correct line.
+    # Exemption is per matched token, so a JSON blob around legit
+    # dialogue still flags on its braces.
+    _src_low = src.casefold()
+    _artifact = False
+    for _m in re.finditer(
+            r'(?i)\b(json|translation|translated text|here is|as an ai)\b'
+            r'|[{}\[\]]', text):
+        if _m.group(0).casefold() not in _src_low:
+            _artifact = True
+            break
+    if _artifact:
         hard.append('provider_artifact')
     # Provider refusal/error text must never become subtitle/voice.
     # Apology dialogue is exempt: source xin lỗi -> îmi pare rău is real.
-    if 'xin lỗi' not in src.casefold() and re.search(
+    for _m in re.finditer(
             r'(?i)\b(xin lỗi|tôi không thể|không thể dịch|'
             r"i (?:cannot|can't|am unable)|unable to translate|"
             r'rate limit|quota exceeded|invalid api key)\b', text):
-        hard.append('provider_artifact')
-    words = [w.casefold() for w in re.findall(r'[^\W\d_]+', text, flags=re.UNICODE)]
-    if len(words) >= 6:
+        if _m.group(0).casefold() not in _src_low:
+            if 'provider_artifact' not in hard:
+                hard.append('provider_artifact')
+            break
+    def _repetitive(_t):
+        _w = [w.casefold() for w in
+              re.findall(r'[^\W\d_]+', _t, flags=re.UNICODE)]
+        if len(_w) < 6:
+            return False
         from collections import Counter
-        most = Counter(words).most_common(1)[0][1]
-        bigrams = list(zip(words, words[1:]))
-        if most / len(words) > 0.45 or \
-                (bigrams and Counter(bigrams).most_common(1)[0][1] >= 3):
-            hard.append('repetition')
+        _most = Counter(_w).most_common(1)[0][1]
+        _bigrams = list(zip(_w, _w[1:]))
+        return (_most / len(_w) > 0.45
+                or (_bigrams
+                    and Counter(_bigrams).most_common(1)[0][1] >= 3))
+    # Legit chant/laughter in the source ("hai hai hai...") faithfully
+    # rendered is not a provider loop; only flag repetition the source
+    # does not already contain.
+    if _repetitive(text) and not _repetitive(src):
+        hard.append('repetition')
     src_units, dst_units = _text_units(src), _text_units(text)
     if src_units >= 12 and dst_units > src_units * 2.6:
         soft.append('possible_added_content')
-    if src_units >= 20 and dst_units < src_units * 0.35:
+    if src_units >= 30 and dst_units < src_units * 0.35:
+        # Long source summarised to under a third: summary-style
+        # truncation is a missing-content failure, not style drift.
+        # The 30-unit floor keeps short lines (where a terse rendering
+        # is legitimately <0.35x) out of the hard gate.
+        hard.append('possible_dropped_content')
+    elif src_units >= 20 and dst_units < src_units * 0.35:
         soft.append('possible_dropped_content')
     return hard, soft
 
@@ -2207,7 +2505,9 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
             if i in best:
                 hard, soft = issues_for(i)  # incl. duplicate_of_other_line
             return {
-                'numbers': sorted(_number_values(batch[i]['text']).elements()),
+                'numbers': sorted(_number_values(
+                    batch[i]['text'],
+                    _source_number_lang(batch[i]['text'])).elements()),
                 'must_keep': _must_keep_terms(batch[i]['text']),
                 **({'fix': hard + soft, 'previous': best[i]} if i in best and (hard or soft) else {}),
             }
@@ -2437,8 +2737,7 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
                     # into a Romanian subtitle+voice and completed.
                     if cand and not (set(_translation_issues(
                             batch[i], cand, target_code)[0])
-                            & {'wrong_language', 'source_text_left',
-                               'provider_artifact', 'empty'}):
+                            & _TRANSLATION_GATE_ISSUES):
                         best[i]=cand; best_score[i]=min(best_score.get(i,4.0),4.0)
                     elif exc: last_err=exc
 
@@ -2460,17 +2759,15 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
             _gate_counts['hard'] += sum(
                 1 for i in range(len(batch))
                 # Major fidelity errors are release-blocking, not just
-                # unusable lines: a persistent wrong number/negation or a
-                # duplicated line for a different source must FAIL (retry
+                # unusable lines: a persistent wrong number/negation, a
+                # renamed protagonist (strong must-keep term), a dropped
+                # question or a truncated long line must FAIL (retry
                 # from checkpoint) instead of completing with wrong
-                # subtitle+voice. name_or_brand_changed/question_changed
-                # stay repair+log only (legit acronym localisation /
-                # punctuation drift would otherwise block whole jobs).
-                if set(issues_for(i)[0]) & {'empty', 'source_text_left',
-                                            'provider_artifact', 'repetition',
-                                            'number_changed', 'percent_dropped',
-                                            'negation_changed',
-                                            'duplicate_of_other_line', 'wrong_language'})
+                # subtitle+voice. Weak name changes (bare acronym /
+                # single capitalised word) are soft in
+                # _translation_issues, so legit localisation still
+                # completes; see _TRANSLATION_GATE_ISSUES.
+                if set(issues_for(i)[0]) & _TRANSLATION_GATE_ISSUES)
         if provider_down and fallback:
             with _partial_lock:
                 _transient_fallback[0] += fallback
@@ -2744,6 +3041,50 @@ def _voice_gender(lang, voice):
 
 def _gtts_marker(lang, gender):
     return f'gtts-{lang}-{"male-pitch" if gender == "male" else "female"}'
+
+
+def _voice_set(value):
+    """Normalize a voice / voice collection to a set of voice names.
+
+    A line synthesized from several parts/clauses can contain more than
+    one voice (Edge fallback or gTTS kicking in mid-line), so every
+    layer above _synth_chunk must carry the SET of voices actually
+    used, never just the last part's voice -- returning only the last
+    one made intra-line mixing invisible to build_dub's consistency
+    gate (adversarial P0-4). Accepts None, a single name, an iterable
+    of names, or the comma-joined .voice-file encoding.
+    """
+    if not value:
+        return set()
+    if isinstance(value, str):
+        return {v.strip() for v in re.split(r'[,\n;]', value) if v.strip()}
+    out = set()
+    for item in value:
+        out |= _voice_set(item)
+    return out
+
+
+def _encode_voice_set(voices):
+    """Encode a voice set for a .voice sidecar file (comma-joined).
+
+    Backward compatible: a single voice encodes to exactly the old
+    plain-name format, so existing cached .voice files stay readable.
+    """
+    return ','.join(sorted(_voice_set(voices)))
+
+
+def _read_voice_file(path):
+    try:
+        return _voice_set(Path(path).read_text('utf-8'))
+    except Exception:
+        return set()
+
+
+def _write_voice_file(path, voices):
+    try:
+        Path(path).write_text(_encode_voice_set(voices), encoding='utf-8')
+    except OSError:
+        pass
 
 
 def _audio_sample_rate(path):
@@ -3152,12 +3493,19 @@ def _validate_tts_clip(path, text, label='Giọng đọc', audio=None):
     return dur
 
 
-def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọc', lang=None, prefer_gtts=False, tuning=None, cached_voice=None, gender=None):
+def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọc', lang=None, prefer_gtts=False, tuning=None, cached_voice=None, gender=None, force_voice=None):
     """Tạo giọng đọc cho một câu; dùng lại cache, chia đoạn dài, đổi giọng khi lỗi.
 
-    Trả về giọng đã tạo thành công để câu sau ưu tiên giọng đó (tránh quay lại
-    giọng đang quá tải và giữ giọng nhất quán). File `out` hợp lệ sẵn có được
-    dùng lại nguyên vẹn, nên bấm Thử lại sẽ chạy tiếp từ câu chưa xong.
+    Trả về SET mọi giọng thực tế đã dùng trong clip (một câu dài chia
+    đoạn có thể lẫn giọng Edge dự phòng/gTTS giữa các đoạn; trả chỉ
+    giọng đoạn cuối từng khiến gate nhất quán của build_dub không thấy
+    phần lẫn -- P0-4). File `out` hợp lệ sẵn có được dùng lại nguyên
+    vẹn, nên bấm Thử lại sẽ chạy tiếp từ câu chưa xong.
+
+    force_voice: redo cả câu trong đúng một giọng đã khóa (giọng Edge
+    hoặc marker gTTS). Cache toàn câu/từng đoạn chỉ được dùng lại khi
+    set giọng đã ghi đúng bằng {force_voice}; đoạn cache lẫn giọng
+    khác bị xóa và tạo lại, không nối tiếp audio lẫn giọng.
     """
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -3169,11 +3517,27 @@ def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọ
         cand=[v for v in cand if v.startswith(VOICE_LOCALES[lang]+'-') and _voice_gender(lang, v) == gender]
         if not cand: cand = _voice_candidates(lang, gender)
     state = _tts_job_state(prefer_gtts)
-    if _valid_audio(out) and cached_voice and cached_voice not in cand and cached_voice != _gtts_marker(lang, gender):
-        # Cache cũ có thể chứa giọng khác giới do lỗi dự phòng trước đây.
-        out.unlink(missing_ok=True)
-        cached_voice = None
-    if _valid_audio(out) and not cached_voice:
+    marker = _gtts_marker(lang, gender) if lang else None
+    if force_voice:
+        if str(force_voice).startswith('gtts-'):
+            if force_voice != marker:
+                raise ValueError(f'Giọng gTTS ép buộc không khớp ngôn ngữ/giới: {force_voice}')
+            state['prefer_gtts'] = True
+        elif force_voice in cand:
+            cand = [force_voice]
+        else:
+            # Fail closed: never silently redo in a different voice
+            # than the one the consistency gate locked.
+            raise ValueError(f'Giọng ép buộc không thuộc ứng viên cùng giới: {force_voice}')
+    cached_voices = _voice_set(cached_voice)
+    if _valid_audio(out) and cached_voices and (
+            (force_voice and cached_voices != {force_voice})
+            or any(v not in cand and v != marker for v in cached_voices)):
+        # Cache cũ có thể chứa giọng khác giới/lẫn giọng do lỗi dự
+        # phòng trước đây; xóa cả đoạn con để retry không nối lại.
+        _evict_tts_cache(out)
+        cached_voices = set()
+    if _valid_audio(out) and not cached_voices:
         # A cached clip with no recorded voice must never be reused on a
         # guessed voice: it may be the other gender/backend from an old
         # run (clause parts whose .voice file was lost hit exactly this).
@@ -3186,11 +3550,11 @@ def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọ
         _validate_tts_clip(out, text, label)
         # Cache không tự cho biết giọng đã tạo; caller có file .voice thì
         # truyền vào để không ghi đè dấu gTTS bằng giọng Edge đầu danh sách.
-        if cached_voice:
-            if str(cached_voice).startswith('gtts-'):
+        if cached_voices:
+            if any(v.startswith('gtts-') for v in cached_voices):
                 state['prefer_gtts'] = True
-            return cached_voice
-        return _gtts_marker(lang, gender) if state['prefer_gtts'] and lang else cand[0]
+            return set(cached_voices)
+        return {marker} if state['prefer_gtts'] and marker else {cand[0]}
     chunks = _tts_chunks(text)
     if not chunks or not re.search(r'[^\W_]', text, re.UNICODE):
         raise RuntimeError(f'{label} không có nội dung đọc được (chỉ có dấu câu/ký tự đặc biệt).')
@@ -3198,36 +3562,45 @@ def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọ
         used = _synth_chunk(chunks[0], cand, out, tries, log, label, lang=lang, prefer_gtts=state, tuning=tuning, gender=gender)
         _validate_tts_clip(out, chunks[0], label)
         _tts_pause()
-        return used
+        return _voice_set(used)
     parts = []
-    used = _gtts_marker(lang, gender) if state['prefer_gtts'] and lang else cand[0]
+    used_voices = set()
+    last_voice = marker if state['prefer_gtts'] and marker else cand[0]
     for idx, chunk in enumerate(chunks):
         digest = hashlib.sha256(chunk.encode('utf-8')).hexdigest()[:12]
         part = out.with_name(f'{out.stem}.part{idx + 1}-{digest}.mp3')
         part_voice = part.with_name(part.name + '.voice')
-        if _valid_audio(part) and part_voice.is_file():
-            saved_part_voice = part_voice.read_text('utf-8').strip()
-            if saved_part_voice and saved_part_voice not in cand and saved_part_voice != _gtts_marker(lang, gender):
-                part.unlink(missing_ok=True); part_voice.unlink(missing_ok=True); saved_part_voice = ''
-            if saved_part_voice:
-                used = saved_part_voice
-                if used.startswith('gtts-'):
-                    state['prefer_gtts'] = True
-        if not _valid_audio(part):  # đoạn đã xong từ lần chạy trước được giữ lại
-            rotated = cand[cand.index(used):] + cand[:cand.index(used)] if used in cand else cand
+        saved_part_voices = _read_voice_file(part_voice) \
+            if part_voice.is_file() else set()
+        if saved_part_voices and (
+                (force_voice and saved_part_voices != {force_voice})
+                or any(v not in cand and v != marker
+                       for v in saved_part_voices)):
+            part.unlink(missing_ok=True); part_voice.unlink(missing_ok=True)
+            saved_part_voices = set()
+        if _valid_audio(part) and not saved_part_voices:
+            # Cached part with no recorded voice: unknown backend/
+            # gender, never reuse it on a guessed voice.
+            part.unlink(missing_ok=True); part_voice.unlink(missing_ok=True)
+        if _valid_audio(part):
+            used_voices |= saved_part_voices
+            if any(v.startswith('gtts-') for v in saved_part_voices):
+                state['prefer_gtts'] = True
+            if len(saved_part_voices) == 1:
+                last_voice = next(iter(saved_part_voices))
+        else:  # đoạn đã xong từ lần chạy trước được giữ lại ở trên
+            rotated = cand[cand.index(last_voice):] + cand[:cand.index(last_voice)] if last_voice in cand else cand
             used = _synth_chunk(chunk, rotated, part, tries, log,
                                  f'{label} (đoạn {idx + 1}/{len(chunks)})',
                                  lang=lang, prefer_gtts=state, tuning=tuning, gender=gender)
-            try:
-                part_voice.write_text(used, encoding='utf-8')
-            except OSError:
-                pass
+            used_voices |= _voice_set(used)
+            last_voice = used
+            _write_voice_file(part_voice, used)
             _tts_pause()
         _validate_tts_clip(part, chunk, f'{label} (đoạn {idx + 1}/{len(chunks)})')
         parts.append(part)
     _concat_mp3(parts, out)
-    return used
-
+    return used_voices
 
 def decode(path, tempo=1.0, cwd=None):
     cmd = ['ffmpeg', '-v', 'error', '-i', str(path)]
@@ -3262,8 +3635,19 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
     bg_future = bg_pool.submit(decode, source)
     tuning = voice_tuning(voice_profile, voice_rate, voice_pitch, voice_volume)
     gender = 'male' if gender == 'male' else 'female'
-    candidates = [locked_voice] if locked_voice and _voice_gender(lang, locked_voice) == gender else _voice_candidates(lang, gender, profile=voice_profile)
-    log(f"Giọng đã chọn: {'nam' if gender == 'male' else 'nữ'} ({lang}); giọng Edge chính: {candidates[0]}. Dự phòng chỉ dùng giọng cùng giới.")
+    # Locked voice first, then the remaining same-gender candidates
+    # (P1-10): locking to [locked_voice] alone made the en same-gender
+    # fallbacks unreachable, so one overloaded voice downgraded the
+    # whole video to gTTS instead of rotating. The consistency gate
+    # below still unifies any mid-video switch to one voice.
+    if locked_voice and _voice_gender(lang, locked_voice) == gender:
+        candidates = [locked_voice] + [
+            v for v in _voice_candidates(lang, gender, profile=voice_profile)
+            if v != locked_voice]
+    else:
+        candidates = _voice_candidates(lang, gender, profile=voice_profile)
+    log(f"Giọng đã chọn: {'nam' if gender == 'male' else 'nữ'} ({lang}); giọng Edge chính: {candidates[0]}. Dự phòng cùng giới: {', '.join(candidates[1:]) or 'không có (chỉ một giọng)'}."
+)
     tts_state = _tts_job_state()
     shared = os.environ.get('VDT_TTS_CACHE')
     cache_dir = Path(shared) if shared else work / 'tts_cache'
@@ -3272,7 +3656,7 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
     for i, seg in enumerate(segs):
         text = re.sub(r'\s+', ' ', str(seg['text'] or '')).strip()
         if not re.search(r'[^\W_]', text, re.UNICODE):
-            items.append((i, seg, text, None, '', False, None))
+            items.append((i, seg, text, None, set(), False, None))
             continue
         plan = prosody_plan(text, voice_profile, i, len(segs), tuning)
         digest = hashlib.sha256(
@@ -3283,82 +3667,121 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         clip = cache_dir / f'tts_{lang}_{digest}.mp3'
         was_cached = _valid_audio(clip)
         voice_file = clip.with_name(clip.name + '.voice')
-        saved_voice = ''
+        saved_voices = set()
         if was_cached and not voice_file.is_file():
             # Never guess the voice of a cached clip: regenerate it.
             clip.unlink(missing_ok=True); was_cached = False
         if was_cached and voice_file.is_file():
-            saved_voice = voice_file.read_text('utf-8').strip()
-            if saved_voice and saved_voice not in candidates and saved_voice != _gtts_marker(lang, gender):
+            # .voice may encode a SET (mixed-voice line); any foreign
+            # voice in the set poisons the whole cached clip.
+            saved_voices = _read_voice_file(voice_file)
+            if saved_voices and any(
+                    v not in candidates and v != _gtts_marker(lang, gender)
+                    for v in saved_voices):
                 clip.unlink(missing_ok=True); voice_file.unlink(missing_ok=True)
-                was_cached = False; saved_voice = ''
-            if saved_voice.startswith('gtts-'):
+                was_cached = False; saved_voices = set()
+            if any(v.startswith('gtts-') for v in saved_voices):
                 tts_state['prefer_gtts'] = True
-        items.append((i, seg, text, clip, saved_voice, was_cached, plan))
+        items.append((i, seg, text, clip, saved_voices, was_cached, plan))
 
     if tts_state.get('prefer_gtts'):
         unified = []
-        for (i, seg, text, clip, saved_voice, was_cached, plan) in items:
-            if clip is not None and was_cached and saved_voice and not saved_voice.startswith('gtts-'):
+        for (i, seg, text, clip, saved_voices, was_cached, plan) in items:
+            if clip is not None and was_cached and saved_voices and not all(
+                    v.startswith('gtts-') for v in saved_voices):
                 # Keep the shared Edge clip for other jobs; synth this
                 # job's gTTS variant under its own cache name.
                 gclip = clip.with_name(clip.stem + '-gtts.mp3')
-                gvoice = ''
                 gfile = gclip.with_name(gclip.name + '.voice')
-                gcached = _valid_audio(gclip) and gfile.is_file()
-                if gcached:
-                    gvoice = gfile.read_text('utf-8').strip()
-                    gcached = gvoice.startswith('gtts-')
-                unified.append((i, seg, text, gclip, gvoice, gcached, plan))
+                gvoices = _read_voice_file(gfile) if gfile.is_file() else set()
+                gcached = _valid_audio(gclip) and \
+                    gvoices == {_gtts_marker(lang, gender)}
+                unified.append((i, seg, text, gclip,
+                                gvoices if gcached else set(), gcached, plan))
             else:
-                unified.append((i, seg, text, clip, saved_voice, was_cached, plan))
+                unified.append((i, seg, text, clip, saved_voices, was_cached, plan))
         items = unified
 
-    def synth_item(item, clip_override=None, voices_override=None):
-        i, seg, text, clip, saved_voice, was_cached, plan = item
+    def synth_item(item, clip_override=None, voices_override=None, force_voice=None):
+        """Synthesize one line; return (i, clip, used_voice_SET, was_cached).
+
+        The set is the union over every clause/part of the line, so a
+        line that mixes voices internally is visible to the gate below
+        instead of reporting only its last clause's voice (P0-4).
+        force_voice redoes the WHOLE line in the locked voice: cached
+        whole/clause/part audio is reused only when its recorded voice
+        set is exactly {force_voice}.
+        """
+        i, seg, text, clip, saved_voices, was_cached, plan = item
+        saved_voices = _voice_set(saved_voices)
+        marker = _gtts_marker(lang, gender)
         # Start from the voice already locked for this video, not from
         # candidate[0] again: per-line fallback rotation (en has 3
         # same-gender voices) otherwise mixes Edge voices line to line.
-        cand_local = list(voices_override) if voices_override else list(candidates)
+        if force_voice and not str(force_voice).startswith('gtts-'):
+            cand_local = [force_voice]
+        elif voices_override:
+            cand_local = list(voices_override)
+        else:
+            cand_local = list(candidates)
+        if force_voice and str(force_voice).startswith('gtts-'):
+            tts_state['prefer_gtts'] = True
         _actual = tts_state.get('actual_voice')
-        if not voices_override and _actual in cand_local:
+        if not voices_override and not force_voice and _actual in cand_local:
             cand_local = cand_local[cand_local.index(_actual):] + \
                 cand_local[:cand_local.index(_actual)]
-        if was_cached and saved_voice and voices_override \
-                and saved_voice not in cand_local:
-            was_cached, saved_voice = False, ''
+        if was_cached and saved_voices and (
+                (force_voice and saved_voices != {force_voice})
+                or (voices_override
+                    and not saved_voices <= set(cand_local))):
+            was_cached, saved_voices = False, set()
         if clip_override is not None:  # voice-unify redo: same clauses/pauses
-            clip, was_cached, saved_voice = clip_override, False, ''
+            clip, was_cached, saved_voices = clip_override, False, set()
             _vf = clip.with_name(clip.name + '.voice')
-            if _valid_audio(clip) and _vf.is_file():
-                _sv = _vf.read_text('utf-8').strip()
-                if _sv.startswith('gtts-') or _sv in cand_local:
-                    was_cached, saved_voice = True, _sv
+            if _valid_audio(clip):
+                _sv = _read_voice_file(_vf) if _vf.is_file() else set()
+                if force_voice:
+                    _accept = _sv == {force_voice}
+                else:
+                    _accept = bool(_sv) and all(
+                        v in cand_local or v == marker for v in _sv)
+                if _accept:
+                    was_cached, saved_voices = True, _sv
+                else:
+                    # Cached redo clip is mixed/unknown/wrong-voice:
+                    # evict it WITH its clause/part files so the redo
+                    # regenerates the whole line instead of rejoining
+                    # the same mixed parts on every retry.
+                    _evict_tts_cache(clip)
         if clip is None:
             return i, None, None, was_cached
-        if was_cached and saved_voice:
-            used = saved_voice
+        if was_cached and saved_voices:
+            used = set(saved_voices)
         elif plan and len(plan['clauses']) > 1:
-            parts, used = [], cand_local[0]
+            parts, used = [], set()
             for ci, clause in enumerate(plan['clauses']):
                 part = clip.with_name(f'{clip.stem}.clause{ci}.mp3')
                 part_voice_file = part.with_name(part.name + '.voice')
-                part_cached_voice = (part_voice_file.read_text('utf-8').strip()
-                                     if part_voice_file.is_file() else '')
-                if part_cached_voice and part_cached_voice not in cand_local \
-                        and part_cached_voice != _gtts_marker(lang, gender):
+                part_cached_voices = (_read_voice_file(part_voice_file)
+                                      if part_voice_file.is_file() else set())
+                if part_cached_voices and (
+                        (force_voice and part_cached_voices != {force_voice})
+                        or any(v not in cand_local and v != marker
+                               for v in part_cached_voices)):
                     part.unlink(missing_ok=True)
                     part_voice_file.unlink(missing_ok=True)
-                    part_cached_voice = ''
-                used = synth(clause, cand_local[0], part, voices=cand_local, log=log,
+                    part_cached_voices = set()
+                if _valid_audio(part) and not part_cached_voices:
+                    # Clause part with no recorded voice: never reuse.
+                    part.unlink(missing_ok=True)
+                    part_voice_file.unlink(missing_ok=True)
+                clause_used = synth(clause, cand_local[0], part, voices=cand_local, log=log,
                              label=f'Lồng tiếng câu {i + 1} đoạn {ci + 1}', lang=lang,
                              prefer_gtts=tts_state, tuning=(plan.get('clause_tunings') or [plan['tuning']])[ci],
-                             cached_voice=part_cached_voice or None,
-                             gender=gender)
-                try:
-                    part_voice_file.write_text(used, encoding='utf-8')
-                except OSError:
-                    pass
+                             cached_voice=part_cached_voices or None,
+                             gender=gender, force_voice=force_voice)
+                used |= _voice_set(clause_used)
+                _write_voice_file(part_voice_file, clause_used)
                 parts.append(part)
                 if ci < len(plan['clauses']) - 1:
                     silence = clip.with_name(f"{clip.stem}.silence{ci}-{plan['clause_pause_ms']}.mp3")
@@ -3367,15 +3790,13 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
                     parts.append(silence)
             _concat_mp3(parts, clip)
         else:
-            used = synth(text, cand_local[0], clip, voices=cand_local, log=log,
+            used = _voice_set(synth(text, cand_local[0], clip, voices=cand_local, log=log,
                          label=f'Lồng tiếng câu {i + 1}/{len(segs)}', lang=lang,
                          prefer_gtts=tts_state, tuning=(plan or {}).get('tuning', tuning),
-                         cached_voice=saved_voice or None, gender=gender)
-        if not (was_cached and saved_voice):
-            try:
-                clip.with_name(clip.name + '.voice').write_text(used, encoding='utf-8')
-            except OSError:
-                pass
+                         cached_voice=saved_voices or None, gender=gender,
+                         force_voice=force_voice))
+        if not (was_cached and saved_voices):
+            _write_voice_file(clip.with_name(clip.name + '.voice'), used)
         return i, clip, used, was_cached
 
     workers = int(_env_float('VDT_TTS_WORKERS', 3, 1, 4))
@@ -3389,10 +3810,16 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         checkpoint()  # cancel before spending TTS calls, not after line 1
     if _probe is not None:
         _pi, _pclip, _pused, _pw = synth_item(_probe)
+        _pused = _voice_set(_pused)
         results[_pi] = (_pclip, _pused); _probe_done.add(_pi)
-        if _pused:
-            tts_state['actual_voice'] = _pused
-            log(f"Giọng thực tế đã khóa cho cả video/lô: {_pused}.")
+        if len(_pused) == 1:
+            tts_state['actual_voice'] = next(iter(_pused))
+            log(f"Giọng thực tế đã khóa cho cả video/lô: {tts_state['actual_voice']}.")
+        elif _pused:
+            # Mixed inside the probe line itself: no single voice to
+            # lock; the union gate below redoes the whole line.
+            log(f"Câu đầu lẫn giọng {sorted(_pused)}; sẽ tạo lại cả câu "
+                'trong một giọng ở bước thống nhất.')
     completed = len(_probe_done)
     reused = 0
     # Dedupe identical clip paths before parallel synth (same line repeated
@@ -3415,14 +3842,19 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
             futures = {pool.submit(synth_item, item): item for item in _unique}
             for fut in as_completed(futures):
                 i, clip, used, was_cached = fut.result()
+                used = _voice_set(used)
                 group = _by_clip[str(clip) if clip is not None else f'none-{i}']
                 for _dup in group:
                     results[_dup[0]] = (clip, used)
                 completed += len(group)
                 reused += len(group) if was_cached else 0
-                if used and tts_state.get('actual_voice') != used:
-                    tts_state['actual_voice'] = used
-                    log(f"Giọng thực tế đang dùng: {used} ({'nam' if gender == 'male' else 'nữ'} đã chọn).")
+                if len(used) == 1 and \
+                        tts_state.get('actual_voice') != next(iter(used)):
+                    tts_state['actual_voice'] = next(iter(used))
+                    log(f"Giọng thực tế đang dùng: {tts_state['actual_voice']} ({'nam' if gender == 'male' else 'nữ'} đã chọn).")
+                elif len(used) > 1:
+                    log(f"Câu {i + 1} lẫn giọng {sorted(used)} trong cùng "
+                        'câu; sẽ tạo lại cả câu ở bước thống nhất.')
                 log(f'Lồng tiếng {completed}/{len(segs)} câu'
                     + (' (dùng lại bản đã tạo trước đó)' if was_cached else ''))
                 tick(completed, len(segs))
@@ -3433,71 +3865,123 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         except RuntimeError:
             log('Video không có âm thanh gốc, chỉ dùng giọng đọc.')
         bg_pool.shutdown(wait=False)
-    # Voice-consistency gate: Edge can fail mid-video after early lines
-    # already succeeded (or early lines came from Edge cache), leaving
-    # Edge voice at the start and gTTS later -- Luis's 2026-12-22 report.
-    # If both backends appear, re-synthesize the Edge lines as gTTS so
-    # the whole video uses ONE voice.
-    _used_voices = {u for _c, u in results.values() if u}
-    if any(str(u).startswith('gtts-') for u in _used_voices) and \
-            any(not str(u).startswith('gtts-') for u in _used_voices):
+    # Voice-consistency gate on the UNION of per-line voice sets.
+    # Each line reports every voice inside it (parts/clauses), so
+    # mixing within one line is gated exactly like mixing across
+    # lines (P0-4). Edge can fail mid-video/mid-line after early
+    # parts succeeded, leaving Edge + gTTS -- Luis's 2026-12-22
+    # report. A mixed/off-voice line is redone WHOLE in the locked
+    # voice (force_voice), never patched part by part.
+    def _used_union():
+        union = set()
+        for _c, _u in results.values():
+            union |= _voice_set(_u)
+        return union
+
+    for _i, (_c, _u) in results.items():
+        if _c is not None and not _voice_set(_u):
+            raise QualityGateError(
+                f'Không xác định được giọng của câu {_i + 1}; không '
+                'xuất video có thể lẫn giọng. Bấm Thử lại.')
+    _marker = _gtts_marker(lang, gender)
+    _used_voices = _used_union()
+    if any(v.startswith('gtts-') for v in _used_voices) and \
+            len(_used_voices) > 1:
         log('Phát hiện lẫn giọng Edge/gTTS trong cùng video; tạo lại các '
-            'câu Edge bằng gTTS để thống nhất một giọng từ đầu tới cuối.')
+            'câu chưa thuần gTTS bằng gTTS để thống nhất một giọng từ '
+            'đầu tới cuối.')
         tts_state['prefer_gtts'] = True
         _redo = {}
         for item in items:
-            i, seg, text, clip, saved_voice, was_cached, plan = item
+            i, seg, text, clip, saved_voices, was_cached, plan = item
             clip_now, used_now = results.get(i, (None, None))
-            if clip_now is None or not used_now or str(used_now).startswith('gtts-'):
+            used_now = _voice_set(used_now)
+            if clip_now is None or used_now == {_marker}:
                 continue
             key = str(clip_now)
             if key not in _redo:
                 gclip = clip_now.with_name(clip_now.stem + '-gtts.mp3')
-                gvoice_file = gclip.with_name(gclip.name + '.voice')
-                g_cached = gvoice_file.read_text('utf-8').strip() \
-                    if gvoice_file.is_file() else ''
-                if g_cached and not g_cached.startswith('gtts-'):
-                    gclip.unlink(missing_ok=True); g_cached = ''
                 # Redo through synth_item so multi-clause lines keep their
                 # clause pauses/prosody instead of one flat gTTS read.
-                _gi, _gclip, used_g, _gw = synth_item(item, clip_override=gclip)
-                try:
-                    gvoice_file.write_text(used_g, encoding='utf-8')
-                except OSError:
-                    pass
+                _gi, _gclip, used_g, _gw = synth_item(
+                    item, clip_override=gclip, force_voice=_marker)
+                used_g = _voice_set(used_g)
+                # Re-check the redo itself: with GTTS_FALLBACK=0 (or a
+                # stale Edge clause part) the redo can come back Edge
+                # or still mixed; that must fail closed, not ship the
+                # mix the gate was trying to remove.
+                if used_g != {_marker} or not all(
+                        v.startswith('gtts-') for v in used_g):
+                    _evict_tts_cache(gclip)
+                    raise QualityGateError(
+                        'Không thống nhất được một giọng gTTS cho cả '
+                        f'video (câu {i + 1} tạo lại vẫn dùng '
+                        f'{sorted(used_g)}); không xuất video lẫn giọng. '
+                        'Bấm Thử lại.')
+                _write_voice_file(
+                    gclip.with_name(gclip.name + '.voice'), used_g)
                 _redo[key] = (gclip, used_g)
             results[i] = _redo[key]
-    # Same consistency rule within Edge: cached/fallback lines in a
-    # different same-gender Edge voice (en) must be redone in the
-    # majority voice, never mixed line-to-line in one video.
-    _edge_voices = [u for _c, u in results.values()
-                    if u and not str(u).startswith('gtts-')]
-    if len(set(_edge_voices)) > 1:
-        from collections import Counter as _Counter
-        _majority = _Counter(_edge_voices).most_common(1)[0][0]
-        log(f'Phát hiện lẫn giọng Edge {sorted(set(_edge_voices))} trong '
-            f'cùng video; tạo lại các câu lệch bằng {_majority} để '
+        _used_voices = _used_union()
+        if _used_voices != {_marker}:
+            raise QualityGateError(
+                'Sau khi tạo lại gTTS video vẫn lẫn giọng '
+                f'{sorted(_used_voices)}; không xuất video lẫn giọng. '
+                'Bấm Thử lại.')
+    # Same consistency rule within Edge: cached/fallback lines (or a
+    # line mixed internally) in a different same-gender Edge voice
+    # (en) must be redone whole in the locked voice -- the locked/
+    # profile voice when it is tied for most-used, otherwise the
+    # majority voice the video actually settled on -- never mixed.
+    from collections import Counter as _Counter
+    _edge_counts = _Counter()
+    for _c, _u in results.values():
+        for _v in _voice_set(_u):
+            if not _v.startswith('gtts-'):
+                _edge_counts[_v] += 1
+    if len(_edge_counts) > 1:
+        _top = max(_edge_counts.values())
+        _tied = [v for v, c in _edge_counts.items() if c == _top]
+        _majority = candidates[0] if candidates[0] in _tied else min(
+            _tied, key=lambda v: candidates.index(v)
+            if v in candidates else len(candidates))
+        log(f'Phát hiện lẫn giọng Edge {sorted(_edge_counts)} trong '
+            f'cùng video; tạo lại các câu lệch/lẫn bằng {_majority} để '
             'thống nhất một giọng từ đầu tới cuối.')
         _redo_edge = {}
         for item in items:
-            i, seg, text, clip, saved_voice, was_cached, plan = item
+            i, seg, text, clip, saved_voices, was_cached, plan = item
             clip_now, used_now = results.get(i, (None, None))
-            if clip_now is None or not used_now or used_now == _majority \
-                    or str(used_now).startswith('gtts-'):
+            used_now = _voice_set(used_now)
+            if clip_now is None or used_now == {_majority}:
                 continue
             key = str(clip_now)
             if key not in _redo_edge:
                 uclip = clip_now.with_name(
                     clip_now.stem + f'-unify-{_majority}.mp3')
                 _ui, _uclip, used_u, _uw = synth_item(
-                    item, clip_override=uclip, voices_override=[_majority])
-                if used_u != _majority:
+                    item, clip_override=uclip, force_voice=_majority)
+                used_u = _voice_set(used_u)
+                if used_u != {_majority}:
+                    _evict_tts_cache(uclip)
                     raise QualityGateError(
                         'Không thống nhất được một giọng đọc cho cả video '
-                        f'(câu {i + 1} dùng {used_u}); không xuất video '
-                        'lẫn giọng. Bấm Thử lại.')
+                        f'(câu {i + 1} dùng {sorted(used_u)}); không xuất '
+                        'video lẫn giọng. Bấm Thử lại.')
                 _redo_edge[key] = (uclip, used_u)
             results[i] = _redo_edge[key]
+        _used_voices = _used_union()
+        if len(_used_voices) > 1:
+            raise QualityGateError(
+                'Sau khi thống nhất giọng Edge video vẫn lẫn giọng '
+                f'{sorted(_used_voices)}; không xuất video lẫn giọng. '
+                'Bấm Thử lại.')
+    # Final fail-closed check whatever path was taken above.
+    _used_voices = _used_union()
+    if len(_used_voices) > 1:
+        raise QualityGateError(
+            f'Video vẫn lẫn giọng {sorted(_used_voices)}; không xuất '
+            'video lẫn giọng. Bấm Thử lại.')
     if reused:
         log(f'Đã dùng lại {reused}/{len(segs)} câu giọng đọc từ cache.')
     # Sequential mix keeps memory bounded and timing deterministic.
@@ -7703,12 +8187,18 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
          '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-'],
         cwd=job_dir, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         **hidden_subprocess_kwargs())
+    # Audio copy follows the export allowlist too: a DTS/TrueHD source
+    # copied into the cleaned MP4 would poison every later stage that
+    # copies audio again (subs-only export).
+    _inpaint_acodec = (['-c:a', 'copy'] if _audio_copy_allowed(
+        probe_media(job / source_name).get('acodec'))
+        else ['-c:a', 'aac', '-b:a', '160k'])
     encode = subprocess.Popen(
         ['ffmpeg', '-y', '-v', 'error',
          '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-s', f'{w}x{h}',
          '-r', f'{fps:.3f}', '-i', '-', '-i', source_name,
          '-map', '0:v:0', '-map', '1:a?', '-shortest'] + codec +
-        ['-c:a', 'copy', out_name + '.tmp.mp4'],
+        _inpaint_acodec + [out_name + '.tmp.mp4'],
         cwd=job_dir, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL,
         **hidden_subprocess_kwargs())
     frame_bytes = w * h * 3
@@ -9016,10 +9506,19 @@ def video_codec_args(encoder, speed='balanced'):
 def _video_size(path):
     """Display-oriented coded size (swap for 90/270-degree rotation)."""
     try:
-        out = run(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
-                   '-show_entries', 'stream=width,height:stream_tags=rotate:stream_side_data=rotation',
+        out = run(['ffprobe', '-v', 'error', '-select_streams', 'v',
+                   '-show_entries',
+                   'stream=width,height:stream_tags=rotate:'
+                   'stream_side_data=rotation:stream_disposition=attached_pic',
                    '-of', 'json', str(path)])
-        stream = json.loads(out.decode())['streams'][0]
+        # An attached cover picture is a "video" stream to ffprobe;
+        # taking v:0 blindly sized jobs by the album art.
+        _streams = [st for st in json.loads(out.decode())['streams']
+                    if not (st.get('disposition') or {}).get('attached_pic')
+                    and int(st.get('width') or 0) > 0
+                    and int(st.get('height') or 0) > 0]
+        stream = max(_streams,
+                     key=lambda st: int(st['width']) * int(st['height']))
         w, h = int(stream['width']), int(stream['height'])
         rotation = 0
         try:
@@ -9125,6 +9624,24 @@ _PREVIEW_CONTAINERS = {'.mp4', '.m4v', '.mov', '.webm'}
 _PREVIEW_VCODECS = {'h264', 'vp8', 'vp9', 'av1'}
 _PREVIEW_ACODECS = {'', 'aac', 'mp3', 'opus', 'vorbis'}
 
+# Export stream-copy allowlist (P1-7): the final artifact is always an
+# .mp4 that must play on Luis's players/phones/WebView2, where HEVC
+# shows a black picture and DTS/TrueHD/VP9/AV1-in-MP4 may not play at
+# all. Copy only codecs that are safe there; anything else (including
+# an unprobeable stream) is re-encoded to H.264/AAC instead of being
+# copied through and completing as an unplayable "finished" file.
+_COPY_VCODECS = {'h264'}
+_COPY_ACODECS = {'aac', 'mp3'}
+
+
+def _video_copy_allowed(vcodec):
+    return str(vcodec or '').lower() in _COPY_VCODECS
+
+
+def _audio_copy_allowed(acodec):
+    # '' = no audio stream: copying 0:a? is a no-op, nothing to fix.
+    return not acodec or str(acodec).lower() in _COPY_ACODECS
+
 def preview_playable(ext, vcodec, acodec=''):
     """True only when Chromium/WebView2 can be expected to show picture+sound.
 
@@ -9139,13 +9656,15 @@ def probe_media(path):
     """ffprobe summary: duration/size/codecs; {} when unreadable."""
     try:
         out = run(['ffprobe', '-v', 'error', '-show_entries',
-                   'stream=codec_type,codec_name,width,height,duration:format=duration',
+                   'stream=codec_type,codec_name,width,height,duration:'
+                   'stream_disposition=attached_pic:format=duration',
                    '-of', 'json', str(path)])
         data = json.loads(out.decode('utf-8', 'replace') if isinstance(out, bytes) else out)
     except Exception:
         return {}
     info = {'duration': 0.0, 'width': 0, 'height': 0, 'vcodec': '', 'acodec': '',
-            'vduration': 0.0, 'aduration': 0.0}
+            'vduration': 0.0, 'aduration': 0.0,
+            'has_video': False, 'has_audio': False}
     try:
         info['duration'] = float((data.get('format') or {}).get('duration') or 0)
     except (TypeError, ValueError):
@@ -9155,14 +9674,20 @@ def probe_media(path):
             stream_dur = float(st.get('duration') or 0)
         except (TypeError, ValueError):
             stream_dur = 0.0
-        if st.get('codec_type') == 'video' and not info['vcodec']:
-            info['vcodec'] = st.get('codec_name') or ''
-            info['width'] = int(st.get('width') or 0)
-            info['height'] = int(st.get('height') or 0)
-            info['vduration'] = stream_dur
+        if st.get('codec_type') == 'video' and not \
+                (st.get('disposition') or {}).get('attached_pic'):
+            # Largest real video stream (ffmpeg's default choice); an
+            # attached cover picture must not pose as the video.
+            _w, _h = int(st.get('width') or 0), int(st.get('height') or 0)
+            if _w * _h >= info['width'] * info['height']:
+                info['vcodec'] = st.get('codec_name') or ''
+                info['width'], info['height'] = _w, _h
+                info['vduration'] = stream_dur
+                info['has_video'] = bool(_w and _h and info['vcodec'])
         elif st.get('codec_type') == 'audio' and not info['acodec']:
             info['acodec'] = st.get('codec_name') or ''
             info['aduration'] = stream_dur
+            info['has_audio'] = bool(info['acodec'])
     return info
 
 
@@ -9172,6 +9697,86 @@ def probe_media(path):
 # report: voice/subtitle/cover intermittently missing in finished videos).
 class QualityGateError(RuntimeError):
     """Requested feature missing/invalid in output: job must not complete."""
+
+
+# ---------- Input admission (probe before any spend) ----------
+# Extension+size admission let an audio-only file named .mp4 burn
+# ASR/translate/TTS spend and fail only at render, and put no bound on
+# a 4 GB upload, a 3-hour download or an 8K source on an 8 GB laptop.
+# Caps are generous (4 GiB / 2 h / 4K) and env-overridable; the point
+# is rejecting what cannot finish here, before API money is spent.
+INPUT_MAX_BYTES = 4 * 1024 * 1024 * 1024
+INPUT_MAX_SECONDS = 2 * 3600.0
+INPUT_MAX_PIXELS = 3840 * 2160
+INPUT_MAX_DIMENSION = 4096
+
+
+def input_max_bytes():
+    return int(_env_float('VDT_MAX_INPUT_BYTES', INPUT_MAX_BYTES,
+                          1024 * 1024, 64 * 1024 * 1024 * 1024))
+
+
+def input_max_seconds():
+    return _env_float('VDT_MAX_INPUT_SECONDS', INPUT_MAX_SECONDS,
+                      60.0, 24 * 3600.0)
+
+
+def validate_input_video(path, require_audio=True):
+    """Admission probe: real video stream, sane duration/resolution/size.
+
+    Returns the probe info (plus size_bytes).  Raises QualityGateError
+    with a user-facing reason when the file cannot be a dub/subtitle
+    job here: no video stream (audio-only/image renamed .mp4),
+    unreadable/unknown duration, over the size/duration/resolution
+    caps, or (when dub/subs need speech) no audio stream.
+    """
+    path = Path(path)
+    if not path.is_file():
+        raise QualityGateError('Không tìm thấy file video đầu vào.')
+    size = path.stat().st_size
+    if size < 1024:
+        raise QualityGateError('File video trống hoặc quá nhỏ.')
+    max_bytes = input_max_bytes()
+    if size > max_bytes:
+        raise QualityGateError(
+            f'Video quá lớn ({size / 1024 ** 3:.2f} GB, tối đa '
+            f'{max_bytes / 1024 ** 3:.0f} GB). Hãy cắt/nén video rồi thử lại '
+            '(hoặc tăng VDT_MAX_INPUT_BYTES).')
+    info = probe_media(path)
+    if not info.get('has_video'):
+        raise QualityGateError(
+            'File không có luồng hình ảnh video (có thể là file âm thanh/'
+            'ảnh đổi đuôi .mp4 hoặc file hỏng); không nhận lời/dịch để '
+            'tránh tốn chi phí. Hãy chọn file video thật.')
+    width, height = int(info['width']), int(info['height'])
+    if width < 16 or height < 16:
+        raise QualityGateError(
+            f'Kích thước video quá nhỏ ({width}x{height}); '
+            'hãy chọn file video khác.')
+    if (width > INPUT_MAX_DIMENSION or height > INPUT_MAX_DIMENSION
+            or width * height > INPUT_MAX_PIXELS):
+        raise QualityGateError(
+            f'Độ phân giải {width}x{height} vượt mức hỗ trợ tối đa 4K '
+            f'({INPUT_MAX_DIMENSION}px mỗi chiều); hãy xuất bản 4K/1080p '
+            'rồi thử lại để tránh hết RAM khi xử lý.')
+    duration = max(float(info.get('duration') or 0),
+                   float(info.get('vduration') or 0),
+                   float(info.get('aduration') or 0))
+    if duration <= 0:
+        raise QualityGateError(
+            'Không đọc được thời lượng video (file hỏng hoặc định dạng '
+            'không hỗ trợ); không nhận lời/dịch để tránh tốn chi phí.')
+    max_seconds = input_max_seconds()
+    if duration > max_seconds:
+        raise QualityGateError(
+            f'Video dài {duration / 60:.0f} phút, vượt mức tối đa '
+            f'{max_seconds / 60:.0f} phút mỗi job. Hãy cắt video thành '
+            'đoạn ngắn hơn rồi thử lại (hoặc tăng VDT_MAX_INPUT_SECONDS).')
+    if require_audio and not info.get('has_audio'):
+        raise QualityGateError(
+            'Video không có luồng âm thanh nên không nhận lời/lồng tiếng/'
+            'phụ đề được; hãy chọn video có tiếng.')
+    return {**info, 'duration': duration, 'size_bytes': size}
 
 
 def _speech_segments(segs):
@@ -9464,6 +10069,19 @@ def validate_output_media(path, expected_duration=0, require_audio=False,
     info = probe_media(path)
     if not info.get('vcodec') or not info.get('width') or not info.get('height'):
         raise QualityGateError('Video xuất ra không có luồng hình hợp lệ.')
+    # Codec identity is part of "playable": an HEVC/VP9/AV1 picture or
+    # DTS/TrueHD audio stream-copied into the .mp4 completed as a
+    # black/silent file on common players. Render re-encodes anything
+    # outside the copy allowlist, so a non-allowlisted codec here means
+    # that guard was bypassed -- fail, never complete.
+    if not _video_copy_allowed(info.get('vcodec')):
+        raise QualityGateError(
+            f"Video xuất ra dùng codec hình {info.get('vcodec')} không "
+            'tương thích MP4 phổ thông (cần h264); không hoàn thành.')
+    if not _audio_copy_allowed(info.get('acodec')):
+        raise QualityGateError(
+            f"Video xuất ra dùng codec tiếng {info.get('acodec')} không "
+            'tương thích MP4 phổ thông (cần aac/mp3); không hoàn thành.')
     if not info.get('duration'):
         raise QualityGateError('Video xuất ra không đọc được thời lượng.')
     if expected_duration:
@@ -9584,18 +10202,171 @@ def _hex_rgb(value, default=(255, 255, 255)):
     return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
 
 
-def validate_burned_subtitles(path, segs, options=None):
+def _subtitle_band_frame(path, t, width, position, filter_complex=None):
+    """Extract the subtitle band (top/bottom 40%) of one frame as RGB bytes.
+
+    Returns (rows, band_bytes). Raises QualityGateError on extract
+    failure: no frame, no proof, no completion. filter_complex (with
+    a [vout] label, already scaled to width) replays the render's
+    aspect transform on a reference frame so diff works in output
+    geometry.
+    """
+    vf = (['-filter_complex', filter_complex, '-map', '[vout]']
+          if filter_complex else ['-vf', f'scale={width}:-2'])
+    try:
+        proc = subprocess.run(
+            ['ffmpeg', '-v', 'error', '-ss', f'{t:.3f}', '-i', str(path),
+             '-frames:v', '1'] + vf +
+            ['-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'],
+            capture_output=True, timeout=30,
+            **hidden_subprocess_kwargs())
+        raw = proc.stdout
+        if proc.returncode != 0 or len(raw) < width * 3 * 16:
+            raise RuntimeError('ffmpeg frame extract failed')
+    except Exception as exc:
+        raise QualityGateError(
+            f'Không trích được khung hình để kiểm tra phụ đề đã '
+            f'burn tại {t:.1f}s: {exc}')
+    height = len(raw) // (width * 3)
+    raw = raw[:height * width * 3]
+    band_h = max(8, int(height * 0.40))
+    if position == 'top':
+        return band_h, raw[:band_h * width * 3]
+    return band_h, raw[(height - band_h) * width * 3:]
+
+
+def _subtitle_evidence(band, rows, width, primary, outline, has_adjacency):
+    """Glyph-evidence fractions for one band frame.
+
+    Returns (evidence_frac, prim_frac, outl_frac) where evidence is the
+    primary-near-outline fraction when the style has outline/box/shadow
+    adjacency, else the primary fraction itself. Pure stdlib so the
+    gate behaves identically in pre-dependency CI (no numpy); the band
+    is 480x~108, so the dilation pass is cheap.
+    """
+    total = rows * width
+    prim = bytearray(total)
+    outl = bytearray(total)
+    pr, pg, pb = primary
+    orr, og, ob = outline
+    for i in range(total):
+        j = i * 3
+        r, g, b = band[j], band[j + 1], band[j + 2]
+        if abs(r - pr) <= 60 and abs(g - pg) <= 60 and abs(b - pb) <= 60:
+            prim[i] = 1
+        if abs(r - orr) <= 60 and abs(g - og) <= 60 and abs(b - ob) <= 60:
+            outl[i] = 1
+    prim_frac = sum(prim) / total
+    outl_frac = sum(outl) / total
+    if not (has_adjacency and primary != outline):
+        return prim_frac, prim_frac, outl_frac
+    # Dilate outline by <=3px (8 shifts, radius 1 and 3): glyph cores
+    # sit within outline width of outline pixels. No wrap-around: the
+    # old np.roll dilation wrapped left-edge outline onto the right
+    # edge, which could only inflate evidence.
+    dil = bytearray(outl)
+    for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0),
+                   (0, 3), (0, -3), (3, 0), (-3, 0),
+                   (2, 2), (2, -2), (-2, 2), (-2, -2)):
+        y0, y1 = max(0, -dy), min(rows, rows - dy)
+        x0, x1 = max(0, -dx), min(width, width - dx)
+        for y in range(y0, y1):
+            src = y * width
+            dst = (y + dy) * width + dx
+            for x in range(x0, x1):
+                if outl[src + x]:
+                    dil[dst + x] = 1
+    prox = sum(1 for i in range(total) if prim[i] and dil[i])
+    return prox / total, prim_frac, outl_frac
+
+
+def _subtitle_diff_evidence(band, ref_band, primary, outline, has_adjacency):
+    """Fraction of band pixels that look like subtitle glyph/outline in
+    the output AND differ strongly from the reference (cleaned/source)
+    frame at the same timestamp.
+
+    Uncovered original text is identical in output and reference, so it
+    contributes ~0; burned glyphs were not in the reference, so they
+    contribute their glyph+outline area. Re-encode noise stays well
+    under the 70/channel threshold except at hard moving edges, which
+    is why the caller also requires a floor fraction of the on-cue
+    evidence, not just any nonzero diff.
+    """
+    total = len(band) // 3
+    if len(ref_band) != len(band) or not total:
+        return 0.0
+    pr, pg, pb = primary
+    orr, og, ob = outline
+    hits = 0
+    for i in range(total):
+        j = i * 3
+        r, g, b = band[j], band[j + 1], band[j + 2]
+        glyph = (abs(r - pr) <= 60 and abs(g - pg) <= 60
+                 and abs(b - pb) <= 60)
+        if not glyph and has_adjacency and primary != outline:
+            glyph = (abs(r - orr) <= 60 and abs(g - og) <= 60
+                     and abs(b - ob) <= 60)
+        if glyph and max(abs(r - ref_band[j]), abs(g - ref_band[j + 1]),
+                         abs(b - ref_band[j + 2])) > 70:
+            hits += 1
+    return hits / total
+
+
+def _cue_off_time(cue, cues, dur):
+    """Nearest cue-off timestamp for one sampled cue, or None.
+
+    A usable gap is >=0.32s wide with no cue active (0.12s guard on each
+    side for ASS page flips / frame rounding), within 15s of the cue so
+    the scene is still comparable. Before-first and after-last count.
+    Contiguous-cue timelines return None: on/off cannot discriminate
+    there and the caller must fall back to reference diff or fail.
+    """
+    gaps = []
+    prev_end = 0.0
+    for c in sorted(cues, key=lambda s: float(s['start'])):
+        gaps.append((prev_end, float(c['start'])))
+        prev_end = max(prev_end, float(c['end']))
+    gaps.append((prev_end, dur))
+    mid = (float(cue['start']) + float(cue['end'])) / 2.0
+    best = None
+    for a, b in gaps:
+        lo, hi = a + 0.12, b - 0.12
+        if hi - lo < 0.08:  # original gap <0.32s: not a clean off frame
+            continue
+        t = min(max(mid, lo), hi)
+        if abs(t - mid) > 15.0:
+            continue
+        if best is None or abs(t - mid) < abs(best - mid):
+            best = t
+    return best
+
+
+def validate_burned_subtitles(path, segs, options=None, reference_path=None):
     """Pixel-proof that subtitles were actually burned into the output.
 
     SRT validation + output-media validation together still completed a
     video with no subtitle pixels at all (filter regression, dropped
     stage, stale tmp): each gate checked a different artifact and
-    neither looked at the picture. Sample up to 5 cue midpoints, look
-    in the subtitle band for primary-colour glyph pixels adjacent to
-    outline/box-colour pixels (the configured style), and fail closed
-    when most sampled cues show no such evidence. A busy scene can
-    false-pass a single frame, so the verdict is majority-of-samples;
-    total subtitle loss -- the fake-COMPLETED class -- fails.
+    neither looked at the picture. The first pixel proof only looked
+    for primary-colour pixels adjacent to outline-colour pixels at cue
+    midpoints -- exactly what an UNCOVERED original subtitle (white
+    glyphs, black outline) provides, so "cover failed + subtitle
+    filter dropped" passed as burned (adversarial P0-1: constant white
+    bars on a black box, zero burned subs, passed 3/3).
+
+    A sampled cue now passes only with discriminating evidence:
+    glyph evidence at the cue midpoint AND at least one of
+      * reference diff -- glyph/outline pixels that differ strongly
+        from the cleaned/source frame at the same timestamp
+        (reference_path, same geometry; render() passes the stage
+        source). Uncovered original text is in both frames: diff ~0.
+      * cue on/off -- glyph evidence collapses at the nearest cue-off
+        gap. Constant original-text bars do not collapse.
+    When neither discriminator is available for a cue (contiguous cues
+    and no usable reference) the cue does not pass: absence of proof
+    is not proof. At least 4 of 5 sampled cues must pass (one false
+    sample absorbed at any sample size: n-1 of n), so 2 missing cues
+    can no longer hide in a majority.
     """
     path = Path(path)
     cues = [s for s in (segs or [])
@@ -9613,6 +10384,53 @@ def validate_burned_subtitles(path, segs, options=None):
     if not info.get('width') or not dur:
         raise QualityGateError(
             'Không đọc được video xuất để kiểm tra phụ đề đã burn.')
+    # Reference diff needs the reference put through the same graph
+    # the render used, minus subtitles: manual-blur cover and/or the
+    # aspect transform replayed on the reference frame, so the diff
+    # isolates burned glyphs in output geometry. (On/off alone fails
+    # real subs over a busy band: scene white/black evidence does not
+    # collapse off-cue.) reference_path must be the render's stage
+    # source -- the cleaned source when inpainted, else the original;
+    # render() passes exactly that. A mismatched/missing reference
+    # disables diff (on/off must then carry the proof); it never
+    # silently counts as diff evidence.
+    width = 480
+    ref = Path(reference_path) if reference_path else None
+    ref_fc = None
+    if ref is not None:
+        rinfo = probe_media(ref) if ref.is_file() else {}
+        rw, rh = rinfo.get('width') or 0, rinfo.get('height') or 0
+        if not rw or not rh:
+            ref = None
+        else:
+            parts = ['[0:v]settb=AVTB,setpts=PTS-STARTPTS[vsrc]']
+            if o['cover_mode'] == 'blur':
+                parts.append(_blurred_cover_chain(
+                    'vsrc', 'v0',
+                    [(0, 0, o['cover_x'] / 100, o['cover_y'] / 100,
+                      o['cover_width'] / 100, o['cover_height'] / 100)],
+                    o, (rw, rh), tag='manual', use_enable=False))
+            else:
+                parts.append('[vsrc]null[v0]')
+            base, expected = 'v0', (rw - rw % 2, rh - rh % 2)
+            if o['aspect_ratio'] != 'original':
+                afilter, asize = aspect_filter(base, 'v1', (rw, rh), o)
+                if not afilter:
+                    ref = None
+                else:
+                    parts.append(afilter)
+                    base, expected = 'v1', asize
+            elif rw % 2 or rh % 2:
+                parts.append(f"[{base}]scale='trunc(iw/2)*2':"
+                             f"'trunc(ih/2)*2'[veven]")
+                base = 'veven'
+            if ref is not None:
+                if (abs(expected[0] - info['width']) > 2
+                        or abs(expected[1] - info['height']) > 2):
+                    ref = None
+                else:
+                    parts.append(f'[{base}]scale={width}:-2[vout]')
+                    ref_fc = ';'.join(parts)
     # Evenly spaced sample of at most 5 cues (first/middle/last kept).
     if len(cues) <= 5:
         sample = list(cues)
@@ -9627,91 +10445,69 @@ def validate_burned_subtitles(path, segs, options=None):
                          or o.get('sub_shadow', 0) > 0)
     if o['sub_box']:
         outline = (0, 0, 0)
-    width = 480
     passed = 0
     evidence = []
+    detail = []
     for cue in sample:
         t = (float(cue['start']) + float(cue['end'])) / 2.0
         t = max(0.05, min(t, max(0.05, dur - 0.05)))
-        try:
-            proc = subprocess.run(
-                ['ffmpeg', '-v', 'error', '-ss', f'{t:.3f}', '-i', str(path),
-                 '-frames:v', '1', '-vf', f'scale={width}:-2',
-                 '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'],
-                capture_output=True, timeout=30,
-                **hidden_subprocess_kwargs())
-            raw = proc.stdout
-            if proc.returncode != 0 or len(raw) < width * 3 * 16:
-                raise RuntimeError('ffmpeg frame extract failed')
-        except Exception as exc:
-            raise QualityGateError(
-                f'Không trích được khung hình để kiểm tra phụ đề đã '
-                f'burn tại {t:.1f}s: {exc}')
-        height = len(raw) // (width * 3)
-        raw = raw[:height * width * 3]
-        band_h = max(8, int(height * 0.40))
-        if o['sub_position'] == 'top':
-            band = raw[:band_h * width * 3]
+        rows, band = _subtitle_band_frame(path, t, width, o['sub_position'])
+        ev, prim_frac, outl_frac = _subtitle_evidence(
+            band, rows, width, primary, outline, has_adjacency)
+        if has_adjacency and primary != outline:
+            on_ok = (prim_frac >= 0.0008 and outl_frac >= 0.0008
+                     and ev >= 0.0005)
         else:
-            band = raw[(height - band_h) * width * 3:]
-        rows = band_h
-        try:
-            import numpy as np
-            img = np.frombuffer(band, dtype=np.uint8).reshape(rows, width, 3)
-            img = img.astype(np.int16)
-            def _mask(rgb):
-                return (np.abs(img - np.array(rgb, dtype=np.int16))
-                        .max(axis=2) <= 60)
-            prim = _mask(primary)
-            prim_frac = float(prim.mean())
-            if has_adjacency and primary != outline:
-                outl = _mask(outline)
-                # Dilate outline by <=3px (8 shifts, radius 1 and 3):
-                # glyph cores sit within outline width of outline pixels.
-                dil = outl.copy()
-                for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0),
-                               (0, 3), (0, -3), (3, 0), (-3, 0),
-                               (2, 2), (2, -2), (-2, 2), (-2, -2)):
-                    dil |= np.roll(np.roll(outl, dy, axis=0), dx, axis=1)
-                prox_frac = float((prim & dil).mean())
-                outl_frac = float(outl.mean())
-                ok = (prim_frac >= 0.0008 and outl_frac >= 0.0008
-                      and prox_frac >= 0.0005)
-                evidence.append(round(prox_frac, 5))
-            else:
-                ok = 0.0015 <= prim_frac <= 0.40
-                evidence.append(round(prim_frac, 5))
-        except ImportError:
-            # Pre-dependency fallback: same colour evidence, no dilation.
-            prim_hits = outl_hits = 0
-            total = rows * width
-            for i in range(0, len(band), 3):
-                r, g, b = band[i], band[i + 1], band[i + 2]
-                if max(abs(r - primary[0]), abs(g - primary[1]),
-                       abs(b - primary[2])) <= 60:
-                    prim_hits += 1
-                if max(abs(r - outline[0]), abs(g - outline[1]),
-                       abs(b - outline[2])) <= 60:
-                    outl_hits += 1
-            prim_frac = prim_hits / max(1, total)
-            outl_frac = outl_hits / max(1, total)
-            ok = (prim_frac >= 0.0008 and outl_frac >= 0.0008
-                  if has_adjacency and primary != outline
-                  else 0.0015 <= prim_frac <= 0.40)
-            evidence.append(round(prim_frac, 5))
+            on_ok = 0.0015 <= prim_frac <= 0.40
+        evidence.append(round(ev, 5))
+        diff_frac = None
+        if ref is not None:
+            rrows, rband = _subtitle_band_frame(
+                ref, t, width, o['sub_position'],
+                filter_complex=ref_fc)
+            if rrows == rows:
+                diff_frac = _subtitle_diff_evidence(
+                    band, rband, primary, outline, has_adjacency)
+        off_ev = None
+        off_t = _cue_off_time(cue, cues, dur)
+        if off_t is not None:
+            orows, oband = _subtitle_band_frame(
+                path, max(0.05, min(off_t, max(0.05, dur - 0.05))),
+                width, o['sub_position'])
+            off_ev, _, _ = _subtitle_evidence(
+                oband, orows, width, primary, outline, has_adjacency)
+        # Discriminators. Diff: glyph-shaped change vs reference, at
+        # least the on-evidence floor and a real share of the on
+        # evidence (re-encode edge noise is neither). On/off: evidence
+        # collapses off-cue to a small residue of the on value.
+        # Ratio floor is low on purpose: uncovered original text in
+        # the band inflates ev, so real glyphs over constant bars
+        # measured diff/ev = 0.31, while re-encode-only diff (filter
+        # dropped, cover failed) measured 0.0. 0.15 sits between.
+        diff_ok = (diff_frac is not None and diff_frac >= 0.0005
+                   and diff_frac >= 0.15 * ev)
+        off_ok = (off_ev is not None
+                  and off_ev <= max(0.0002, 0.35 * ev))
+        ok = bool(on_ok and (diff_ok or off_ok))
+        detail.append({
+            't': round(t, 2), 'evidence': round(ev, 5),
+            'diff': None if diff_frac is None else round(diff_frac, 5),
+            'off': None if off_ev is None else round(off_ev, 5),
+            'ok': ok})
         passed += 1 if ok else 0
-    # Majority of sampled cues must show glyph evidence; 1-2 cue videos
-    # need at least one (a single cue over a same-colour scene is the
-    # known false-fail risk, total loss still fails at 0).
-    needed = 1 if len(sample) <= 2 else (len(sample) // 2 + 1)
+    # >=4/5 sampled cues; one busy-scene/same-colour false sample is
+    # absorbed at any sample size (n-1 of n), two missing cues or
+    # constant original text are not.
+    needed = max(1, len(sample) - 1)
     if passed < needed:
         raise QualityGateError(
             f'Phụ đề đã bật nhưng không thấy chữ phụ đề trong video xuất '
-            f'({passed}/{len(sample)} khung mẫu có bằng chứng pixel); '
+            f'({passed}/{len(sample)} khung mẫu có bằng chứng pixel '
+            'phân biệt được với chữ gốc chưa che); '
             'không đánh dấu hoàn thành video thiếu phụ đề. Thử lại; '
             'nếu vẫn lỗi, đổi màu/viền phụ đề tương phản hơn.')
-    return {'sampled': len(sample), 'passed': passed, 'evidence': evidence}
-
+    return {'sampled': len(sample), 'passed': passed,
+            'evidence': evidence, 'detail': detail}
 
 def validate_music_file(path):
     """Background music was requested: the file must actually be audible.
@@ -9797,6 +10593,13 @@ def _preview_unit_check():
     assert not preview_playable('.mkv', 'h264', 'aac')
     assert not preview_playable('.mp4', 'h264', 'ac3')
     assert not preview_playable('.mp4', '', '')
+    # Export copy allowlist: only h264 video / aac+mp3 audio may copy.
+    assert _video_copy_allowed('h264') and not _video_copy_allowed('hevc')
+    assert not _video_copy_allowed('vp9') and not _video_copy_allowed('')
+    assert _audio_copy_allowed('aac') and _audio_copy_allowed('mp3')
+    assert _audio_copy_allowed('')  # no audio stream: copy is a no-op
+    assert not _audio_copy_allowed('dts')
+    assert not _audio_copy_allowed('truehd')
 
 
 def run_unit_checks():
@@ -10128,17 +10931,17 @@ def _tts_fallback_unit_check():
                              tries=2, voices=list(VOICES['ro']), log=logs.append,
                              label=f'Lồng tiếng câu {i + 1}/5', lang='ro',
                              prefer_gtts=state, gender='male')
-                assert used == 'gtts-ro-male-pitch', used
+                assert used == {'gtts-ro-male-pitch'}, used
                 logs.append(f'Lồng tiếng {i + 1}/5 câu')
             cached = Path(td) / 'cached.mp3'; cached.write_bytes(b'x' * 2048)
             assert synth('Cache.', male[0], cached, voices=male, lang='ro',
                          prefer_gtts=state, cached_voice='gtts-ro-male-pitch',
-                         gender='male') == 'gtts-ro-male-pitch'
+                         gender='male') == {'gtts-ro-male-pitch'}
             # Cache nữ cũ dưới lựa chọn nam phải bị loại và tạo lại.
             stale = Path(td) / 'stale.mp3'; stale.write_bytes(b'x' * 2048)
             assert synth('Stale.', male[0], stale, voices=male, lang='ro',
                          prefer_gtts=state, cached_voice='ro-RO-AlinaNeural',
-                         gender='male') == 'gtts-ro-male-pitch'
+                         gender='male') == {'gtts-ro-male-pitch'}
         assert edge_calls == ['ro-RO-EmilNeural'] * 4, edge_calls  # proper Edge retry before backend lock
         assert gtts_calls == ['ro'] * 6, gtts_calls
         assert len(pitch_calls) == 6 and all(f == 0.82 for _, f in pitch_calls), pitch_calls
@@ -10371,8 +11174,16 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
         cmd += ['-stream_loop', '-1', '-i', o['music_file']]
     cover = o['cover_mode'] != 'none'
     aspect = o['aspect_ratio'] != 'original'
+    # Stream-copy only allowlisted codecs (P1-7): HEVC/VP9/AV1 video or
+    # DTS/TrueHD audio copied into the .mp4 completes as a black/silent
+    # file on common players. Non-allowlisted video forces the encode
+    # graph even for dub-only jobs; non-allowlisted audio re-encodes to
+    # AAC while an allowlisted video may still copy.
+    _src_info = probe_media(Path(job_dir) / source_name)
+    _vcopy = _video_copy_allowed(_src_info.get('vcodec'))
+    _acopy = _audio_copy_allowed(_src_info.get('acodec'))
     chains = []
-    if cover or srt_name or aspect:
+    if cover or srt_name or aspect or not _vcopy:
         size = _video_size(Path(job_dir) / source_name)
         # Normalize timestamps before split/overlay enable so t=0 is the first
         # frame even when the source container starts at a nonzero PTS.
@@ -10419,7 +11230,8 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
             chain += f';[{base}]null[vtmp]'
         chain += ';[vtmp]setpts=PTS-STARTPTS[vout]'
         chains.append(chain)
-        encoder = encoder or choose_video_encoder(o)
+        if not encoder or encoder == 'copy':
+            encoder = choose_video_encoder(o)
         vmap, vcodec = '[vout]', video_codec_args(encoder, o['export_speed'])
     else:
         encoder = 'copy'
@@ -10431,7 +11243,8 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
         amap, acodec = '[aout]', ['-c:a', 'aac', '-b:a', '160k']
     else:
         amap = '1:a:0' if wav_name else '0:a?'
-        acodec = ['-c:a', 'aac', '-b:a', '160k'] if wav_name else ['-c:a', 'copy']
+        acodec = (['-c:a', 'aac', '-b:a', '160k']
+                  if wav_name or not _acopy else ['-c:a', 'copy'])
     if chains:
         cmd += ['-filter_complex', ';'.join(chains)]
     cmd += ['-map', vmap, '-map', amap] + vcodec + acodec
@@ -10468,7 +11281,13 @@ def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, pro
     unchanged.  Encoder fallback/watchdog behaviour is unchanged.
     """
     o = normalize_render_options(options)
-    needs_encode = bool(srt_name or o['cover_mode'] != 'none' or o['aspect_ratio'] != 'original')
+    # A non-allowlisted source video codec (HEVC/VP9/AV1/unprobeable)
+    # must re-encode even when nothing else needs the filter graph;
+    # 'copy' here would ship an unplayable MP4 as completed (P1-7).
+    _vcopy = _video_copy_allowed(
+        probe_media(Path(job_dir) / source_name).get('vcodec'))
+    needs_encode = bool(srt_name or o['cover_mode'] != 'none'
+                        or o['aspect_ratio'] != 'original' or not _vcopy)
     chosen = choose_video_encoder(o) if needs_encode else 'copy'
     ocr_segs = None
     if o['cover_mode'] == 'ocr_bbox':
@@ -10534,8 +11353,13 @@ def render(job_dir, source_name, wav_name, srt_name, out_name, options=None, pro
                         raise QualityGateError(
                             f'Không đọc được phụ đề để chứng minh đã burn: '
                             f'{exc}') from exc
+                    # Reference = the exact stage source (cleaned when
+                    # inpainted, else original); validate replays the
+                    # blur/aspect graph on it, so the diff isolates
+                    # burned glyphs from uncovered original text.
                     _proof = validate_burned_subtitles(
-                        Path(job_dir) / out_name, _cues, oo)
+                        Path(job_dir) / out_name, _cues, oo,
+                        reference_path=Path(job_dir) / stage_source)
                     if log:
                         log(f"Kiểm tra phụ đề đã burn đạt: "
                             f"{_proof['passed']}/{_proof['sampled']} khung mẫu "

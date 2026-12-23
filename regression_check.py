@@ -715,7 +715,7 @@ def check_ui_ids_handlers_and_api_contract():
     assert not P.preview_playable('.mp4', 'hevc', 'aac')
     assert P.preview_playable('.mp4', 'h264', 'aac')
     main_src2 = (ROOT / 'main.py').read_text(encoding='utf-8')
-    for needle in ('make_preview_thumbnail', 'make_preview_proxy', 'probe_media'):
+    for needle in ('make_preview_thumbnail', 'make_preview_proxy', 'validate_input_video'):
         assert needle in main_src2, f'preview backend lost: {needle}'
 
 
@@ -768,7 +768,7 @@ def check_performance_pipeline_regressions():
         def slow_synth(text, voice, out, **kwargs):
             time.sleep(0.10)
             pathlib.Path(out).write_bytes(b'x' * 2048)
-            return voice
+            return {voice}
         try:
             P.duration = lambda _p: 24.0
             def _mock_decode(_p, tempo=1.0):
@@ -1528,10 +1528,78 @@ def check_translation_fidelity_regressions():
     finally:
         P.provider_generate = orig
     assert out[0]['text'] != out[1]['text'], out
+    # P1-8 gate set (adversarial-next): strong name/question/dropped
+    # content are release-gating; acronym localisation, JSON dialogue
+    # and chant are not false failures; sign is part of the number.
+    assert P._number_values('-5 độ', 'vi') == P._number_values('minus cinci grade', 'ro')
+    assert P._number_values('âm năm độ', 'vi') == P._number_values('-5 grade', 'ro')
+    assert P._number_values('负五度', 'zh') == P._number_values('minus 5 grade', 'ro')
+    assert P._number_values('từ 5-10 độ', 'vi') == P._number_values('de la 5 la 10 grade', 'ro')
+    assert 'number_changed' in P._translation_issues(
+        seg('Nhiệt độ là -5 độ'), 'Temperatura este 5 grade.')[0]
+    assert not P._translation_issues(
+        seg('Nhiệt độ là âm năm độ'), 'Temperatura este minus cinci grade.')[0]
+    # Number words are language-scoped: Romanian chant is not vi hai=2.
+    assert not P._number_values('hai hai hai hai hai hai', 'ro')
+    assert not P._translation_issues(
+        seg('他喊 hai hai hai hai hai hai'),
+        'A strigat hai hai hai hai hai hai.')[0]
+    assert not P._translation_issues(
+        seg('Anh ấy có năm người bạn'), 'Are cinci prieteni.')[0]
+    assert not P._translation_issues(
+        seg('Five people came'), 'Au venit cinci oameni.')[0]
+    assert not P._translation_issues(
+        seg('Hay cinco personas'), 'Sunt cinci oameni.')[0]
+    # Provider-artifact token present in source dialogue is content.
+    assert not P._translation_issues(
+        seg('他说 JSON 很难'), 'A spus că JSON este greu.')[0]
+    assert 'provider_artifact' in P._translation_issues(
+        seg('Anh quay lại'), '{"i": 0, "t": "A venit."}')[0]
+    # Strong must-keep (multi-word/digit/CamelCase) hard; acronym soft.
+    for src, bad in (('Qiu Shui đến rồi', 'Mihai Popescu a venit.'),
+                     ('iPhone của anh ấy hỏng', 'Telefonul lui s-a stricat.'),
+                     ('RTX3050 rất mạnh', 'Placa RTX este puternică.')):
+        assert 'name_or_brand_changed' in P._translation_issues(seg(src), bad)[0], src
+    _hard, _soft = P._translation_issues(
+        seg('NASA phóng tên lửa'), 'ONU a lansat racheta.')
+    assert 'name_or_brand_changed' not in _hard
+    assert 'name_or_brand_changed' in _soft
+    assert not P._translation_issues(
+        seg('iPhone của anh ấy hỏng'), 'iPhone-ul lui s-a stricat.')[0]
+    # Long source truncated below 0.35x is hard; short line stays soft.
+    _long = 'Cô ấy kể rằng sáng hôm đó cô ấy đã đi chợ mua rất nhiều rau và trái cây tươi cho cả nhà'
+    assert 'possible_dropped_content' in P._translation_issues(
+        seg(_long), 'A povestit.')[0]
+    assert 'possible_dropped_content' not in P._translation_issues(
+        seg('Anh ấy đến nhà cô ấy hôm qua'), 'A venit.')[0]
+    assert {'name_or_brand_changed', 'question_changed',
+            'possible_dropped_content'} <= P._TRANSLATION_GATE_ISSUES
+    # End-to-end: persistent rename/question-drop/truncation FAIL the
+    # translation; acronym localisation completes.
+    def _always(text):
+        return lambda system, payload, max_tokens=4096, **_kw: json.dumps(
+            [{'i': 0, 't': text}], ensure_ascii=False)
+    for src, bad in (('Qiu Shui đến rồi', 'Mihai Popescu a venit.'),
+                     ('你好吗', 'Salut.'),
+                     (_long, 'A povestit.')):
+        P.provider_generate = _always(bad)
+        try:
+            P.translate([seg(src)], 'ro', lambda _m: None)
+            raise AssertionError(f'gate must fail: {src} -> {bad}')
+        except P.QualityGateError:
+            pass
+        finally:
+            P.provider_generate = orig
+    P.provider_generate = _always('ONU a lansat racheta.')
+    try:
+        out = P.translate([seg('NASA phóng tên lửa')], 'ro', lambda _m: None)
+        assert out[0]['text'] == 'ONU a lansat racheta.', out
+    finally:
+        P.provider_generate = orig
     # Unresolved fidelity errors are never cached as a good translation,
     # and the cache key moved so pre-fidelity translations are not reused.
     jobs_src = (ROOT / 'jobs.py').read_text('utf-8')
-    assert 'fidelity-glossary-v9-langid' in jobs_src
+    assert 'fidelity-glossary-v10-sign-namegate' in jobs_src
     assert '_translation_issues(_a, _b.get' in jobs_src
     assert 'không lưu cache dịch' in jobs_src
 
@@ -1683,6 +1751,82 @@ def check_release_gate_f1_regressions():
     assert 'try_complete' in jobs and 'wrong_language' in jobs
 
 
+def check_input_admission_regressions():
+    """P1-9: probe at admission, before ASR/translate/TTS spend."""
+    import shutil as _sh
+    import subprocess as _sp
+    # Download metadata gate: live / multi-hour rejected pre-download.
+    assert P._download_rejection({'is_live': True})
+    assert P._download_rejection({'duration': 3 * 3600})
+    assert P._download_rejection({'duration': 300}) is None
+    assert P._download_rejection({}) is None  # unknown: post-probe decides
+    pipe_src = (ROOT / 'pipeline.py').read_text('utf-8')
+    assert "'max_filesize': input_max_bytes()" in pipe_src
+    assert "'match_filter': _match_filter" in pipe_src
+    jobs_src = (ROOT / 'jobs.py').read_text('utf-8')
+    assert 'P.validate_input_video(' in jobs_src
+    assert jobs_src.index('P.validate_input_video(') < \
+        jobs_src.index("step('transcribe')")
+    main_src = (ROOT / 'main.py').read_text('utf-8')
+    assert main_src.count('P.validate_input_video(') >= 3  # upload/scan/preview
+    assert '_save_upload_capped' in main_src
+    if not (_sh.which('ffmpeg') and _sh.which('ffprobe')):
+        return
+    with tempfile.TemporaryDirectory() as td:
+        td = pathlib.Path(td)
+        def _make(name, args):
+            _sp.run(['ffmpeg', '-v', 'error', '-y', *args, str(td / name)],
+                    check=True)
+            return td / name
+        ok = _make('ok.mp4', ['-f', 'lavfi', '-i',
+                              'color=c=gray:s=640x360:d=3:r=10',
+                              '-f', 'lavfi', '-i', 'sine=frequency=440:d=3',
+                              '-shortest', '-c:v', 'libx264',
+                              '-pix_fmt', 'yuv420p', '-c:a', 'aac'])
+        info = P.validate_input_video(ok)
+        assert info['has_video'] and info['has_audio'], info
+        assert (info['width'], info['height']) == (640, 360), info
+        audio_only = _make('audio.mp4', ['-f', 'lavfi', '-i',
+                                         'sine=frequency=440:d=3',
+                                         '-c:a', 'aac'])
+        no_audio = _make('silent.mp4', ['-f', 'lavfi', '-i',
+                                        'color=c=gray:s=640x360:d=3:r=10',
+                                        '-c:v', 'libx264',
+                                        '-pix_fmt', 'yuv420p'])
+        huge = _make('8k.mp4', ['-f', 'lavfi', '-i',
+                                'color=c=gray:s=7680x4320:d=1:r=1',
+                                '-f', 'lavfi', '-i', 'sine=frequency=440:d=1',
+                                '-shortest', '-c:v', 'libx264',
+                                '-pix_fmt', 'yuv420p', '-c:a', 'aac'])
+        for path, kwargs in ((audio_only, {}), (no_audio, {}),
+                             (huge, {})):
+            try:
+                P.validate_input_video(path, **kwargs)
+                raise AssertionError(f'admission must reject {path.name}')
+            except P.QualityGateError:
+                pass
+        # Silent video is fine where audio is not required (OCR/preview).
+        assert P.validate_input_video(no_audio, require_audio=False)
+        # Duration/size caps via the env-backed helpers (monkeypatched
+        # to test-sized values; floors keep real env sane).
+        _saved = (P.input_max_seconds, P.input_max_bytes)
+        try:
+            P.input_max_seconds = lambda: 2.0
+            try:
+                P.validate_input_video(ok)
+                raise AssertionError('duration cap must reject')
+            except P.QualityGateError:
+                pass
+            P.input_max_seconds, P.input_max_bytes = _saved[0], lambda: 2048
+            try:
+                P.validate_input_video(ok)
+                raise AssertionError('size cap must reject')
+            except P.QualityGateError:
+                pass
+        finally:
+            P.input_max_seconds, P.input_max_bytes = _saved
+
+
 CHECKS = (
     ('provider test-key contract (6 providers)', check_provider_generate_and_test_key_contract),
     ('provider translation integration (6 providers)', check_provider_translation_all_providers),
@@ -1710,6 +1854,8 @@ CHECKS = (
      lambda: __import__('qa_check').run_qa_checks()),
     ('release gate f1: ASR/cache/OCR-zone/LaMa-batch fail-closed',
      check_release_gate_f1_regressions),
+    ('input admission: video stream/duration/resolution/size caps',
+     check_input_admission_regressions),
 )
 
 
@@ -1777,5 +1923,5 @@ def _voice_unify_clause_guards():
     import pathlib as _pl
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
-        assert 'synth_item(item, clip_override=gclip)' in pipe
+        assert 'clip_override=gclip, force_voice=_marker' in pipe
 _voice_unify_clause_guards()

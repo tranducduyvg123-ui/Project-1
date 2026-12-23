@@ -330,8 +330,9 @@ def check_render_and_output_gate(td):
     # at cue midpoints; the same timeline without subtitles burned
     # (solid scene, audible audio, valid SRT on disk) must fail --
     # SRT+output gates alone previously completed it.
-    proof = P.validate_burned_subtitles(out, SEGS, {'cover_mode': 'none'})
-    assert proof['passed'] >= 2, proof
+    proof = P.validate_burned_subtitles(
+        out, SEGS, {'cover_mode': 'none'}, reference_path=src)
+    assert proof['passed'] == 3, proof
     nosub = td / 'nosub.mp4'
     _ffmpeg(['-f', 'lavfi', '-i',
              'color=c=0x336699:size=640x360:rate=25:duration=6',
@@ -343,6 +344,88 @@ def check_render_and_output_gate(td):
     _expect_gate(lambda: P.validate_burned_subtitles(
         nosub, SEGS, {'cover_mode': 'none'}),
         'output without burned subtitles')
+    # Adversarial P0-1: constant white bars on a black box in the
+    # subtitle band (uncovered original text), zero burned subs. The
+    # old midpoint-only proof passed this 3/3; on/off collapse and
+    # reference diff must both refuse it, including contiguous cues
+    # where no cue-off gap exists (fail closed, no discriminator).
+    bars = td / 'origtext.mp4'
+    _ffmpeg(['-f', 'lavfi', '-i', 'color=c=0x808080:s=640x360:r=10:d=6',
+             '-vf', ('drawbox=x=60:y=300:w=520:h=44:color=black:t=fill,'
+                     'drawbox=x=80:y=312:w=60:h=20:color=white:t=fill,'
+                     'drawbox=x=160:y=312:w=90:h=20:color=white:t=fill,'
+                     'drawbox=x=270:y=312:w=70:h=20:color=white:t=fill,'
+                     'drawbox=x=360:y=312:w=110:h=20:color=white:t=fill'),
+             '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(bars)])
+    segs5 = [{'start': i * 1.2, 'end': i * 1.2 + 0.9,
+              'text': f'Linia {i} tradusa'} for i in range(5)]
+    _expect_gate(lambda: P.validate_burned_subtitles(bars, segs5, {}),
+                 'white bars, no burned subs (on/off)')
+    _expect_gate(lambda: P.validate_burned_subtitles(
+        bars, segs5, {}, reference_path=bars),
+        'white bars, no burned subs (diff)')
+    cont = [{'start': i * 1.2, 'end': (i + 1) * 1.2,
+             'text': f'Linia {i} tradusa'} for i in range(5)]
+    _expect_gate(lambda: P.validate_burned_subtitles(bars, cont, {}),
+                 'white bars contiguous cues, no reference')
+    # Real subs burned over the same bars must still pass via diff.
+    P.write_srt(segs5, td / 'subs5.srt')
+    import shutil as _sh
+    _sh.copy(bars, td / 'bars_source.mp4')
+    P.render(td, 'bars_source.mp4', 'dub_ro.wav', 'subs5.srt',
+             'bars_burned.mp4', options={'cover_mode': 'none'})
+    assert P.validate_burned_subtitles(
+        td / 'bars_burned.mp4', segs5, {},
+        reference_path=td / 'bars_source.mp4')['passed'] >= 4
+    # Aspect-changed + dense cues: diff vs the aspect-transformed
+    # reference must carry real subs and still refuse bars alone.
+    P.render(td, 'bars_source.mp4', 'dub_ro.wav', 'subs5.srt',
+             'bars_burned_916.mp4',
+             options={'cover_mode': 'none', 'aspect_ratio': '9:16'})
+    assert P.validate_burned_subtitles(
+        td / 'bars_burned_916.mp4', segs5, {'aspect_ratio': '9:16'},
+        reference_path=td / 'bars_source.mp4')['passed'] >= 4
+    # Manual-blur cover + real subs: on/off alone cannot prove this
+    # over a busy band; diff vs the blur-replayed reference must.
+    P.render(td, 'source.mp4', 'dub_ro.wav', 'subs_ro.srt',
+             'blur_burned.mp4', options={'cover_mode': 'blur'})
+    # P1-7 codec copy allowlist: HEVC dub-only must re-encode to h264,
+    # DTS audio on a subs-only job must re-encode to aac, and the
+    # output gate itself must refuse non-allowlisted codecs.
+    hevc = td / 'hevc_source.mp4'
+    try:
+        _ffmpeg(['-f', 'lavfi', '-i',
+                 'testsrc2=size=320x180:rate=25:duration=6',
+                 '-f', 'lavfi', '-i', 'sine=frequency=330:duration=6',
+                 '-c:v', 'libx265', '-preset', 'ultrafast',
+                 '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest',
+                 '-tag:v', 'hvc1', str(hevc)])
+    except Exception:
+        print('SKIP qa hevc case: libx265 unavailable')
+        hevc = None
+    if hevc is not None:
+        _expect_gate(lambda: P.validate_output_media(
+            hevc, expected_duration=DUR), 'output gate rejects hevc')
+        P.render(td, 'hevc_source.mp4', 'dub_ro.wav', None, 'hevc_out.mp4',
+                 options={'cover_mode': 'none'})
+        assert P.probe_media(td / 'hevc_out.mp4')['vcodec'] == 'h264'
+    dts = td / 'dts_source.mkv'
+    try:
+        _ffmpeg(['-f', 'lavfi', '-i',
+                 'testsrc2=size=320x180:rate=25:duration=6',
+                 '-f', 'lavfi', '-i', 'sine=frequency=330:duration=6',
+                 '-c:v', 'libx264', '-preset', 'ultrafast',
+                 '-pix_fmt', 'yuv420p', '-c:a', 'dts', '-strict', '-2',
+                 '-shortest', str(dts)])
+    except Exception:
+        print('SKIP qa dts case: dts encoder unavailable')
+        dts = None
+    if dts is not None:
+        _expect_gate(lambda: P.validate_output_media(
+            dts, expected_duration=DUR), 'output gate rejects dts audio')
+        P.render(td, 'dts_source.mkv', None, 'subs_ro.srt', 'dts_out.mp4',
+                 options={'cover_mode': 'none'})
+        assert P.probe_media(td / 'dts_out.mp4')['acodec'] == 'aac'
     # Cancel checkpoint reaches render before/within ffmpeg.
     def _cancel():
         raise P.CancelledError('Đã hủy theo yêu cầu.')
@@ -472,7 +555,7 @@ def check_render_and_output_gate(td):
         used = P.synth('Mama a deschis ușa încet.', 'ro-RO-AlinaNeural',
                        unknown, voices=['ro-RO-AlinaNeural'], lang='ro',
                        gender='female', cached_voice=None)
-        assert calls and used == 'ro-RO-AlinaNeural', (calls, used)
+        assert calls and used == {'ro-RO-AlinaNeural'}, (calls, used)
     finally:
         P._synth_chunk = orig_chunk
     # Empty SRT passed to render must fail, not export without subtitles.
@@ -520,7 +603,7 @@ def check_render_and_output_gate(td):
         def beep_synth(text, voice, out, **kw):
             _ffmpeg(['-f', 'lavfi', '-i', 'sine=frequency=440:duration=0.3',
                      '-codec:a', 'libmp3lame', '-q:a', '4', str(out)])
-            return voice
+            return {voice}
         P.synth = beep_synth
         _expect_gate(lambda: P.build_dub(
             src, [{'start': 0.2, 'end': 5.5, 'text':
@@ -531,7 +614,7 @@ def check_render_and_output_gate(td):
         def silent_synth(text, voice, out, **kw):
             _ffmpeg(['-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=mono', '-t', '2',
                      '-codec:a', 'libmp3lame', '-b:a', '64k', str(out)])
-            return voice
+            return {voice}
         P.synth = silent_synth
         _expect_gate(lambda: P.build_dub(
             src, [{'start': 0.2, 'end': 3.0,
@@ -550,7 +633,7 @@ def check_render_and_output_gate(td):
         dup_bytes = (td / 'dup_voice.mp3').read_bytes()
         def dup_synth(text, voice, out, **kw):
             pathlib.Path(out).write_bytes(dup_bytes)
-            return voice
+            return {voice}
         P.synth = dup_synth
         _expect_gate(lambda: P.build_dub(
             src, [{'start': 0.2, 'end': 2.0,

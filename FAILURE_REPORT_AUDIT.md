@@ -441,3 +441,31 @@ line, codec-copy allowlist, translation-gate gaps, admission probe,
 175.9-class ghost, and all Acer Nitro evidence. Cache version
 segment-plate-v40-replicate-reuse-mask-v41-stride-overlap.
 Regression 19/19 + ci_check OK. Do not send a non-final build.
+
+## 14. Remaining P0/P1 follow-up from 92b7c49 (2026-12-24, not final)
+
+Burned-subtitle pixel proof: cue passes only with glyph evidence at
+midpoint AND a discriminator -- diff vs stage-source reference replayed
+through the same blur/aspect graph (uncovered original bars diff=0), or
+cue on/off evidence collapse; no discriminator = fail-closed; >=4/5
+(n-1/n). Codec copy allowlist: stream-copy only h264 video / aac|mp3
+audio, other sources re-encode; validate_output_media asserts codec.
+
+Voice mixing inside one line: synth/synth_item return the union set of
+part/clause voices (cached .voice sets included); build_dub gates on
+the union, mixed lines redo whole in the forced voice with assert +
+re-check, redo returning the wrong family evicts and fails. Locked
+voice candidates are locked-first + same-gender fallbacks.
+
+Translation/admission: name_or_brand (strong multi-word/digit/
+CamelCase), question_changed and severe dropped-content now gate in
+both translate() and the jobs cached-check; sign parsing (-5/am/minus),
+provider-artifact source-token exemption, language-scoped number
+words; cache v10. Admission probe rejects audio-only/image-as-video,
+>4GiB, >2h, >4K before API spend (upload/OCR-scan/preview/jobs/
+download match_filter).
+
+Evidence: qa-vdt-92-next-{pixel,voice,trans}/REPORT*.md. Still NOT
+final: single-word name rename repair-only, pixel proof on/off-only
+weakness without reference, HEVC/VP9 re-encode speed cost, cache
+eviction, and all Acer Nitro evidence. Do not send a non-final build.

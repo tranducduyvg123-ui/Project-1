@@ -433,7 +433,7 @@ def voice_preview(body: VoicePreview):
         used=P.synth(samples.get(body.lang,samples['en']),cand[0],out,voices=cand,lang=body.lang,gender=body.gender,
                 tuning=P.voice_tuning(body.voice_profile,body.voice_rate,body.voice_pitch,body.voice_volume))
     except Exception as e: raise HTTPException(502,f'Không tạo được giọng mẫu: {str(e)[:200]}')
-    return FileResponse(out,media_type='audio/mpeg',filename='voice-preview.mp3',headers={'X-Actual-Voice':used,'X-Selected-Gender':body.gender})
+    return FileResponse(out,media_type='audio/mpeg',filename='voice-preview.mp3',headers={'X-Actual-Voice':','.join(sorted(P._voice_set(used))),'X-Selected-Gender':body.gender})
 
 @app.post('/api/ocr-preview')
 def ocr_preview(file: UploadFile = File(...), sensitivity: int = Form(70), padding: int = Form(100)):
@@ -465,6 +465,28 @@ def ocr_preview(file: UploadFile = File(...), sensitivity: int = Form(70), paddi
         raise HTTPException(400, f'Không dò được chữ trên khung xem trước: {str(e)[:180]}')
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def _save_upload_capped(fileobj, dst, max_bytes, label='Video'):
+    """Stream an upload to disk with a hard byte cap (no unbounded copy).
+
+    Returns bytes written; raises HTTPException(400) past the cap so a
+    multi-GB file cannot fill the disk before admission ever probes it.
+    """
+    size = 0
+    with open(dst, 'wb') as out:
+        while True:
+            chunk = fileobj.read(1024 * 1024)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > max_bytes:
+                raise HTTPException(
+                    400, f'{label} quá lớn (tối đa '
+                    f'{max_bytes / 1024 ** 3:.0f} GB). Hãy cắt/nén video '
+                    'rồi thử lại.')
+            out.write(chunk)
+    return size
 
 
 # ---------- OCR Auto Scan & Smart Blur (background) ----------
@@ -552,19 +574,19 @@ def create_ocr_scan(file: UploadFile = File(...),
     scan_dir = _ocr_scan_dir(scan_id)
     scan_dir.mkdir(parents=True, exist_ok=True)
     source = scan_dir / f'source{ext}'
-    size = 0
     try:
-        with open(source, 'wb') as out:
-            while True:
-                chunk = file.file.read(1024 * 1024)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > _OCR_SCAN_MAX_BYTES:
-                    raise HTTPException(400, 'Video quá lớn để quét OCR (tối đa 4 GB).')
-                out.write(chunk)
+        size = _save_upload_capped(file.file, source,
+                                   min(_OCR_SCAN_MAX_BYTES,
+                                       P.input_max_bytes()),
+                                   'Video quét OCR')
         if size < 1024:
             raise HTTPException(400, 'File video trống hoặc quá nhỏ.')
+        # Admission probe: audio-only/image-as-video must not start a
+        # background OCR scan (audio not required for OCR itself).
+        try:
+            P.validate_input_video(source, require_audio=False)
+        except P.QualityGateError as exc:
+            raise HTTPException(400, str(exc))
     except HTTPException:
         shutil.rmtree(scan_dir, ignore_errors=True)
         raise
@@ -675,10 +697,20 @@ def upload(files: List[UploadFile] = File(...), options: str = Form('{}')):
             ids.append(jid)
             dst = jobs.store.dir(jid) / f'source{ext}'
             tmp = dst.with_suffix(ext + '.uploading')
-            with open(tmp, 'wb') as out:
-                shutil.copyfileobj(f.file, out)
-            if tmp.stat().st_size < 1024:
+            size = _save_upload_capped(f.file, tmp, P.input_max_bytes(),
+                                       f'Video {f.filename}')
+            if size < 1024:
                 raise HTTPException(400, f'File trống hoặc quá nhỏ: {f.filename}')
+            # Admission probe before enqueue: no job (and no ASR/
+            # translate/TTS spend) for audio-only/oversize/8K/no-audio
+            # files.  The except below deletes every created job, so a
+            # bad file late in a batch leaves no partial batch behind.
+            try:
+                P.validate_input_video(
+                    tmp, require_audio=bool(opts.get('dub')
+                                            or opts.get('subs')))
+            except P.QualityGateError as exc:
+                raise HTTPException(400, f'{f.filename}: {exc}')
             tmp.replace(dst)
     except BaseException:
         for jid in ids:  # nothing enqueued yet, so cleanup is safe
@@ -780,9 +812,19 @@ def local_preview(file: UploadFile = File(...)):
     d = paths.DATA_DIR / 'previews' / pid
     d.mkdir(parents=True, exist_ok=True)
     src = d / ('source' + ext)
-    with src.open('wb') as out:
-        shutil.copyfileobj(file.file, out)
-    info = P.probe_media(src)
+    try:
+        _save_upload_capped(file.file, src, P.input_max_bytes(),
+                            'Video xem trước')
+        # Same admission as a job (audio not required to preview):
+        # an audio-only/oversize file must not fill previews/ or start
+        # a proxy transcode that can never become a job.
+        info = P.validate_input_video(src, require_audio=False)
+    except P.QualityGateError as exc:
+        shutil.rmtree(d, ignore_errors=True)
+        raise HTTPException(400, str(exc))
+    except BaseException:
+        shutil.rmtree(d, ignore_errors=True)
+        raise
     playable = P.preview_playable(ext, info.get('vcodec'), info.get('acodec'))
     meta = {'name': file.filename or '', 'source': src.name, 'playable': playable, **info}
     (d / 'meta.json').write_text(json.dumps(meta), encoding='utf-8')

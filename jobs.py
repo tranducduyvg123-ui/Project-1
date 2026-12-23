@@ -647,6 +647,14 @@ def process(jid):
         else:
             step('download'); name = job['file']; log('File local đã sẵn sàng, bỏ qua tải.'); finish('download')
         source = d / name
+        # Admission probe before OCR/ASR/translate/TTS spend: an
+        # audio-only file named .mp4, an 8K/3-hour source or a file
+        # with no audio used to burn API money and fail at render.
+        _admission = P.validate_input_video(
+            source, require_audio=bool(o.get('dub') or o.get('subs')))
+        log(f"Video đầu vào: {_admission['width']}x{_admission['height']}, "
+            f"{_format_seconds(_admission['duration'])}, "
+            f"{_admission['vcodec']}/{_admission['acodec'] or 'không tiếng'}.")
         # Aspect fail-closed, before any ASR/translate/TTS spend: a
         # requested ratio whose source size cannot be probed used to
         # render silently at the original aspect (aspect_filter
@@ -813,7 +821,7 @@ def process(jid):
                 model_key = '|'.join(os.environ.get(k, '') for k in (
                     'TRANSLATE_PROVIDER', 'CLAUDE_MODEL', 'GEMINI_MODEL', 'OPENAI_MODEL',
                     'DEEPSEEK_MODEL', 'OPENROUTER_MODEL', 'CUSTOM_MODEL', 'CUSTOM_BASE_URL'))
-                trkey = _digest({'segs': segs, 'lang': lang, 'models': model_key, 'sync': 'fidelity-glossary-v9-langid'})
+                trkey = _digest({'segs': segs, 'lang': lang, 'models': model_key, 'sync': 'fidelity-glossary-v10-sign-namegate'})
                 translation_cache = DATA / 'cache' / 'translation' / f'{trkey}.json'
                 _tr_cached = _cache_load(translation_cache, trkey) or _cache_load(d / f'translation-cache-{lang}.json', trkey)
                 tr = None
@@ -902,10 +910,7 @@ def process(jid):
                 _unusable = sum(
                     1 for _a, _b in zip(segs, tr)
                     if set(P._translation_issues(_a, _b.get('text'), lang)[0])
-                    & {'empty', 'source_text_left', 'provider_artifact',
-                       'repetition', 'number_changed', 'percent_dropped',
-                       'negation_changed', 'wrong_language',
-                       'duplicate_of_other_line'})
+                    & P._TRANSLATION_GATE_ISSUES)
                 _agg_lang = P._wrong_language_aggregate(
                     [_b.get('text') for _b in tr], lang)
                 if _agg_lang and not _unusable:
@@ -932,7 +937,8 @@ def process(jid):
                             pass
                     raise P.QualityGateError(
                         f'Dịch còn {_unusable} câu trống/còn chữ gốc/lỗi nhà cung cấp/'
-                        'sai số/mất phủ định/sai ngôn ngữ đích/trùng câu; không lồng '
+                        'sai số/mất phủ định/đổi tên/mất câu hỏi/thiếu nội dung/'
+                        'sai ngôn ngữ đích/trùng câu; không lồng '
                         'tiếng/phụ đề bằng nội dung lỗi. '
                         'Cache dịch lỗi đã xóa, checkpoint câu đã dịch được giữ, '
                         'bấm Thử lại để dịch tiếp.')
