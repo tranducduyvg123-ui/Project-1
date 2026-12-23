@@ -5451,6 +5451,33 @@ def _missing_glyph_cells(cluster, roi_w):
     return out
 
 
+def _glyph_position_score(comps, roi_h, roi_w):
+    """Area of components where subtitle glyphs can actually sit.
+
+    Raw component area let a wide dark clothing mass at the ROI top
+    (73,8,71x20, area 958) beat the single bright glyph of a
+    1-character line (201,26,38x38, area 557) at 157.36s, so the
+    mask inpainted clothing and the glyph shipped readable for
+    3 frames.  Glyphs in a padded OCR ROI share a baseline in the
+    lower-middle band, are roughly glyph-square and do not touch
+    the ROI side edges; weight area by that geometry instead.
+    """
+    total = 0.0
+    for (x, y, cw, ch, area) in comps or []:
+        weight = 1.0
+        bottom = y + ch
+        if bottom < 0.42 * roi_h or y > 0.78 * roi_h:
+            weight *= 0.12
+        if cw > 1.8 * max(ch, 1):
+            weight *= 0.3
+        if ch < 0.14 * roi_h or ch > 0.85 * roi_h:
+            weight *= 0.4
+        if x <= 1 or x + cw >= roi_w - 1:
+            weight *= 0.35
+        total += area * weight
+    return total
+
+
 def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
     """Glyph mask inside one OCR line ROI, or None.
 
@@ -5478,7 +5505,10 @@ def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
     # Union only within the winning polarity (bright cores vs dark
     # cores); unioning both pulled in clothing/walls behind the line.
     clusters = [_aligned_glyph_cluster(item[2], h, w) for item in scored]
-    rank = [(clusters[i]['score'] if clusters[i] else 0.0, item[1])
+    # Secondary rank is position-weighted area, not raw area: with no
+    # aligned cluster (single-glyph line) raw area chose clothing.
+    rank = [(clusters[i]['score'] if clusters[i] else 0.0,
+             _glyph_position_score(item[2], h, w))
             for i, item in enumerate(scored)]
     groups = ((0, 1, 2), (3, 4, 5))
     group = max(groups, key=lambda g: max(rank[i] for i in g))
@@ -5523,19 +5553,47 @@ def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
                 elif _c[0] < kx0 and _c[0] + _c[2] >= kx0 - 1.6 * _pitch:
                     kx0 = max(0, _c[0] - pad_x)
         ky0 = max(0, int(cluster['bottom'] - cluster['med_h'] * 1.25))
-        ky1 = min(h - 1, int(cluster['bottom'] + cluster['med_h'] * 0.25))
+        # Bottom margin must clear the outline below the core
+        # components: stroke-half components put the cluster bottom
+        # ~12px above the true glyph bottom at 257.3s (med_h 20.5
+        # vs glyph height 38) and the old +0.25*med_h band cut the
+        # bottom strokes, shipping them as readable fragments.
+        ky1 = min(h - 1, int(cluster['bottom']
+                             + max(cluster['med_h'] * 0.45, 8)))
         cv2.rectangle(keep, (kx0, ky0), (kx1, ky1), 255, -1)
         seed = cv2.bitwise_and(seed, keep)
         comps = [c for c in comps
                  if kx0 - 2 <= c[0] and c[0] + c[2] <= kx1 + 2
                  and ky0 - 2 <= c[1] and c[1] + c[3] <= ky1 + 2] \
             or cluster['comps']
+    elif comps:
+        # No aligned cluster (single-glyph / transition line): keep
+        # only components where glyphs can sit, so a clothing mass
+        # unioned from another threshold cannot widen the mask onto
+        # background while the real glyph sits elsewhere (157.36s).
+        _plausible = [c for c in comps
+                      if _glyph_position_score([c], h, w) >= 0.5 * c[4]]
+        if _plausible and len(_plausible) < len(comps):
+            _keep = np.zeros((h, w), np.uint8)
+            for (cx, cy, cw, ch, _a) in _plausible:
+                cv2.rectangle(_keep, (max(0, cx - 2), max(0, cy - 2)),
+                              (min(w - 1, cx + cw + 2),
+                               min(h - 1, cy + ch + 2)), 255, -1)
+            seed = cv2.bitwise_and(seed, _keep)
+            comps = _plausible
     # An aligned cluster is glyph evidence even at low ROI coverage:
     # a short line in the wide sweep ROI covers <1% and the old 2%
     # floor discarded the correct seed for a local-contrast mask that
     # erased clothing (366s) / skin and shoes (74s/126s false cover).
+    # A single plausible glyph in a wide ROI is <2% seed yet real
+    # evidence (190.64s: one 8x42 stroke, area 232); discarding it
+    # for the local-contrast fallback returned None and the segment
+    # fell to a blur band for 13 frames.  Only weak-position seeds
+    # take the fallback.
     if score <= 0 or not comps or (cluster is None
-                                   and float(np.mean(seed > 0)) < 0.02):
+                                   and float(np.mean(seed > 0)) < 0.02
+                                   and _glyph_position_score(comps, h, w)
+                                   < 120):
         # Coloured text on a busy background: local-contrast fallback,
         # at half resolution (the full-res medianBlur was ~11ms/call
         # and fired on a third of mask builds).
@@ -5558,9 +5616,13 @@ def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
         mask = np.zeros((h, w), np.uint8)
         if comps:
             pad = max(2, round(h * 0.10))
+            # Vertical pad larger: core components end above the
+            # outline's bottom stroke (257.3s fragments below mask).
+            pad_y = max(pad, round(h * 0.16))
             for (cx, cy, cw, ch, _a) in comps:
-                cv2.rectangle(mask, (max(0, cx - pad), max(0, cy - pad)),
-                              (min(w - 1, cx + cw + pad), min(h - 1, cy + ch + pad)), 255, -1)
+                cv2.rectangle(mask, (max(0, cx - pad), max(0, cy - pad_y)),
+                              (min(w - 1, cx + cw + pad),
+                               min(h - 1, cy + ch + pad_y)), 255, -1)
             # No full-line bridge rectangle: it turned the whole line
             # into one flat block.  A small horizontal dilation covers
             # inter-glyph outline fragments while keeping background
@@ -6029,10 +6091,16 @@ def _lama_prepare(cv2, np, roi, mask):
     scale = 512.0 / max(cw, ch)
     nw, nh = max(8, round(cw * scale)), max(8, round(ch * scale))
     ox, oy = (512 - nw) // 2, (512 - nh) // 2
+    # BORDER_REPLICATE, never REFLECT: a wide short subtitle ROI
+    # letterboxed to 512x512 reflect-tiles the glyph line above and
+    # below the masked centre copy, and LaMa then reconstructs the
+    # text from its own reflections (275.8s/370s shipped readable
+    # through plates; replicate padding resid 0.037->0.024 and
+    # 0.062->0.010 on those frames, naturalness restored).
     image = cv2.copyMakeBorder(
         cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB), (nw, nh),
                    interpolation=cv2.INTER_LINEAR),
-        oy, 512 - nh - oy, ox, 512 - nw - ox, cv2.BORDER_REFLECT)
+        oy, 512 - nh - oy, ox, 512 - nw - ox, cv2.BORDER_REPLICATE)
     m512 = cv2.copyMakeBorder(
         cv2.resize(cmask, (nw, nh), interpolation=cv2.INTER_NEAREST),
         oy, 512 - nh - oy, ox, 512 - nw - ox, cv2.BORDER_CONSTANT, value=0)
@@ -6052,9 +6120,14 @@ def _lama_finish(cv2, np, prep, out):
                    (prep['cw'], prep['ch']), interpolation=cv2.INTER_LINEAR),
         cv2.COLOR_RGB2BGR)
     result = prep['roi'].copy()
-    result[prep['y0']:prep['y1'], prep['x0']:prep['x1']] = _alpha_blend_mask(
-        cv2, np, prep['crop'], filled,
-        cv2.dilate(prep['cmask'], np.ones((5, 5), np.uint8)))
+    # Binary composite inside the dilated mask: alpha feathering
+    # blended the original dark outline back in around the mask
+    # edge, leaving the faint readable ghost on plate frames
+    # (172.2s/175.9s).  LaMa's output just outside the mask is its
+    # reconstruction of unmasked background, so the hard edge at
+    # +2px does not draw the rectangle seam the feather avoided.
+    result[prep['y0']:prep['y1'], prep['x0']:prep['x1']] = _composite_mask(
+        cv2, np, prep['crop'], filled, prep['cmask'], dilate=5)
     return result
 
 
@@ -6308,7 +6381,11 @@ def _fragment_cleanup(cv2, np, roi, zone=None):
         y1 = min(roi.shape[0], int(ys.max()) + 11)
         work, work_zone = roi[oy:y1, ox:x1], zone[oy:y1, ox:x1]
     gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
-    seed = cv2.inRange(gray, 200, 255)
+    # 185, not 200: Telea ghost streaks / bottom-stroke slivers sit
+    # at grey 185-210 after inpaint and the 200 floor left them
+    # OCR-readable (172.2s/257.3s).  Zone restriction below keeps
+    # bright background texture outside the line out of the mask.
+    seed = cv2.inRange(gray, 185, 255)
     if cv2.countNonZero(seed) <= 20:
         # Kept-fragment mask is a subset of the seed and the zone
         # restriction only shrinks it, so the <=20 exit below is
@@ -6318,8 +6395,11 @@ def _fragment_cleanup(cv2, np, roi, zone=None):
     keep = np.zeros(count, bool)
     if count > 1:
         s = stats[1:]
-        keep[1:] = (s[:, cv2.CC_STAT_AREA] <= 80) & \
-            (s[:, cv2.CC_STAT_WIDTH] <= 24) & (s[:, cv2.CC_STAT_HEIGHT] <= 16)
+        # Ghost streaks are larger than outline shards: a bottom
+        # stroke sliver is ~30x12 and a Telea core streak ~20x30.
+        # The old 80px/24x16 cap kept exactly those (257.3s).
+        keep[1:] = (s[:, cv2.CC_STAT_AREA] <= 400) & \
+            (s[:, cv2.CC_STAT_WIDTH] <= 44) & (s[:, cv2.CC_STAT_HEIGHT] <= 36)
     _lut = np.zeros(count, np.uint8); _lut[keep] = 255
     mask = _lut[labels]
     if work_zone is not None:
@@ -6415,29 +6495,186 @@ def _dedupe_active_boxes(active):
     return kept
 
 
-def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
-                       deadline=None, predicted=None):
-    """LaMa clean plates for complex-background chunks, within budget.
+def _stride_sample_chunks(chunks, limit=72):
+    """Evenly sample plate candidates across the whole timeline.
 
-    Telea smears exactly where the background is textured (brick,
-    paisley, robe folds); LaMa reconstructs texture but costs seconds
-    per plate, so plates go to the chunks where they matter: intervals
-    split to <=5s (one plate cannot match a 19s merged interval across
-    scenes), scored by duration x background complexity.  The plate
-    window is the budget slack after a conservative inpaint estimate,
-    not a fixed 12s that bought only 1-3 plates per long video.
+    Chunks used to be sorted by span only, so with most chunks at the
+    2.0s cap ``chunks[:72]`` was effectively the first 72 in box order:
+    on Luis's 383.5s video candidates spanned 0-187.6s and the entire
+    second half could never be plated, whatever the plate cap.  Bucket
+    the timeline into ``limit`` equal slots and keep the longest chunk
+    starting in each slot (span preference preserved, time coverage
+    guaranteed); empty slots are filled by the longest remaining
+    chunks.  Same scoring cost, plates can now go to the most complex
+    chunks video-wide.
+    """
+    if limit <= 0 or not chunks:
+        return []
+    ordered = sorted(chunks, key=lambda item: (item[1], item[2]))
+    if len(ordered) <= limit:
+        return ordered
+    lo = min(item[1] for item in ordered)
+    hi = max(item[2] for item in ordered)
+    width = max(1e-9, (hi - lo) / limit)
+    best = {}
+    for idx, item in enumerate(ordered):
+        bucket = min(limit - 1, int((item[1] - lo) / width))
+        cur = best.get(bucket)
+        if cur is None or (item[0], -item[1]) > (ordered[cur][0],
+                                                  -ordered[cur][1]):
+            best[bucket] = idx
+    chosen = set(best.values())
+    if len(chosen) < limit:
+        for idx in sorted(range(len(ordered)),
+                          key=lambda i: (-ordered[i][0], ordered[i][1])):
+            if len(chosen) >= limit:
+                break
+            chosen.add(idx)
+    return [ordered[idx] for idx in sorted(chosen)]
+
+
+class _PlateStore:
+    """LaMa plates published by a worker thread while the loop runs.
+
+    The plan (which chunks will be plated) is fixed before the loop
+    starts, selected by complexity score and ordered by chunk start so
+    the earliest-needed plates are built first.  Publication replaces
+    the per-key tuple under a lock, so the frame loop always iterates
+    an immutable snapshot -- appending to a shared list was not safe.
+    A plate dict is never touched by the worker after publication
+    (the loop's ``_outside`` cache entry is loop-only state).
+
+    The loop waits only when the current frame falls in a planned
+    chunk that is not ready yet, and only until a caller-supplied
+    deadline that leaves room for the remaining loop; on timeout it
+    falls through to the Telea path for that chunk (cover preserved,
+    logged in stats) instead of stalling the whole render.  Every
+    planned item is eventually published or failed -- ``finish()``
+    runs in the worker's ``finally`` -- so a wait can never deadlock
+    on a dead worker, and the hard deadline bounds it regardless.
+    """
+
+    def __init__(self, plan, hard_deadline=None):
+        self.plan = list(plan)
+        self.hard_deadline = hard_deadline
+        self._lock = threading.Lock()
+        self._plates = {}
+        self._ready = set()
+        self._failed = set()
+        self._timed_out = set()
+        self._events = {item: threading.Event() for item in self.plan}
+        self._plan_by_key = {}
+        for item in self.plan:
+            self._plan_by_key.setdefault(item[0], []).append(item)
+        self.cancel_event = threading.Event()
+        self.thread = None
+        self.loop_t = None
+        self.scoring_seconds = 0.0
+        self.seek_seconds = 0.0
+        self.batch_seconds = None
+        self.plan_info = {}
+        self.error = None
+        self.stats = {'planned': len(self.plan), 'published': 0,
+                      'failed': 0, 'dropped_passed': 0, 'cancelled': 0,
+                      'deadline': 0, 'waits': 0, 'wait_seconds': 0.0,
+                      'timeouts': 0}
+
+    def get(self, key, default=None):
+        with self._lock:
+            return self._plates.get(
+                key, default if default is not None else ())
+
+    def publish(self, item, plate):
+        with self._lock:
+            key = item[0]
+            self._plates[key] = self._plates.get(key, ()) + (plate,)
+            self._ready.add(item)
+            self.stats['published'] += 1
+        self._events[item].set()
+
+    def fail(self, item, reason='failed'):
+        with self._lock:
+            if item in self._ready or item in self._failed:
+                return
+            self._failed.add(item)
+            self.stats[reason if reason in self.stats else 'failed'] += 1
+        self._events[item].set()
+
+    def finish(self):
+        with self._lock:
+            pending = [item for item in self.plan
+                       if item not in self._ready
+                       and item not in self._failed]
+        for item in pending:
+            self.fail(item)
+
+    def note_loop_t(self, t):
+        self.loop_t = t
+
+    def passed(self, item):
+        # The loop is monotonic in t: a chunk ending before the
+        # current frame can never composite again, so building it
+        # would only steal CPU from the loop.  Dropping it cannot
+        # change output -- those frames are already written.
+        return self.loop_t is not None and item[2] < self.loop_t - 0.1
+
+    def wait_for(self, pkey, t, deadline=None):
+        """Wait (bounded) for planned plates covering time ``t``."""
+        self.note_loop_t(t)
+        with self._lock:
+            pending = [item for item in self._plan_by_key.get(pkey, ())
+                       if item[1] - 0.1 <= t <= item[2] + 0.1
+                       and item not in self._ready
+                       and item not in self._failed]
+        if not pending:
+            return True
+        limit = deadline if deadline is not None else self.hard_deadline
+        started = time.monotonic()
+        for item in pending:
+            timeout = (None if limit is None
+                       else max(0.0, limit - time.monotonic()))
+            if timeout == 0.0 or not self._events[item].wait(timeout):
+                with self._lock:
+                    if item not in self._timed_out \
+                            and item not in self._ready:
+                        self._timed_out.add(item)
+                        self.stats['timeouts'] += 1
+        elapsed = time.monotonic() - started
+        if elapsed > 0.01:
+            with self._lock:
+                self.stats['waits'] += 1
+                self.stats['wait_seconds'] += elapsed
+        with self._lock:
+            return all(item in self._ready for item in pending)
+
+
+def _plan_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
+                      deadline=None, predicted=None, overlap=False,
+                      budget_end=None):
+    """Score plate candidates and fix the plate plan (synchronous).
+
+    Scoring (72 seeks + presence + glyph mask) measured 11.3s on
+    Luis's 383.5s video, so it stays before the frame loop: moving it
+    into the worker would leave the loop unable to know whether an
+    early chunk will be plated, trading early plates for Telea.
+    Only the batch inference -- the bulk of plate time -- overlaps.
+    Selection is deterministic: top-N by complexity score fitting the
+    plate window at a measured per-plate rate, then ordered by chunk
+    start for building.  The old adaptive fit check made the plate
+    count depend on elapsed wall time, which under overlap would
+    make output timing-dependent.
     """
     boxes = [b for b in boxes
              if not (len(b) > 7 and isinstance(b[7], dict)
                      and b[7].get('synthetic'))]
     session = _lama_session(log=log, allow_download=True)
     if session is None:
-        return {}
+        return None
     try:
         import cv2
         import numpy as np
     except Exception:
-        return {}
+        return None
     # Plates replace Telea for covered frames (composite is ~free), so
     # the plate window is most of the background budget, not slack after
     # a Telea estimate.  The old slack formula gave plate_window=0 on
@@ -6458,8 +6695,22 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
     if deadline is not None:
         plate_window = min(plate_window, max(
             0.0, deadline - time.monotonic() - reserve))
+    if overlap and predicted and budget > predicted * 1.15:
+        # Overlapped plates run beside the frame loop, so the window
+        # is bounded by the loop's duration (plates finishing after
+        # the loop are useless) instead of budget-minus-reserve,
+        # which assumed sequential execution and cut a real 300s job
+        # to ~6 plates.  The budget>predicted guard keeps tight jobs
+        # sequential-windowed: when the loop alone nearly fills the
+        # budget, plate CPU contention would push the tail partial.
+        plate_window = max(plate_window, min(
+            120.0, budget * 0.75, predicted * 1.2))
+        if deadline is not None:
+            plate_window = min(plate_window, max(
+                0.0, deadline - time.monotonic() - predicted * 0.25))
+        plate_window = min(plate_window, max(0.0, budget - 10.0))
     if plate_window < LAMA_SECONDS_PER_PLATE:
-        return {}
+        return None
     chunks = []
     for box in boxes:
         for a, b in _box_intervals(box):
@@ -6468,16 +6719,20 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
                 end = min(b, start + 2.0)  # 3s plates rejected/stale (diff 40.7 t370); 1.5s halved plate coverage in full test
                 chunks.append((end - start, start, end, box))
                 start = end
-    chunks.sort(key=lambda item: -item[0])
+    if not chunks:
+        return None
+    sampled = _stride_sample_chunks(chunks, 72)
     cap = cv2.VideoCapture(str(Path(job_dir) / source_name))
-    plates = {}
     started = time.monotonic()
+    seek_seconds = 0.0
+    candidates = []
     try:
         # Score a bounded candidate set by background complexity.
-        candidates = []
-        for span, a, b, box in chunks[:72]:
+        for span, a, b, box in sampled:
+            seek_started = time.monotonic()
             cap.set(cv2.CAP_PROP_POS_MSEC, (a + b) / 2 * 1000)
             ok, frame = cap.read()
+            seek_seconds += time.monotonic() - seek_started
             if not ok or frame is None:
                 continue
             if frame.shape[1] != size[0] or frame.shape[0] != size[1]:
@@ -6495,39 +6750,109 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
             score = (span ** 0.5) * (0.5 + min(1.5, grad / 60.0) + coverage)  # grad/25 saturated; span alone starved short smudge chunks
             candidates.append((score, a, b, box, frame, (x0, y0, x1, y1),
                                roi, mask))
-        candidates.sort(key=lambda item: -item[0])
-        # Measured 7.5-11.4s/plate on the 4-CPU VM (the 3.5s constant
-        # is a many-core laptop estimate); the adaptive update below
-        # replaces this after the first plate either way.
-        per_plate = (7.0 if (os.cpu_count() or 4) <= 4
-                     else LAMA_SECONDS_PER_PLATE) * 0.65  # batched rate
-        _avail_gb = 16.0
-        try:
-            for _line in open('/proc/meminfo'):
-                if _line.startswith('MemAvailable:'):
-                    _avail_gb = int(_line.split()[1]) / 1e6
-                    break
-        except Exception:
-            try:
-                import psutil
-                _avail_gb = psutil.virtual_memory().available / 1e9
-            except Exception:
-                pass
-        # Batch4 peaked ~1.8GB process total; only when headroom exists
-        # (Luis 8GB with ASR resident may fall back to batch2).
-        batch_size = 4 if _avail_gb >= 2.5 else 2
-        idx = 0
-        while idx < len(candidates):
-            room = plate_window - (time.monotonic() - started)
-            fit = int(room // max(0.1, per_plate))
-            if deadline is not None:
-                fit = min(fit, int((deadline - time.monotonic())
-                                   // max(0.1, per_plate)))
-            if fit <= 0:
+    finally:
+        cap.release()
+    scoring_seconds = time.monotonic() - started
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    # Measured 5.75s/plate batched on the 4-CPU VM (20 plates, 115s,
+    # clean rerun); the old 7.0*0.65=4.55 estimate overshot the count
+    # and let the adaptive check truncate by wall time instead.
+    per_plate = (8.8 if (os.cpu_count() or 4) <= 4
+                 else LAMA_SECONDS_PER_PLATE) * 0.65  # batched rate
+    _avail_gb = 16.0
+    try:
+        for _line in open('/proc/meminfo'):
+            if _line.startswith('MemAvailable:'):
+                _avail_gb = int(_line.split()[1]) / 1e6
                 break
-            group = candidates[idx:idx + min(batch_size, fit)]
-            idx += len(group)
-            plate_started = time.monotonic()
+    except Exception:
+        try:
+            import psutil
+            _avail_gb = psutil.virtual_memory().available / 1e9
+        except Exception:
+            pass
+    # Batch4 peaked ~1.8GB process total; only when headroom exists
+    # (Luis 8GB with ASR resident may fall back to batch2).
+    batch_size = 4 if _avail_gb >= 2.5 else 2
+    if batch_size == 2:
+        per_plate *= 1.15  # less batch amortisation at batch2
+    count = max(1, min(len(candidates),
+                       int(plate_window // max(0.1, per_plate))))
+    # Build earliest-needed first; score order would leave the loop
+    # waiting on an early chunk whose plate sits in the last batch.
+    selected = sorted(candidates[:count], key=lambda item: item[1])
+    plan_items = [(_plate_key(cand[3]), cand[1], cand[2], idx)
+                  for idx, cand in enumerate(selected)]
+    return {'session': session, 'cv2': cv2, 'np': np, 'size': size,
+            'selected': selected, 'plan': plan_items,
+            'plate_window': plate_window, 'per_plate': per_plate,
+            'batch_size': batch_size, 'reserve': reserve,
+            'deadline': deadline, 'budget_end': budget_end,
+            'overlap': overlap, 'started': started,
+            'scoring_seconds': scoring_seconds,
+            'seek_seconds': seek_seconds,
+            'chunk_count': len(chunks), 'sampled_count': len(sampled),
+            'sampled_span': (min(c[1] for c in sampled),
+                             max(c[2] for c in sampled)),
+            'candidate_count': len(candidates)}
+
+
+def _run_lama_plate_batches(plan, store=None):
+    """Build planned plates in chunk-start order.
+
+    With ``store`` the plates publish as each batch lands and the
+    frame loop may already be running; without it this is the old
+    sequential build returning a plain dict.  Either way the same
+    plan, batch grouping and per-plate inputs are used, so plate
+    pixels do not depend on which mode ran -- only on whether a
+    plate was ready before the loop passed its chunk.
+    """
+    cv2, np = plan['cv2'], plan['np']
+    size = plan['size']
+    selected, items = plan['selected'], plan['plan']
+    plates = {}
+    built = 0
+    error = None
+    batches_started = time.monotonic()
+    idx = 0
+    try:
+        while idx < len(selected):
+            group, group_items = [], []
+            while idx < len(selected) \
+                    and len(group) < plan['batch_size']:
+                cand, item = selected[idx], items[idx]
+                idx += 1
+                if store is not None and store.passed(item):
+                    store.fail(item, 'dropped_passed')
+                    continue
+                group.append(cand)
+                group_items.append(item)
+            if not group:
+                continue
+            now = time.monotonic()
+            stop = None
+            if store is not None and store.cancel_event.is_set():
+                stop = 'cancelled'
+            elif plan['budget_end'] is not None \
+                    and now > plan['budget_end']:
+                stop = 'deadline'
+            elif plan['deadline'] is not None and now > plan['deadline']:
+                stop = 'deadline'
+            elif not plan['overlap'] and plan['deadline'] is not None \
+                    and now > plan['deadline'] - plan['reserve']:
+                # Sequential: protect the frame loop's reserve.
+                stop = 'deadline'
+            elif not plan['overlap'] and now - plan['started'] \
+                    > plan['plate_window'] \
+                    + plan['per_plate'] * plan['batch_size']:
+                stop = 'deadline'
+            if stop:
+                if store is not None:
+                    for item in group_items + items[idx:]:
+                        store.fail(item, stop)
+                break
             squares = []
             try:
                 for _score, a, b, box, frame, (x0, y0, x1, y1), roi, mask in group:
@@ -6541,23 +6866,109 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
                     smask[y0 - sy0:y1 - sy0, x0 - sx0:x1 - sx0] = mask
                     squares.append((square, smask, sx0, sy0))
                 cleans = _lama_inpaint_rois(
-                    session, cv2, np, [(sq, sm) for sq, sm, _x, _y in squares])
-            except Exception:
+                    plan['session'], cv2, np,
+                    [(sq, sm) for sq, sm, _x, _y in squares])
+            except Exception as exc:  # noqa: BLE001
+                error = f'{type(exc).__name__}: {exc}'
+                if store is not None:
+                    store.error = error
+                    for item in group_items + items[idx:]:
+                        store.fail(item)
                 break
-            per_plate = max(per_plate, (time.monotonic() - plate_started)
-                            / max(1, len(group)))
-            for cand, clean_sq, (_sq, _sm, sx0, sy0) in zip(group, cleans, squares):
+            for cand, item, clean_sq, (_sq, _sm, sx0, sy0) in zip(
+                    group, group_items, cleans, squares):
                 _score, a, b, box, frame, (x0, y0, x1, y1), roi, mask = cand
                 clean = clean_sq[y0 - sy0:y1 - sy0, x0 - sx0:x1 - sx0]
-                plates.setdefault(_plate_key(box), []).append(
-                    {'a': a, 'b': b, 'rect': (x0, y0, x1, y1),
-                     'clean': clean, 'mask': mask, 'ref': roi.copy()})
+                plate = {'a': a, 'b': b, 'rect': (x0, y0, x1, y1),
+                         'clean': clean, 'mask': mask,
+                         'ref': roi.copy()}
+                if store is not None:
+                    store.publish(item, plate)
+                else:
+                    plates.setdefault(_plate_key(box), []).append(plate)
+            built += len(group)
     finally:
-        cap.release()
+        plan['built'] = built
+        plan['batch_seconds'] = time.monotonic() - batches_started
+        plan['error'] = error
+        if store is not None:
+            store.batch_seconds = plan['batch_seconds']
+            store.finish()
+    return plates if store is None else built
+
+
+def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
+                       deadline=None, predicted=None, budget_end=None):
+    """LaMa clean plates for complex-background chunks, within budget.
+
+    Telea smears exactly where the background is textured (brick,
+    paisley, robe folds); LaMa reconstructs texture but costs seconds
+    per plate, so plates go to the chunks where they matter: intervals
+    split to <=5s (one plate cannot match a 19s merged interval across
+    scenes), scored by duration x background complexity.  The plate
+    window is the budget slack after a conservative inpaint estimate,
+    not a fixed 12s that bought only 1-3 plates per long video.
+    Sequential form; ``_start_lama_plates`` overlaps the same plan
+    with the frame loop.
+    """
+    plan = _plan_lama_plates(job_dir, source_name, boxes, size, budget,
+                             log=log, deadline=deadline,
+                             predicted=predicted, overlap=False,
+                             budget_end=budget_end)
+    if plan is None:
+        return {}
+    plates = _run_lama_plate_batches(plan)
     if log and plates:
-        log(f'LaMa đã tái tạo nền sạch cho {sum(len(v) for v in plates.values())} '
-            f'đoạn chữ gốc ({time.monotonic() - started:.0f} giây, chạy nền).')
+        log(f'LaMa đã tái tạo nền sạch cho {plan["built"]} '
+            f'đoạn chữ gốc (chấm điểm {plan["scoring_seconds"]:.0f} giây '
+            f'trong đó tìm khung {plan["seek_seconds"]:.0f} giây, '
+            f'tái tạo {plan["batch_seconds"]:.0f} giây, chạy nền).')
     return plates
+
+
+def _start_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
+                       deadline=None, predicted=None, budget_end=None):
+    """Plan plates synchronously, build them beside the frame loop.
+
+    Returns a ``_PlateStore`` the loop reads/wait on, or ``{}`` when
+    no plates are planned.  The worker is a daemon and only ever
+    publishes into the store; cancelling stops it before the next
+    batch (an in-flight ONNX batch cannot be interrupted).
+    """
+    plan = _plan_lama_plates(job_dir, source_name, boxes, size, budget,
+                             log=log, deadline=deadline,
+                             predicted=predicted, overlap=True,
+                             budget_end=budget_end)
+    if plan is None:
+        return {}
+    hard_deadline = budget_end if budget_end is not None else (
+        time.monotonic() + plan['plate_window'] + 60.0)
+    store = _PlateStore(plan['plan'], hard_deadline=hard_deadline)
+    store.scoring_seconds = plan['scoring_seconds']
+    store.seek_seconds = plan['seek_seconds']
+    store.plan_info = {key: plan[key] for key in (
+        'plate_window', 'per_plate', 'batch_size', 'chunk_count',
+        'sampled_count', 'sampled_span', 'candidate_count')}
+
+    def _target():
+        try:
+            _run_lama_plate_batches(plan, store=store)
+        except Exception as exc:  # noqa: BLE001
+            store.error = f'{type(exc).__name__}: {exc}'
+            store.finish()
+
+    # The frame loop sets cv2 to 2 threads on its first frame; do it
+    # before the worker starts so the global thread pool is not
+    # resized while the worker is inside cv2 calls.  Scoring above
+    # already ran at the default thread count, as before.
+    try:
+        plan['cv2'].setNumThreads(2)
+    except Exception:
+        pass
+    store.thread = threading.Thread(
+        target=_target, daemon=True, name='vdt-lama-plates')
+    store.thread.start()
+    return store
 
 
 def _roi_rect(box, size):
@@ -6686,9 +7097,13 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             # Refresh window: re-run presence/mask below, carrying the
             # escalated strategy and reuse state into the new segment.
             seg['_refresh'] = True
-            _carry = {k: seg.get(k) for k in
-                      ('strategy', 'last_fixed', 'last_ref', 'last_t',
-                       'full_telea')}
+            # Never carry last_fixed across a mask refresh: it is only
+            # clean inside the OLD mask, and compositing it inside
+            # the NEW mask copied the original glyphs back wherever
+            # the masks differed (275.8s line shipped crisp on every
+            # refresh frame, ~1 frame in 3-13, invisible to the
+            # residual gate which forced fresh inpaint).
+            _carry = {k: seg.get(k) for k in ('strategy', 'full_telea')}
             seg = None
         else:
             _carry = {}
@@ -6765,6 +7180,25 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                 seg = None
         fixed = None
         frag_zone = None
+        _wait_for = getattr(plates, 'wait_for', None)
+        if _wait_for is not None and t is not None:
+            # Overlapped plate worker: wait only for a planned plate
+            # covering this frame, and only while the remaining loop
+            # still fits the budget -- past that, Telea covers this
+            # chunk and the tail keeps its quality.  Cheap-deadline
+            # tail never waits.  A plain dict (sequential build) has
+            # no wait_for and behaves exactly as before.
+            if state.get('cheap_deadline'):
+                plates.note_loop_t(t)
+            else:
+                _budget_end = state.get('plate_budget_end')
+                _wait_deadline = None
+                if _budget_end:
+                    _remain = max(0.0, float(
+                        state.get('plate_dur') or 0) - t)
+                    _wait_deadline = _budget_end - _remain * float(
+                        state.get('plate_loop_rate') or 0) * 1.15
+                _wait_for(_pkey, t, _wait_deadline)
         for plate in plates.get(_pkey, []):
             if t is not None and not (plate['a'] - 0.1 <= t <= plate['b'] + 0.1):
                 continue
@@ -6798,10 +7232,25 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                             if len(_pm_cache) > 64:
                                 _pm_cache.clear()
                             _pm_cache[_pm_key] = cur_mask
-                    use_mask = plate['mask'] if cur_mask is None else cv2.bitwise_or(plate['mask'], cur_mask)
-                    fixed = _alpha_blend_mask(
-                        cv2, np, roi, plate['clean'],
-                        cv2.dilate(use_mask, np.ones((5, 5), np.uint8)))
+                    # The plate is only clean inside its own mask;
+                    # outside it, plate['clean'] is the midpoint
+                    # frame's original pixels.  Compositing through
+                    # the union mask therefore copied midpoint glyphs
+                    # (or feather-blended the current outline) into
+                    # areas the plate never reconstructed -- the
+                    # faint readable ghost on plate frames
+                    # (172.2s/175.9s).  Use the plate only when the
+                    # current line fits inside its mask, composite
+                    # binary inside that mask, else fall to Telea.
+                    if cur_mask is not None:
+                        _cur_n = int((cur_mask > 0).sum())
+                        _covered = int(((cur_mask > 0)
+                                        & (plate['mask'] > 0)).sum())
+                        if _cur_n and _covered < 0.85 * _cur_n:
+                            continue
+                    use_mask = plate['mask']
+                    fixed = _composite_mask(
+                        cv2, np, roi, plate['clean'], use_mask, dilate=5)
                     frag_zone = use_mask
                     quality['lama'] += 1
                     break
@@ -6847,6 +7296,14 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                            'strategy': 'fill'}
                     mask = None  # handled below via seg preset
                     _preset_seg = seg
+                elif _carry.get('strategy') == 'glyph_dil' \
+                        and mask is not None:
+                    seg = {'rect': (x0, y0, x1, y1),
+                           'mask': cv2.dilate(
+                               mask, np.ones((9, 9), np.uint8)),
+                           'strategy': 'glyph_dil', 'glyph_mask': mask}
+                    mask = None
+                    _preset_seg = seg
                 else:
                     _preset_seg = None
                 if mask is not None:
@@ -6879,15 +7336,19 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     # degrade a valid glyph mask into a blur rectangle.
                     seg = {'rect': (x0, y0, x1, y1),
                            'mask': fill if fill is not None else mask,
-                           'strategy': 'fill' if fill is not None else 'glyph'}
+                           'strategy': 'fill' if fill is not None else 'glyph',
+                           'glyph_mask': mask}
                 else:
                     seg = {'rect': (x0, y0, x1, y1), 'mask': mask,
-                           'strategy': 'glyph'}
+                           'strategy': 'glyph', 'glyph_mask': mask}
                 seg['mask_t'] = t if t is not None else 0.0
+                if seg['strategy'] == 'band' and t is not None:
+                    # Blur band is the last resort, not a segment
+                    # strategy to persist: retry the glyph mask in
+                    # ~0.1s instead of blurring for the full 0.5s
+                    # refresh window (190.64s: 13 blurred frames).
+                    seg['mask_t'] = t - 0.4
                 seg['_mask_ref'] = roi[::2, ::2].copy()
-                for _k in ('last_fixed', 'last_ref', 'last_t'):
-                    if _carry.get(_k) is not None:
-                        seg[_k] = _carry[_k]
                 if _carry.get('full_telea'):
                     seg['full_telea'] = True
                 segments[key] = seg
@@ -6903,7 +7364,8 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     continue  # sweep box: glyph inpaint only, no band
                 fixed = _blur_roi(cv2, np, roi, seg['mask'])
                 quality['blurred'] += 1
-            elif (not gate and t is not None and seg.get('last_fixed') is not None
+            elif (t is not None and seg.get('last_fixed') is not None
+                    and seg.get('_last_mask') is seg['mask']
                     and 0 < t - seg.get('last_t', -9) <= (0.21 if state.get('cheap_deadline') else 0.09)
                     and seg['last_fixed'].shape == roi.shape):
                 # Alternate-frame reuse: subtitle glyphs are static and
@@ -6911,6 +7373,12 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                 # Reuse only when the visible background outside the
                 # mask is near-identical; motion/scene change forces a
                 # fresh inpaint.  Halves Telea cost on long videos.
+                # Gate frames reuse too, so the residual gate judges
+                # the frame that actually ships (it previously forced
+                # fresh inpaint and never saw reuse-frame failures);
+                # a failing reuse frame escalates below like any other.
+                # _last_mask identity: last_fixed is clean only inside
+                # the mask it was computed with.
                 outside = seg.get('_reuse_outside')
                 if outside is None or seg.get('_reuse_src') is not seg['mask']:
                     outside = seg['mask'][::2, ::2] == 0
@@ -6925,11 +7393,11 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     quality['telea_fill' if seg['strategy'] == 'fill'
                             else 'telea_glyph'] += 1
                 else:
-                    fixed = (_edge_fill_roi(cv2, np, roi, seg['mask']) if seg['strategy'] == 'edge' else _inpaint_roi_ns(cv2, np, roi, seg['mask']) if seg['strategy'] == 'ns' else _inpaint_roi(cv2, np, roi, seg['mask'], full=bool(seg.get('full_telea'))))
+                    fixed = (_edge_fill_roi(cv2, np, roi, seg['mask']) if seg['strategy'] == 'edge' else _inpaint_roi_ns(cv2, np, roi, seg['mask']) if seg['strategy'] == 'ns' else _inpaint_roi(cv2, np, roi, seg['mask'], full=bool(seg.get('full_telea')) and seg['strategy'] != 'glyph_dil'))
                     quality['telea_fill' if seg['strategy'] == 'fill'
                             else 'telea_glyph'] += 1
             else:
-                fixed = (_edge_fill_roi(cv2, np, roi, seg['mask']) if seg['strategy'] == 'edge' else _inpaint_roi_ns(cv2, np, roi, seg['mask']) if seg['strategy'] == 'ns' else _inpaint_roi(cv2, np, roi, seg['mask'], full=bool(seg.get('full_telea'))))
+                fixed = (_edge_fill_roi(cv2, np, roi, seg['mask']) if seg['strategy'] == 'edge' else _inpaint_roi_ns(cv2, np, roi, seg['mask']) if seg['strategy'] == 'ns' else _inpaint_roi(cv2, np, roi, seg['mask'], full=bool(seg.get('full_telea')) and seg['strategy'] != 'glyph_dil'))
                 quality['telea_fill' if seg['strategy'] == 'fill'
                         else 'telea_glyph'] += 1
             if gate:
@@ -6948,12 +7416,13 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                             _outline_residual(cv2, np, fixed, zone=_gz))
                 attempts = 0
                 while (after > 0.012 and after > 0.25 * max(before, 1e-9)
-                       and attempts < 2):
+                       and attempts < 3):
                     attempts += 1
                     if seg['strategy'] == 'glyph':
                         fill = _text_glyph_mask(cv2, np, roi, fill_boxes=True)
                         if fill is None:
                             break
+                        seg['glyph_mask'] = seg['mask']
                         seg['mask'], seg['strategy'] = fill, 'fill'
                         cand = _inpaint_roi(cv2, np, roi, fill,
                                             full=bool(seg.get('full_telea')))
@@ -6968,18 +7437,36 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                                             full=True)
                         seg['_try_full'] = True
                         quality['telea_fill'] += 1
-                    elif seg['strategy'] == 'fill':
+                    elif seg['strategy'] == 'fill' \
+                            and not seg.get('_wide_tried'):
                         # Wider fill dilation for edge fragments the
                         # fill mask clipped (354s glyph remnant).
                         # Edge-fill residual is ~0 but creates the
                         # two-tone horizontal streak Luis reported;
                         # residual-only gate must not escalate to it.
+                        seg['_wide_tried'] = True
                         wide = cv2.dilate(
                             seg['mask'], np.ones((9, 25), np.uint8))
                         seg['mask'] = wide
                         cand = _inpaint_roi(cv2, np, roi, wide,
                                             full=bool(seg.get('full_telea')))
                         quality['telea_fill'] += 1
+                    elif seg['strategy'] == 'fill' \
+                            and seg.get('glyph_mask') is not None:
+                        # Filled rectangles are too thick for Telea
+                        # radius-2: interiors reconstruct as vertical
+                        # core streaks (257.3s fragments, resid
+                        # 0.019 fill-full vs 0.000 glyph-dilated
+                        # half-res).  A dilated stroke mask is thin
+                        # enough to fill from nearby background.
+                        seg['_prev_mask_strategy'] = (
+                            seg['mask'], seg['strategy'])
+                        seg['mask'] = cv2.dilate(
+                            seg['glyph_mask'], np.ones((9, 9), np.uint8))
+                        seg['strategy'] = 'glyph_dil'
+                        cand = _inpaint_roi(cv2, np, roi, seg['mask'],
+                                            full=False)
+                        quality['telea_glyph'] += 1
                     else:
                         break
                     cand = _fragment_cleanup(cv2, np, cand, _frag_zone(cv2, np, seg))
@@ -6992,10 +7479,14 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                             _cand_nat is not None and _cand_nat[0]
                             and cand_after <= max(after, 0.012) + 0.002):
                         fixed, after = cand, cand_after
+                        seg.pop('_prev_mask_strategy', None)
                         if seg.pop('_try_full', False):
                             seg['full_telea'] = True
                     else:
                         seg.pop('_try_full', None)
+                        _prev = seg.pop('_prev_mask_strategy', None)
+                        if _prev is not None:
+                            seg['mask'], seg['strategy'] = _prev
                 # Naturalness escalation: readable-clean but smudgy
                 # (flat texture / seam) segments -- including sweep-
                 # only lines LaMa plates never cover (t366 class) --
@@ -7040,6 +7531,7 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     and not seg.pop('_reused', False):
                 seg['last_fixed'], seg['last_ref'], seg['last_t'] = \
                     fixed.copy(), roi.copy(), t
+                seg['_last_mask'] = seg['mask']
         if seg is not None and seg.get('mask') is not None:
             frag_zone = _frag_zone(cv2, np, seg)
         # Gate frames already fragment-cleaned `fixed` above; running
@@ -7093,7 +7585,10 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v39-natural-telea-r2'}
+               # v41: stride-sampled candidates + overlapped plates
+               # change which chunks are plated, so a v40 cached
+               # clean must not be reused as if it had them.
+               'version': 'segment-plate-v40-replicate-reuse-mask-v41-stride-overlap'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -7173,13 +7668,29 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
         out_path.unlink(missing_ok=True)
     w, h = _even_at_least(size[0]), _even_at_least(size[1])
     plates = {}
+    plate_store = None
+    # Overlap LaMa batch inference with the frame loop (scoring stays
+    # synchronous, see _plan_lama_plates).  VDT_LAMA_OVERLAP=0 is the
+    # kill switch back to the sequential build with the same plan.
+    _overlap = os.environ.get('VDT_LAMA_OVERLAP', '1') != '0'
     try:
-        plates = {} if force_blur_from_start else _build_lama_plates(
-            job_dir, source_name, boxes, (w, h), budget, log=log,
-            deadline=deadline, predicted=predicted)
+        if not force_blur_from_start:
+            _plate_fn = _start_lama_plates if _overlap \
+                else _build_lama_plates
+            plates = _plate_fn(
+                job_dir, source_name, boxes, (w, h), budget, log=log,
+                deadline=deadline, predicted=predicted,
+                budget_end=entry_started + budget)
+            if isinstance(plates, _PlateStore):
+                plate_store = plates
     except Exception:
         plates = {}
+        plate_store = None
     encoder = choose_video_encoder(o)
+    # NOTE: capping x264 to -threads 2 while plates run was measured
+    # on the 60s slice: no wall gain and every encoded frame changed
+    # (mean abs diff ~2.0 vs -threads 0), so the encoder settings
+    # stay identical in both modes.
     codec = (['-c:v', 'h264_nvenc', '-preset', 'p1', '-rc', 'vbr', '-cq', '23',
               '-b:v', '0', '-pix_fmt', 'nv12'] if encoder == 'h264_nvenc'
              else ['-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency',
@@ -7204,7 +7715,13 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
     _active_index = [(b, _box_intervals(b)) for b in boxes]
     total_frames = max(1, int(dur * fps))
     state = {'lama_plates': {} if force_blur_from_start else plates,
-             'cheap_deadline': force_blur_from_start}
+             'cheap_deadline': force_blur_from_start,
+             # Bounds for waiting on an overlapped plate: never wait
+             # so long that the remaining loop cannot finish inside
+             # the budget (see inpaint_frame_boxes).
+             'plate_budget_end': entry_started + budget,
+             'plate_dur': dur,
+             'plate_loop_rate': predicted / max(1.0, dur)}
     done, inpainted, started = 0, 0, entry_started  # budget counts plates too
     partial_until = None  # set when the deadline stops inpainting
     # Reader/writer threads: single-threaded decode->inpaint->encode
@@ -7293,6 +7810,12 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
                 proc.kill()
             except Exception:
                 pass
+        if plate_store is not None and plate_store.thread is not None:
+            # Failure path: do not leave the worker holding the ONNX
+            # session into the next job.  One in-flight batch cannot
+            # be interrupted, hence the bounded join.
+            plate_store.cancel_event.set()
+            plate_store.thread.join(timeout=30)
         try:
             (job / (out_name + '.tmp.mp4')).unlink(missing_ok=True)
         except Exception:
@@ -7301,6 +7824,11 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
             log(f'Che text tự nhiên gặp lỗi {type(e).__name__}: {e}; không thay bằng dải mờ.')
         return None
     finally:
+        if plate_store is not None:
+            # Loop done (or failed): remaining plates can no longer
+            # composite.  Cancel before the next batch; the success
+            # path joins briefly when logging plate stats.
+            plate_store.cancel_event.set()
         try:
             _out_q.put(None, timeout=10)
         except Exception:
@@ -7371,6 +7899,27 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
             import shutil as _sh; _sh.copy2(out_path, _shared_cache_dir() / out_name)
         except Exception:
             pass
+    if plate_store is not None:
+        if plate_store.thread is not None:
+            plate_store.thread.join(timeout=2)
+        if log:
+            _ps = plate_store.stats
+            _pi = plate_store.plan_info
+            log(f'LaMa song song: {_ps["published"]}/{_ps["planned"]} '
+                f'plate sẵn sàng, {_ps["dropped_passed"]} bỏ vì vòng '
+                f'lặp đã qua, {_ps["timeouts"]} hết hạn chờ (dùng '
+                f'Telea), chờ {_ps["wait_seconds"]:.1f} giây/'
+                f'{_ps["waits"]} lần; chấm điểm '
+                f'{plate_store.scoring_seconds:.1f} giây (tìm khung '
+                f'{plate_store.seek_seconds:.1f}), tái tạo '
+                f'{(plate_store.batch_seconds or 0):.1f} giây, '
+                f'cửa sổ {_pi.get("plate_window", 0):.0f} giây, '
+                f'batch {_pi.get("batch_size")}, ứng viên '
+                f'{_pi.get("sampled_count")}/{_pi.get("chunk_count")} '
+                f'đoạn trải {_pi.get("sampled_span", (0, 0))[0]:.0f}-'
+                f'{_pi.get("sampled_span", (0, 0))[1]:.0f} giây'
+                + (f'; lỗi plate: {plate_store.error}'
+                   if plate_store.error else '') + '.')
     if log:
         log(f'Đã che text tự nhiên bằng tái tạo nền (inpaint {inpainted} lượt vùng chữ, '
             f'LaMa {int(quality.get("lama") or 0)} lượt, kiểm tra chất lượng '
@@ -7395,6 +7944,31 @@ def _inpaint_unit_check():
     assert name.startswith('source-inpaint-') and name.endswith('.mp4')
     assert name != _inpaint_cache_name(
         '/tmp', 'in.mp4', [(0, 90, .2, .82, .5, .05, ((0, 90),))], {})
+    # Stride sampling must reach the second half of the timeline:
+    # span-sorted chunks[:72] never did on the real 383.5s video.
+    _chunks = [(2.0, float(i * 2), float(i * 2 + 2), None)
+               for i in range(200)]
+    _sampled = _stride_sample_chunks(_chunks, 72)
+    assert len(_sampled) == 72 and _sampled[0][1] == 0.0
+    assert _sampled[-1][2] >= 390.0, _sampled[-1]
+    assert _stride_sample_chunks(_chunks[:10], 72) == _chunks[:10]
+    # Plate store: bounded wait times out once, publish unblocks,
+    # snapshots are immutable tuples.
+    _item = (('k',), 0.0, 2.0, 0)
+    _store = _PlateStore([_item],
+                         hard_deadline=time.monotonic() + 5)
+    assert _store.wait_for(('k',), 1.0,
+                           time.monotonic() - 1) is False
+    assert _store.stats['timeouts'] == 1
+    assert _store.wait_for(('k',), 1.0,
+                           time.monotonic() - 1) is False
+    assert _store.stats['timeouts'] == 1  # counted once per chunk
+    _store.publish(_item, {'a': 0.0, 'b': 2.0})
+    assert _store.wait_for(('k',), 1.0) is True
+    assert isinstance(_store.get(('k',)), tuple)
+    assert len(_store.get(('k',))) == 1
+    _store.note_loop_t(10.0)
+    assert _store.passed((('k',), 0.0, 2.0, 1))
     try:
         import cv2
         import numpy as np
@@ -7549,6 +8123,62 @@ def _inpaint_unit_check():
     _prepared = _prepare_ocr_cover_boxes(_tracked)
     assert len(_prepared) == 2
     assert max(b[4] for b in _prepared) <= 0.61
+    # Residual-class guards (2026-12-24 rerun: 157/172/175/257/275s).
+    # 1. Single glyph vs wide dark clothing mass at ROI top: mask
+    # must cover the glyph, not the mass (raw-area ranking bug).
+    _single = np.full((90, 438, 3), 150, np.uint8)
+    cv2.rectangle(_single, (73, 8), (144, 28), (20, 20, 20), -1)
+    cv2.rectangle(_single, (201, 26), (239, 64), (0, 0, 0), 5)
+    cv2.line(_single, (206, 38), (234, 38), (255, 255, 255), 5)
+    cv2.line(_single, (220, 28), (220, 62), (255, 255, 255), 5)
+    cv2.line(_single, (208, 52), (232, 52), (255, 255, 255), 4)
+    _sm = _text_glyph_mask(cv2, np, _single)
+    assert _sm is not None and _sm[26:64, 201:239].mean() > 60, \
+        'single glyph not masked'
+    assert _sm[8:28, 73:144].mean() < 60, 'clothing mass masked'
+    # 2. LaMa letterbox padding must not reflect-tile the subtitle
+    # into the 512x512 input (model reconstructed text from copies).
+    _prep = _lama_prepare(cv2, np, _single, _sm)
+    assert _prep is not None
+    _oy = _prep['oy']
+    if _oy > 2:
+        assert np.array_equal(_prep['image'][0], _prep['image'][_oy]), \
+            'LaMa pad is not replicate'
+    # 3. Reuse must not survive a mask refresh: line moves right and
+    # lengthens; the refresh frame must inpaint the new glyphs, not
+    # composite the previous fixed ROI inside the new mask.
+    def _line_frame(x0, n):
+        _f = np.full((576, 1024, 3), 40, np.uint8)
+        for _i in range(n):
+            _gx = x0 + _i * 52
+            cv2.rectangle(_f, (_gx, 512), (_gx + 40, 552), (0, 0, 0), 5)
+            cv2.line(_f, (_gx + 5, 524), (_gx + 35, 524),
+                     (255, 255, 255), 5)
+            cv2.line(_f, (_gx + 20, 514), (_gx + 20, 550),
+                     (255, 255, 255), 5)
+            cv2.line(_f, (_gx + 8, 540), (_gx + 32, 540),
+                     (255, 255, 255), 4)
+        return _f
+    _box = [(0, 10, .30, .86, .40, .13, ((0, 10),))]
+    _state = {'gate_frame': False}
+    inpaint_frame_boxes(_line_frame(420, 3), _box, (1024, 576), {},
+                        _state, t=1.0)
+    inpaint_frame_boxes(_line_frame(420, 3), _box, (1024, 576), {},
+                        _state, t=1.04)
+    _moved, _used3 = inpaint_frame_boxes(
+        _line_frame(470, 5), _box, (1024, 576), {}, _state, t=1.64)
+    assert _used3 == 1
+    _white = float(np.mean(cv2.cvtColor(
+        _moved[500:565, 460:740], cv2.COLOR_BGR2GRAY) > 222))
+    assert _white < 0.01, f'refresh frame kept glyph cores {_white}'
+    # 4. Fragment cleanup removes a bottom-stroke sliver larger than
+    # the old 80px cap, inside the segment zone.
+    _frag = np.full((90, 272, 3), 30, np.uint8)
+    cv2.rectangle(_frag, (60, 54), (88, 64), (225, 225, 225), -1)
+    _zone = np.zeros((90, 272), np.uint8); _zone[20:70, 40:220] = 255
+    _frag_fixed = _fragment_cleanup(cv2, np, _frag, _zone)
+    assert float(np.mean(cv2.cvtColor(
+        _frag_fixed, cv2.COLOR_BGR2GRAY) > 200)) < 0.002
 
 
 

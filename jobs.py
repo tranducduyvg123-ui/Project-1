@@ -1,5 +1,5 @@
 """Hàng đợi công việc: lưu trạng thái ra file và xử lý lần lượt từng video."""
-import copy, hashlib, json, os, queue, re, shutil, threading, time, uuid
+import contextvars, copy, hashlib, json, os, queue, re, shutil, threading, time, uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -206,6 +206,45 @@ def _stage_budgets(duration_seconds):
             'ocr_background': dur * 0.9, 'total': dur * 1.5}
 
 
+def _detect_budget_seconds(ocr_budget, duration_seconds, source_size=None,
+                           fps=30.0):
+    """Seconds of the OCR background window detection may consume.
+
+    The old fixed 0.72 split left only 28% for inpaint when detection
+    ran long (67s of a 240s window at 300s), guaranteeing a cheap-tail
+    cover. Reserve the predicted inpaint cost (x1.35, same margin the
+    plate window uses) first and cap detection at what remains, so a
+    slow detect cannot silently eat cover quality. Normal detection
+    (~77s at 300s) is far below the cap, so the normal case is
+    unchanged. The floor keeps detection meaningful when the predicted
+    inpaint alone exceeds the window (inpaint then runs partial to
+    its deadline instead of detection being starved to nothing).
+    """
+    budget = max(0.0, float(ocr_budget or 0))
+    if budget <= 0:
+        return 0.0
+    old_cap = max(30.0, budget * 0.72)
+    dur = max(0.0, float(duration_seconds or 0))
+    size = source_size if (source_size and len(source_size) == 2
+                           and source_size[0] and source_size[1]) else (1280, 720)
+    predicted = 0.0
+    estimator = getattr(P, '_inpaint_predicted_seconds', None)
+    if estimator is not None and dur > 0:
+        try:
+            # One typical full-duration subtitle line; real boxes are
+            # unknown until detection finishes, which is exactly the
+            # point of reserving before it starts.
+            typical = [(0.0, dur, 0.2, 0.82, 0.6, 0.05, ((0.0, dur),))]
+            predicted = float(estimator(dur, fps or 30.0, size, typical) or 0)
+        except Exception:
+            predicted = 0.0
+    if predicted <= 0:
+        return min(budget, old_cap)
+    reserve = predicted * 1.35
+    floor = min(old_cap, max(30.0, budget * 0.40))
+    return min(budget, old_cap, max(floor, budget - reserve))
+
+
 def _source_fingerprint(path):
     """Full streaming content fingerprint for cross-job cache reuse.
 
@@ -239,17 +278,40 @@ def _cache_save(path, key, value):
         pass
 
 
+# Export context for the running job: (output_dir_snapshot, job_id).
+# export_copy keeps its historical 3-argument call shape, so the batch
+# snapshot output dir (not live Settings) and the deterministic staging
+# name travel through this contextvar instead of extra parameters.
+_EXPORT_CONTEXT = contextvars.ContextVar('vdt_export_context', default=None)
+
+
+def _final_base_name(title):
+    return re.sub(r'\s+', ' ', re.sub(r'[\\/:*?"<>|\r\n\t]+', ' ', title)).strip(' .')[:80] or 'video'
+
+
 def export_copy(src, title, lang):
-    """Chép video thành phẩm ra thư mục của người dùng với tên dễ đọc."""
-    out_dir = settings.output_dir()
+    """Stage a finished render in the output dir under a hidden name.
+
+    The final-named file must not exist before the whole job completes:
+    previously each language was exported under its finished name
+    inside the loop, so a cancel after the copy (or a later language
+    failing) left a finished-looking MP4 for a cancelled/error job,
+    and retry exported the same language again as ``(2)``. Now the
+    copy lands as ``.vdt-staging-<job>-<lang>.mp4`` (deterministic per
+    job+language, so a retry replaces its own staging file instead of
+    accumulating duplicates) and publish_export() renames it to the
+    readable final name only inside the atomic done transition.
+    """
+    ctx = _EXPORT_CONTEXT.get() or {}
+    out_dir = Path(ctx['output_dir']) if ctx.get('output_dir') \
+        else settings.output_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
-    base = re.sub(r'\s+', ' ', re.sub(r'[\\/:*?"<>|\r\n\t]+', ' ', title)).strip(' .')[:80] or 'video'
-    dst, n = out_dir / f'{base} - {lang}.mp4', 2
-    while dst.exists():
-        dst = out_dir / f'{base} - {lang} ({n}).mp4'
-        n += 1
-    # Atomic final copy: a full disk / crash mid-copy must never leave a
-    # truncated MP4 with the finished name. Copy beside the destination,
+    job_id = re.sub(r'[^A-Za-z0-9_-]', '', str(ctx.get('job_id') or '')) \
+        or uuid.uuid4().hex[:10]
+    safe_lang = re.sub(r'[^A-Za-z0-9_-]', '', str(lang)) or 'out'
+    dst = out_dir / f'.vdt-staging-{job_id}-{safe_lang}.mp4'
+    # Atomic staged copy: a full disk / crash mid-copy must never leave
+    # a truncated MP4 looking finished. Copy beside the destination,
     # verify the byte count, then rename; clean the partial on failure.
     tmp = out_dir / f'.{dst.name}.{uuid.uuid4().hex[:8]}.part'
     try:
@@ -261,6 +323,100 @@ def export_copy(src, title, lang):
         tmp.unlink(missing_ok=True)
         raise
     return dst
+
+
+def publish_export(staged, title, lang):
+    """Rename a staged export to its final readable name, never clobbering.
+
+    Same directory as the staged file (the snapshot output dir), so the
+    rename is atomic; os.link claims the final name without overwriting
+    a file that appeared after the existence check.
+    """
+    staged = Path(staged)
+    out_dir = staged.parent
+    base = _final_base_name(title)
+    n = 1
+    while True:
+        name = f'{base} - {lang}.mp4' if n == 1 else f'{base} - {lang} ({n}).mp4'
+        dst = out_dir / name
+        try:
+            os.link(staged, dst)
+            break
+        except FileExistsError:
+            n += 1
+            continue
+        except OSError:
+            # Filesystem without hard links: fall back to check+rename.
+            if dst.exists():
+                n += 1
+                continue
+            staged.replace(dst)
+            return dst
+    try:
+        staged.unlink()
+    except OSError:
+        pass  # final file is published; hidden staging residue is inert
+    return dst
+
+
+def _publish_and_complete(jid, staged_outputs, checkpoint):
+    """Atomically publish staged exports and transition running -> done.
+
+    Publishing happens under the store lock together with the
+    cancel/pause check, so a cancel either lands first (nothing is
+    published, checkpoint raises) or is rejected after done; there is
+    no window with a final-named file for a non-done job, and no
+    done job whose files were never published. The wait loop only
+    iterates while the job is still running and paused/cancel-pending,
+    sleeping between checks: the old ``while not try_complete:
+    checkpoint()`` spun unbounded (holding the process lock) when the
+    status had changed under the job, because checkpoint only raises
+    on cancel and blocks on pause.
+    """
+    while True:
+        with store.lock:
+            j = store.jobs.get(jid)
+            status = (j or {}).get('status')
+            if j and status == 'running' \
+                    and not j.get('cancel_requested') \
+                    and not j.get('paused'):
+                published = []
+                try:
+                    outputs = []
+                    for entry in staged_outputs:
+                        final = publish_export(entry['staged'],
+                                               entry['title'],
+                                               entry['lang'])
+                        published.append(final)
+                        outputs.append({'lang': entry['lang'],
+                                        'name': entry['name'],
+                                        'size': final.stat().st_size,
+                                        'path': str(final)})
+                except Exception:
+                    # Roll back any final names claimed in this attempt;
+                    # the job stays running and the caller's error path
+                    # marks it error and cleans the staging files.
+                    for final in published:
+                        try:
+                            final.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    raise
+                j.update(status='done', step=None, progress=100,
+                         stage_progress=100, detail=None, eta_seconds=0,
+                         finished_at=time.time(), paused=False,
+                         outputs=outputs)
+                store._save()
+                return outputs
+        if status != 'running':
+            checkpoint()  # raises when a cancel is pending
+            raise RuntimeError(
+                f'Trạng thái job đã thay đổi ({status or "không còn tồn tại"}) '
+                'trước khi hoàn thành; không xuất file cuối.')
+        # Running but paused (checkpoint blocks) or cancel-pending
+        # (checkpoint raises); sleep so a flag race can never spin.
+        checkpoint()
+        time.sleep(0.25)
 
 
 def process(jid):
@@ -287,6 +443,12 @@ def process(jid):
         _option_error = 'Hãy bật lồng tiếng hoặc phụ đề.'
     elif o.get('cover_mode') not in ('none', 'blur', 'ocr_bbox'):
         _option_error = f"Chế độ che text gốc không hợp lệ: {o.get('cover_mode')!r}; không xuất video chưa che."
+    elif o.get('aspect_ratio') not in ('original', '9:16', '16:9', '1:1', '4:5'):
+        # normalize_render_options maps an unknown ratio to 'original';
+        # a requested aspect must fail closed, never silently downgrade.
+        _option_error = f"Tỉ lệ khung hình không hợp lệ: {o.get('aspect_ratio')!r}; không xuất video sai tỉ lệ đã chọn."
+    elif o.get('aspect_mode') not in ('fit', 'fill', 'blur_pad'):
+        _option_error = f"Chế độ vừa khung không hợp lệ: {o.get('aspect_mode')!r}; không xuất video sai cách vừa khung đã chọn."
     elif o.get('music_enabled') and float(o.get('music_volume', 0.15) or 0) <= 0:
         _option_error = 'Đã bật nhạc nền nhưng âm lượng nhạc bằng 0; tăng âm lượng hoặc tắt nhạc nền.'
     elif o.get('cover_mode') == 'blur' and float(o.get('cover_opacity', 1) or 0) <= 0:
@@ -314,12 +476,28 @@ def process(jid):
         if mm:_meta(voice=mm.group(1))
         _orig_log(m)
     _Cancelled = P.CancelledError
+    # Batch env snapshot, filled in when the job starts applying it.
+    # checkpoint() re-asserts it so no mid-job Settings save (or any
+    # other env writer) can leak a different provider/model/ASR/cookie
+    # into stages that read os.environ live; settings.hold_env()
+    # additionally defers apply_env itself, which also protects the
+    # API keys the snapshot deliberately does not persist.
+    _snapshot_env = {}
+    def _reassert_snapshot_env():
+        for _k, _v in _snapshot_env.items():
+            if _v:
+                if os.environ.get(_k) != _v:
+                    os.environ[_k] = _v
+            elif _k in os.environ:
+                os.environ.pop(_k, None)
     def checkpoint():
+        _reassert_snapshot_env()
         while True:
             j=store.get(jid) or {}
             if j.get('cancel_requested'): raise _Cancelled('Đã hủy theo yêu cầu.')
             if not j.get('paused'): return
             store.update(jid,eta_seconds=None); time.sleep(0.5)
+            _reassert_snapshot_env()
     langs = o['langs']
     steps = ['download','transcribe','translate','dub','render']
     per_lang = ['translate'] + (['dub'] if o['dub'] else []) + ['render']
@@ -394,14 +572,35 @@ def process(jid):
         return lambda frac,current=None,total_count=None,label=None: (cur.__setitem__(0,name),cur.__setitem__(1,lang),report(frac,current,total_count,label))[2]
     ocr_pool=None; ocr_future=None; ocr_started=None; ocr_deadline=None
     ocr_result=None  # (segs, cleaned) hoisted: every language reuses it
+    staged_outputs=[]  # rendered languages awaiting atomic publish
+    def _cleanup_staged():
+        # Cancel/error must leave no final-named artifact; staged files
+        # are hidden, but remove them so retries/output dirs stay clean.
+        for _entry in staged_outputs:
+            try:
+                Path(_entry['staged']).unlink(missing_ok=True)
+            except Exception:
+                pass
+        staged_outputs.clear()
     _env_restore=[None]
+    _export_ctx_token=[None]
+    _env_held=[False]
     def _restore_env():
         before=_env_restore[0]
-        if before:
+        if before is not None:
             for _k,_v in before.items():
                 if _v is None: os.environ.pop(_k,None)
                 else: os.environ[_k]=_v
             _env_restore[0]=None
+        _snapshot_env.clear()
+        if _export_ctx_token[0] is not None:
+            _EXPORT_CONTEXT.reset(_export_ctx_token[0])
+            _export_ctx_token[0]=None
+        if _env_held[0]:
+            _env_held[0]=False
+            # Applies any Settings saved mid-job, now that this job's
+            # snapshot no longer needs protection.
+            settings.release_env()
     _watchdog_stop = threading.Event()
     def _watchdog():
         warned_at = 0.0
@@ -415,6 +614,24 @@ def process(jid):
     threading.Thread(target=_watchdog, daemon=True, name='vdt-watchdog').start()
     store.update(jid, status='running', error=None, steps=steps, step=None, progress=0, stage_progress=0, detail=None, eta_seconds=None, started_at=started, finished_at=None, outputs=[], meta={'aspect':f"{o.get('aspect_ratio','original')} · {o.get('aspect_mode','fit')}",'export_speed':o.get('export_speed','balanced'),'voice':('Đang chờ giọng thực tế' if o['dub'] else 'Không lồng tiếng'),'langs':langs})
     try:
+        # Batch snapshot wins over live settings for the WHOLE job,
+        # applied before download (cookie source) and the OCR thread,
+        # and held against mid-job Settings saves: save() persists but
+        # defers apply_env until this job ends, and checkpoint()
+        # re-asserts the snapshot values. An empty snapshot value means
+        # unset at batch creation, so a Settings change must not leak
+        # in through the empty slot. Prior env is restored at job end.
+        settings.hold_env(); _env_held[0]=True
+        _snapshot_env.update(o.get('env_snapshot') or {})
+        _env_restore[0] = {k: os.environ.get(k) for k in _snapshot_env}
+        _reassert_snapshot_env()
+        # Output dir is part of the batch snapshot too (main.check);
+        # older/direct jobs fall back to the dir at job start, never
+        # the live Settings value at export time.
+        _export_ctx_token[0] = _EXPORT_CONTEXT.set({
+            'output_dir': str(o.get('output_dir_snapshot')
+                              or settings.output_dir()),
+            'job_id': jid})
         checkpoint()
         if job['url']:
             step('download')
@@ -430,6 +647,30 @@ def process(jid):
         else:
             step('download'); name = job['file']; log('File local đã sẵn sàng, bỏ qua tải.'); finish('download')
         source = d / name
+        # Aspect fail-closed, before any ASR/translate/TTS spend: a
+        # requested ratio whose source size cannot be probed used to
+        # render silently at the original aspect (aspect_filter
+        # returns (None, None) on probe failure) and complete.
+        _expected_size = None
+        if o.get('aspect_ratio') not in (None, 'original'):
+            _source_size = None
+            try:
+                _source_size = P._video_size(source)
+            except Exception:
+                _source_size = None
+            if not _source_size or not _source_size[0] or not _source_size[1]:
+                raise P.QualityGateError(
+                    f"Đã chọn tỉ lệ {o.get('aspect_ratio')} nhưng không đọc được "
+                    'kích thước video gốc; không xuất video sai tỉ lệ đã chọn. '
+                    'Hãy thử file video khác.')
+            _expected_size = P.aspect_output_size(_source_size, o)
+            if not _expected_size:
+                raise P.QualityGateError(
+                    f"Đã chọn tỉ lệ {o.get('aspect_ratio')} nhưng không tính được "
+                    'kích thước đầu ra; không xuất video sai tỉ lệ đã chọn.')
+            log(f"Tỉ lệ đầu ra {o.get('aspect_ratio')} ({o.get('aspect_mode')}): "
+                f"{_source_size[0]}x{_source_size[1]} -> "
+                f"{_expected_size[0]}x{_expected_size[1]}.")
         if o.get('music_enabled'):
             mid = str(o.get('music_id') or '')
             found = [x for x in (DATA / 'music').glob(mid + '.*')
@@ -450,19 +691,7 @@ def process(jid):
         if video_duration:
             log(f"Mục tiêu tốc độ: video {_format_seconds(video_duration)}, tổng tối đa {_format_seconds(budgets['total'])}; ngân sách nhận lời {_format_seconds(budgets['transcribe'])}, dịch {_format_seconds(budgets['translate'])}, lồng tiếng {_format_seconds(budgets['dub'])}, xuất {_format_seconds(budgets['render'])} (OCR nền {_format_seconds(budgets['ocr_background'])} chạy song song).")
             _meta(video_duration=round(video_duration,1),budgets=dict(budgets))
-        # Batch snapshot wins over live settings for this job, applied
-        # BEFORE the OCR background thread starts (it previously read
-        # live env) and applied exactly: an empty snapshot value means
-        # unset at batch creation, so a Settings change mid-batch must
-        # not leak in through the empty slot. Prior env is restored
-        # when the job ends.
-        _env_before = {k: os.environ.get(k) for k in (o.get('env_snapshot') or {})}
-        _env_restore[0] = _env_before
-        for _k, _v in (o.get('env_snapshot') or {}).items():
-            if _v:
-                os.environ[_k] = _v
-            else:
-                os.environ.pop(_k, None)
+        # Env snapshot was applied and held at job start (above).
         log(f"Che text gốc: chế độ {o.get('cover_mode') or 'none'}.")
         if o.get('cover_mode') == 'ocr_bbox':
             P.prewarm_lama(log=lambda m: store.log(jid, '[che text nền] ' + str(m)))
@@ -471,16 +700,34 @@ def process(jid):
             ocr_started = time.monotonic()
             ocr_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='vdt-ocr')
             ocr_deadline = ocr_started + budgets.get('ocr_background', 90)
+            # Budget split: reserve predicted inpaint first (see
+            # _detect_budget_seconds); the old fixed 0.72 detection cap
+            # left only 28% for inpaint when detection ran long.
+            _ocr_size = None; _ocr_fps = 30.0
+            try:
+                _meta_probe = P.probe_video_metadata(source)
+                if _meta_probe.get('width') and _meta_probe.get('height'):
+                    _ocr_size = (_meta_probe['width'], _meta_probe['height'])
+                if _meta_probe.get('fps'):
+                    _ocr_fps = float(_meta_probe['fps'])
+            except Exception:
+                pass
+            if _ocr_size is None:
+                try:
+                    _ocr_size = P._video_size(source)
+                except Exception:
+                    _ocr_size = None
+            _detect_seconds = _detect_budget_seconds(
+                budgets.get('ocr_background', 90), video_duration,
+                _ocr_size, _ocr_fps)
+            log(f"Ngân sách nền OCR {_format_seconds(budgets.get('ocr_background', 90))}: "
+                f"dò chữ tối đa {_format_seconds(_detect_seconds)}, "
+                f"dự trữ che text {_format_seconds(max(0.0, budgets.get('ocr_background', 90) - _detect_seconds))}.")
             def _ocr_then_inpaint():
                 # Chain inpainting right after OCR in the background so the
                 # render stage does not wait for either: both overlap
                 # ASR/translation/TTS (GPU/network bound).
-                # Reserve the second half of the background window for
-                # inpaint. Detection previously could consume the whole
-                # deadline, after which inpaint was skipped and render
-                # exported uncovered even though OCR had found text.
-                detect_deadline = ocr_started + max(
-                    30.0, budgets.get('ocr_background', 90) * 0.72)
+                detect_deadline = ocr_started + _detect_seconds
                 segs = P.ocr_segments_cached(
                     d, name, dict(o),
                     lambda m: store.log(jid, '[ocr nền] ' + str(m)),
@@ -554,7 +801,6 @@ def process(jid):
                 'không xuất video thiếu giọng/phụ đề. Tắt hai chức năng này '
                 'nếu video thật sự không có lời.')
 
-        outputs = []
         for lang in langs:
             checkpoint(); step('translate',lang)
             if lang == src_lang:
@@ -850,6 +1096,15 @@ def process(jid):
                 d / tmp_out, expected_duration=video_duration,
                 require_audio=bool(o['dub'] or o.get('music_enabled')),
                 segs=tr if o['dub'] else None)
+            if _expected_size is not None and (
+                    (_out_report.get('width'), _out_report.get('height'))
+                    != tuple(_expected_size)):
+                # Requested aspect was not applied (probe/filter
+                # downgrade): fail instead of completing wrong geometry.
+                raise P.QualityGateError(
+                    f"Video xuất {_out_report.get('width')}x{_out_report.get('height')} "
+                    f"không đúng tỉ lệ {o.get('aspect_ratio')} đã chọn "
+                    f"({_expected_size[0]}x{_expected_size[1]}); không hoàn thành.")
             log(f"Kiểm tra video xuất đạt: {_out_report['width']}x{_out_report['height']}, "
                 f"{_out_report['duration']:.1f}s, codec {_out_report['vcodec']}"
                 + (f"/{_out_report['acodec']}, âm lượng mean {_out_report.get('mean_volume_db')} dB/max {_out_report.get('max_volume_db')} dB."
@@ -858,12 +1113,16 @@ def process(jid):
             finish('render',lang)
             checkpoint()  # cancel during validate/copy must not end done
             title = store.get(jid)['title']
-            final = export_copy(d / out, title, lang)
+            # Stage only: the final-named file is published for every
+            # language together inside the atomic done transition, so
+            # cancel/error after this copy leaves no finished-looking
+            # artifact and retry cannot duplicate this language.
+            staged = export_copy(d / out, title, lang)
+            staged_outputs.append({'lang': lang, 'name': out,
+                                   'title': title, 'staged': staged})
             checkpoint()
             # Keep dub wav until job done: it is the resume checkpoint.
-            outputs.append({'lang': lang, 'name': out, 'size': final.stat().st_size, 'path': str(final)}); _meta(output=str(final),output_name=final.name)
-            store.update(jid, outputs=list(outputs))
-            log(f'Đã lưu: {final}')
+            log(f'Đã xuất xong bản {lang}; sẽ lưu file cuối khi toàn bộ job hoàn thành.')
         total_elapsed = time.monotonic() - process_started
         timings['total'] = round(total_elapsed, 2); _meta(timings=dict(timings))
         breakdown = ', '.join(f"{k} {_format_seconds(v)}" for k, v in timings.items() if k != 'total')
@@ -872,25 +1131,37 @@ def process(jid):
             verdict=(' Đạt mục tiêu tối đa 5 phút.' if total_elapsed<=budgets['total']
                      else f" Vượt mục tiêu {_format_seconds(total_elapsed-budgets['total'])}.")
         log(f'Tổng thời gian xử lý: {_format_seconds(total_elapsed)}' + (f' ({breakdown}).' if breakdown else '.') + verdict)
-        # Atomic done transition: a cancel/pause landing after the
-        # last checkpoint must not be overwritten by status='done'.
-        while not store.try_complete(jid):
-            checkpoint()  # raises on cancel, blocks while paused
+        if len(staged_outputs) != len(langs):
+            raise P.QualityGateError(
+                f'Chỉ xuất được {len(staged_outputs)}/{len(langs)} ngôn ngữ; '
+                'không hoàn thành job thiếu video đầu ra.')
+        # Atomic publish + done transition under the store lock: a
+        # cancel/pause landing after the last checkpoint either blocks
+        # publication or is rejected after done, and the wait loop
+        # cannot busy-spin if the status changed under the job.
+        outputs = _publish_and_complete(jid, staged_outputs, checkpoint)
+        staged_outputs.clear()  # published; nothing left to clean up
+        for _out in outputs:
+            _meta(output=_out['path'], output_name=Path(_out['path']).name)
+            log(f"Đã lưu: {_out['path']}")
         _watchdog_stop.set(); _save_ckpt(status='done')
         _restore_env()
         log('Hoàn thành.')
     except _Cancelled as e:
+        _cleanup_staged()
         _restore_env()
         _watchdog_stop.set(); _save_ckpt(status='cancelled')
         if ocr_pool is not None: ocr_pool.shutdown(wait=False)
         store.update(jid, status='cancelled', step=None, eta_seconds=None, finished_at=time.time(), paused=False, error=None); log(str(e))
     except Exception as e:
         if (store.get(jid) or {}).get('cancel_requested'):
+            _cleanup_staged()
             _restore_env()
             _watchdog_stop.set(); _save_ckpt(status='cancelled')
             if ocr_pool is not None: ocr_pool.shutdown(wait=False)
             store.update(jid, status='cancelled', step=None, eta_seconds=None, finished_at=time.time(), paused=False, error=None); log('Đã hủy theo yêu cầu.')
             return
+        _cleanup_staged()
         _restore_env()
         _watchdog_stop.set(); _save_ckpt(status='error')
         if ocr_pool is not None: ocr_pool.shutdown(wait=False)

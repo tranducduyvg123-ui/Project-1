@@ -393,3 +393,51 @@ Budget math fixed: a 300s video previously allowed ocr_background
 330s inside a 300s total while render waits for it; now capped at
 240s (0.8x duration). Laptop (8c/16t, NVENC, GPU ASR) expected
 materially faster but unmeasured -- still NOT final.
+
+## 13. Clean rerun + residual/speed/adversarial follow-up (2026-12-24, not final)
+
+Contention-free rerun of 6170134 on Luis's 383.5s original (cached
+boxes, fresh job/cache): inpaint wall 284.1s complete (was 421.7s
+partial under contention), 20 LaMa plates/115s, LaMa 471 composites,
+residual gate 231/265 (87.2%), absent-checked 157, naturalness
+255/263 (97.0%). Independent RapidOCR 103 points: original 52 frames
+>=2 CJK, clean 4 [172.2, 175.9, 190.7, 275.8]; single-char/fragment
+residual at 157.4/257.3; 131.5 is in-scene carton print. CI 19/19.
+
+Root causes fixed: reuse-after-refresh composited the previous
+frame's glyphs back inside the new mask (~1 crisp-text frame per
+refresh, invisible to the gate); LaMa BORDER_REFLECT letterboxing
+tiled the subtitle 5x and reconstructed it from reflections
+(-> BORDER_REPLICATE + binary composite, plate only when current
+mask >=85% inside plate mask); 1-char line lost mask ranking to a
+clothing mass; cluster band/fill pad cut bottom strokes; fragment
+cleanup caps kept slivers; band strategy persisted blur. Targeted
+real-frame windows: all hit CJK cleared except faint 175.9 plate
+ghost and non-CJK texture reads; naturalness held.
+
+Speed: LaMa candidates were span-sorted so the 72-candidate pool
+covered only 0-187.6s (second half never plated) -> stride-sample
+across the full timeline (0-378.4s, same cost). Plates now overlap
+the frame loop (fixed plan, worker thread, bounded wait, Telea on
+timeout, VDT_LAMA_OVERLAP=0 kill switch); 60s slice overlap vs
+sequential same plan 64.2s vs 74.1s, identical decoded frames
+0-48s, complete vs partial. Full v41 rerun: wall 284.2s (same as
+sequential baseline on this 1.5-CPU-quota VM; plate inference
+202.6s under contention), 20/20 plates, LaMa 583 composites,
+residual 231/259 (89.2%), natural 249/257 (96.9%); independent
+RapidOCR 103 points clean 0 frames >=2 CJK (baseline 4), remaining
+>=1 CJK are in-scene print/texture. VM speed at
+300s still unproven; laptop/NVENC unmeasured.
+
+Adversarial P0s fixed in jobs/settings/main: try_complete busy-loop,
+final artifact published before completion (now staged + atomic
+publish under lock with rollback, no retry duplicates), settings
+snapshot leak via save()->apply_env() (hold/defer while job runs),
+aspect silently dropped (fail closed + exact geometry assert),
+detect/inpaint budget split (detect cap reserves predicted inpaint;
+300s: 136.8s detect / 103.2s reserve). Still open: burned-subtitle
+pixel proof false-pass on uncovered text, voice mixing inside one
+line, codec-copy allowlist, translation-gate gaps, admission probe,
+175.9-class ghost, and all Acer Nitro evidence. Cache version
+segment-plate-v40-replicate-reuse-mask-v41-stride-overlap.
+Regression 19/19 + ci_check OK. Do not send a non-final build.

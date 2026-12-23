@@ -94,6 +94,13 @@ def check(o: Options):
     o.langs = list(dict.fromkeys(o.langs or []))
     if not o.langs or any(l not in P.VOICES for l in o.langs):
         raise HTTPException(400, 'Hãy chọn ít nhất một ngôn ngữ hợp lệ.')
+    # Fail closed on aspect even if Options was built bypassing the
+    # Literal validation: normalize_render_options would otherwise map
+    # an unknown ratio/mode to original/blur_pad and complete silently.
+    if o.aspect_ratio not in ('original', '9:16', '16:9', '1:1', '4:5'):
+        raise HTTPException(400, f'Tỉ lệ khung hình không hợp lệ: {o.aspect_ratio!r}.')
+    if o.aspect_mode not in ('fit', 'fill', 'blur_pad'):
+        raise HTTPException(400, f'Chế độ vừa khung không hợp lệ: {o.aspect_mode!r}.')
     if o.music_enabled and not o.music_id:
         raise HTTPException(400, 'Đã bật nhạc nền nhưng chưa chọn file nhạc.')
     if o.music_enabled and o.music_volume <= 0:
@@ -106,10 +113,18 @@ def check(o: Options):
         raise HTTPException(400, 'Không tìm thấy ffmpeg. Hãy cài lại ứng dụng.')
     _env = {'anthropic': 'ANTHROPIC_API_KEY', 'gemini': 'GEMINI_API_KEY', 'openai': 'OPENAI_API_KEY',
             'deepseek': 'DEEPSEEK_API_KEY', 'openrouter': 'OPENROUTER_API_KEY', 'custom': 'CUSTOM_API_KEY'}
-    _prov = settings.get()['provider']
-    if not os.environ.get(_env.get(_prov, 'ANTHROPIC_API_KEY')):
+    _key_field = {'anthropic': 'api_key', 'gemini': 'gemini_api_key',
+                  'openai': 'openai_api_key', 'deepseek': 'deepseek_api_key',
+                  'openrouter': 'openrouter_api_key', 'custom': 'custom_api_key'}
+    _cfg = settings.get()
+    _prov = _cfg['provider']
+    # Saved settings are the source of truth, not os.environ: while a
+    # job runs, apply_env is deferred, so env still holds the running
+    # job's snapshot and must not misjudge a newly submitted batch.
+    if not (_cfg.get(_key_field.get(_prov, 'api_key'))
+            or os.environ.get(_env.get(_prov, 'ANTHROPIC_API_KEY'))):
         raise HTTPException(400, f'Chưa nhập khóa API {_prov} nên chưa dịch được. Mở Cài đặt để nhập khóa.')
-    if _prov == 'custom' and not settings.get()['custom_base_url']:
+    if _prov == 'custom' and not _cfg['custom_base_url']:
         raise HTTPException(400, 'Chưa nhập Base URL cho nhà cung cấp Custom trong Cài đặt.')
     data = o.model_dump()
     # One immutable settings snapshot for the whole batch: resolve the exact
@@ -119,12 +134,32 @@ def check(o: Options):
     data['locked_voices'] = {
         lang: P._voice_candidates(lang, data['gender'], profile=data['voice_profile'])[0]
         for lang in data['langs']}
-    # Snapshot provider/model/ASR env: changing Settings mid-batch must not
-    # change later videos in the same batch. Keys themselves stay in env.
-    data['env_snapshot'] = {k: os.environ.get(k, '') for k in (
-        'TRANSLATE_PROVIDER', 'CLAUDE_MODEL', 'GEMINI_MODEL', 'OPENAI_MODEL',
-        'DEEPSEEK_MODEL', 'OPENROUTER_MODEL', 'CUSTOM_MODEL', 'CUSTOM_BASE_URL',
-        'WHISPER_MODEL')}
+    # Snapshot provider/model/ASR/cookie env from saved settings (not
+    # os.environ, which a running job may be holding at its own
+    # snapshot): changing Settings mid-batch must not change later
+    # videos in the same batch, and a batch submitted mid-job must
+    # still get the settings the user just saved. Keys themselves are
+    # never persisted into jobs.json; the running job's env hold keeps
+    # a mid-job key change from leaking into it, and the deferred
+    # apply lands before the next job starts.
+    data['env_snapshot'] = {
+        'TRANSLATE_PROVIDER': _cfg['provider'],
+        'CLAUDE_MODEL': _cfg['claude_model'],
+        'GEMINI_MODEL': _cfg['gemini_model'],
+        'OPENAI_MODEL': _cfg['openai_model'],
+        'DEEPSEEK_MODEL': _cfg['deepseek_model'],
+        'OPENROUTER_MODEL': _cfg['openrouter_model'],
+        'CUSTOM_MODEL': _cfg['custom_model'],
+        'CUSTOM_BASE_URL': _cfg['custom_base_url'],
+        'WHISPER_MODEL': _cfg['whisper_model'],
+        'VDT_COOKIE_SOURCE': _cfg.get('cookie_source', 'none'),
+        'VDT_COOKIE_PROFILE': _cfg.get('cookie_profile', 'Default'),
+        'VDT_COOKIE_FILE': str(paths.DATA_DIR / 'cookies.txt'),
+        'GTTS_FALLBACK': os.environ.get('GTTS_FALLBACK', ''),
+    }
+    # Output dir is part of the batch snapshot: export must not read
+    # the live Settings value at copy time.
+    data['output_dir_snapshot'] = str(settings.output_dir())
     # Resolve profile tuning once so API-only callers get the preset too.
     _t = P.voice_tuning(data['voice_profile'], data.get('voice_rate'),
                         data.get('voice_pitch'), data.get('voice_volume'))

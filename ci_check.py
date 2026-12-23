@@ -148,7 +148,7 @@ def _cover95_guards():
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
         assert '_inpaint_roi_ns' in pipe and 'INPAINT_NS' in pipe
-        assert 'segment-plate-v39-natural-telea-r2' in pipe and "('detailed', 'ocr_bbox'" not in pipe
+        assert 'segment-plate-v40-replicate-reuse-mask-v41-stride-overlap' in pipe and "('detailed', 'ocr_bbox'" not in pipe
 _cover95_guards()
 
 # translation-fidelity guards: no hallucinated/changed facts in subtitles
@@ -167,3 +167,13 @@ def _translation_fidelity_guards():
         assert 'fidelity-glossary-v9-langid' in jobs
         assert 'try_complete' in jobs
 _translation_fidelity_guards()
+
+# residual-class guards (2026-12-24): see regression _cover95_guards
+def _residual_class_guards():
+    import pathlib as _pl
+    pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
+    if pipe:
+        assert 'cv2.BORDER_REPLICATE' in pipe and 'cv2.BORDER_REFLECT' not in pipe
+        assert '_glyph_position_score' in pipe and '_last_mask' in pipe
+        assert 'segment-plate-v40-replicate-reuse-mask-v41-stride-overlap' in pipe
+_residual_class_guards()

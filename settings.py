@@ -63,7 +63,7 @@ def load():
         _cfg['cookie_source'] = 'none'
     if not __import__('re').fullmatch(r'Default|Profile \d+|Guest Profile', str(_cfg.get('cookie_profile') or '')):
         _cfg['cookie_profile'] = 'Default'
-    apply_env()
+    _apply_env_or_defer()
 
 
 def get():
@@ -76,6 +76,50 @@ def output_dir():
 
 import threading as _threading
 _save_lock = _threading.Lock()
+
+# Batch-snapshot guard: while a job is running it reads provider/model/
+# ASR/cookie/API-key values live from os.environ, so a Settings save
+# mid-job must persist to disk without overwriting the running job's
+# environment. jobs.process holds the env for the whole job; the latest
+# saved settings are applied when the last hold is released (i.e. for
+# the next job / test-key, never retroactively inside the running one).
+_env_hold_lock = _threading.Lock()
+_env_holds = 0
+_env_dirty = False
+
+
+def hold_env():
+    """Pin os.environ against settings.save()/load() until release_env()."""
+    global _env_holds
+    with _env_hold_lock:
+        _env_holds += 1
+
+
+def release_env():
+    """Drop one hold; apply deferred settings when the last hold ends."""
+    global _env_holds, _env_dirty
+    apply_now = False
+    with _env_hold_lock:
+        _env_holds = max(0, _env_holds - 1)
+        if _env_holds == 0 and _env_dirty:
+            _env_dirty = False
+            apply_now = True
+    if apply_now:
+        apply_env()
+
+
+def env_held():
+    with _env_hold_lock:
+        return _env_holds > 0
+
+
+def _apply_env_or_defer():
+    global _env_dirty
+    with _env_hold_lock:
+        if _env_holds > 0:
+            _env_dirty = True
+            return
+    apply_env()
 
 
 def save(**changes):
@@ -91,11 +135,19 @@ def save(**changes):
         bak_tmp = bak.with_suffix(f'.tmp-{os.getpid()}-{__import__("threading").get_ident()}')
         bak_tmp.write_text(payload, encoding='utf-8')
         bak_tmp.replace(bak)
-        apply_env()
+        # Persist always; apply to os.environ only when no job holds
+        # its batch snapshot (see hold_env). A mid-job save previously
+        # leaked the new provider/model/key/cookie into the running
+        # job, which reads them live from the environment.
+        _apply_env_or_defer()
 
 
 def apply_env():
-    global _keys_from_config
+    # Explicit apply (startup / hold release). Callers must not invoke
+    # this directly while a job holds its snapshot; save()/load() defer.
+    global _keys_from_config, _env_dirty
+    with _env_hold_lock:
+        _env_dirty = False
     c = get()
     mapping = {'ANTHROPIC_API_KEY': c['api_key'], 'GEMINI_API_KEY': c['gemini_api_key'],
                'OPENAI_API_KEY': c['openai_api_key'], 'DEEPSEEK_API_KEY': c['deepseek_api_key'],

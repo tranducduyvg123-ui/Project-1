@@ -484,7 +484,7 @@ def check_voice_ocr_aspect_subtitle_regressions():
     assert P.INPAINT_MAX_MASK_COVERAGE <= 0.62
     pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
     for needle in ('inpaint_ocr_source', '_text_glyph_mask', 'INPAINT_TELEA',
-                   'segment-plate-v39-natural-telea-r2', "('inpaint', 'none', cleaned)"):
+                   'segment-plate-v40-replicate-reuse-mask-v41-stride-overlap', "('inpaint', 'none', cleaned)"):
         assert needle in pipe_src, needle
     assert 'opencv-python-headless' in (ROOT / 'requirements.txt').read_text(encoding='utf-8')
     # Speed: detector-only OCR (no cls/rec), parallel engines, learned
@@ -1029,7 +1029,7 @@ def check_segment_sync_regressions():
     src = (ROOT / 'pipeline.py').read_text('utf-8')
     for needle in ('word_timestamps=True', 'context_before', 'max_chars',
                    'Hard no-overlap guard', 'Bit-reversal',
-                   'residual quality gate runs only on sampled frames', 'segment-plate-v39-natural-telea-r2',
+                   'residual quality gate runs only on sampled frames', 'segment-plate-v40-replicate-reuse-mask-v41-stride-overlap',
                    'Judge the frame that actually ships', '_frag_zone'):
         assert needle in src, needle
     assert 'state.clear()' not in src
@@ -1171,7 +1171,7 @@ def check_core_reset_acceptance():
     assert "('detailed', 'ocr_bbox'" not in pipe_src
     assert "('simple', 'ocr_bbox'" not in pipe_src
     assert "tag='ocrsimple'" not in pipe_src and "tag='ocr', use_enable" not in pipe_src
-    assert 'segment-plate-v39-natural-telea-r2' in pipe_src and 'partial_until' in pipe_src
+    assert 'segment-plate-v40-replicate-reuse-mask-v41-stride-overlap' in pipe_src and 'partial_until' in pipe_src
     # Defaults agree: OCR inpaint everywhere, reset preset included.
     assert "'cover_mode': 'ocr_bbox'" in pipe_src
     assert "= 'ocr_bbox'" in main_src
@@ -1340,7 +1340,10 @@ def check_local_ocr_optimization_spec():
     desktop_src = (ROOT / 'desktop.py').read_text('utf-8')
     assert '_coreResetMigrated' in app_src
     assert "o.coverMode='ocr_bbox'" in app_src
-    assert "budgets.get('ocr_background', 90) * 0.72" in jobs_src
+    assert '_detect_budget_seconds' in jobs_src and 'publish_export' in jobs_src and '_publish_and_complete' in jobs_src
+    _settings_src = (ROOT / 'settings.py').read_text(encoding='utf-8')
+    assert 'def hold_env' in _settings_src and 'settings.hold_env()' in jobs_src
+    assert '_stride_sample_chunks' in pipe_src and '_PlateStore' in pipe_src
     assert 'OCR che text gốc không khởi động được' in pipe_src
     assert 'phát hiện thô' in pipe_src
     assert 'Cache video đã che không khớp' in pipe_src
@@ -1753,9 +1756,20 @@ def _cover95_guards():
     import pathlib as _pl
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
-        assert 'segment-plate-v39-natural-telea-r2' in pipe and 'partial_until' in pipe
+        assert 'segment-plate-v40-replicate-reuse-mask-v41-stride-overlap' in pipe and 'partial_until' in pipe
         assert "('detailed', 'ocr_bbox'" not in pipe
         assert "('simple', 'ocr_bbox'" not in pipe
+        # Residual classes 2026-12-24 (157/172/175/257/275s): LaMa
+        # reflect-padding tiled the subtitle and reconstructed it,
+        # reuse-after-refresh copied original glyphs back, raw-area
+        # mask ranking chose clothing over a single glyph, plate
+        # union/alpha composite ghosted, fragment cap kept slivers.
+        assert 'cv2.BORDER_REPLICATE' in pipe
+        assert 'cv2.BORDER_REFLECT' not in pipe
+        assert '_glyph_position_score' in pipe and '_last_mask' in pipe
+        assert "'glyph_dil'" in pipe and '_prev_mask_strategy' in pipe
+        assert '0.85 * _cur_n' in pipe
+        assert "('strategy', 'last_fixed'" not in pipe
 _cover95_guards()
 
 # voice-unify redo must keep clause prosody (energetic preset rhythm)

@@ -6,7 +6,7 @@ alone never marks a build final or synced.
 
 ## Proven on VM / CI
 
-- [x] Regression suite 18/18 (incl. qa_check quality gate) + `ci_check OK` before packaging.
+- [x] Regression suite 19/19 (incl. qa_check quality gate) + `ci_check OK` before packaging.
 - [x] Fail-closed quality gate: missing/silent voice, empty/partial subtitles,
       untranslated lines, unavailable OCR cover, silent/truncated output all
       FAIL the job instead of completing degraded (FAILURE_REPORT_AUDIT.md).
@@ -38,8 +38,8 @@ alone never marks a build final or synced.
       Measurable denominator (2026-12-24): gate-sampled present covered
       frames only (absent excluded), natural = blurred-texture ratio
       0.35-2.2x ring AND mask-edge seam <=3.0, plus residual pass;
-      logged as natural X/Y every run. VM sampled 71/74, full-run
-      256/263 under contention -- laptop render + Luis scoring decide.
+      logged as natural X/Y every run. clean full rerun natural 255/263, v41 rerun 249/257,
+      residual gate 231/259, independent RapidOCR v41 clean 0/103 >=2 CJK (baseline 4/103) -- laptop render + Luis scoring decide.
 - [ ] Batch of several videos with one setting, no per-video tuning,
       consistent voice/subtitles across the batch.
 - [ ] Luis confirms the installed build himself. Only then: final.
