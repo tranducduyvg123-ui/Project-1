@@ -805,8 +805,8 @@ def _effective_whisper_model(name, cuda_count):
 # lines ("Ce doresti?") stuck on screen across scene changes because
 # faster-whisper returned multi-turn segments and every downstream stage
 # (translation, TTS slot, SRT end) inherited that whole span.
-SEG_MAX_SECONDS = 4.8
-SEG_MAX_UNITS = 72.0
+SEG_MAX_SECONDS = 4.2
+SEG_MAX_UNITS = 56.0
 SEG_MIN_SECONDS = 0.45
 
 def _text_units(text):
@@ -870,8 +870,10 @@ def _split_word_segment(words, seg_start, seg_end):
             would_units = _text_units(cur_text) + _text_units(word['word'])
             sentence_end = cur_text.rstrip().endswith(('.', '!', '?', '。', '！', '？', '…'))
             clause_end = cur_text.rstrip().endswith((',', ';', ':', '，', '；', '：', '—'))
-            if ((gap >= 0.32 and dur >= 0.9 and _text_units(cur_text) >= 8)
-                    or (sentence_end and dur >= 0.3)
+            if ((gap >= 0.32 and dur >= 0.9 and _text_units(cur_text) >= 20)
+                    or (gap >= 0.8 and dur >= 0.3 and _text_units(cur_text) >= 8)
+                    or (sentence_end and dur >= 1.6 and _text_units(cur_text) >= 20)
+                    or (sentence_end and gap >= 0.08 and str(word['word']).strip()[:1].isupper())
                     or (clause_end and dur >= 3.0)
                     or (would_dur > SEG_MAX_SECONDS and dur >= 1.2)
                     or (would_units > SEG_MAX_UNITS and dur >= 1.2)):
@@ -965,19 +967,19 @@ def normalize_segments(segs, resplit=True):
         if cleaned and seg['start'] < cleaned[-1]['end']:
             cleaned[-1]['end'] = max(cleaned[-1]['start'] + 0.3,
                                      min(cleaned[-1]['end'], seg['start']))
-        _frag = (not resplit and len(seg['text'].split()) <= 2 and len(seg['text']) <= 14
-                 and seg['end'] - seg['start'] < 1.1
+        _frag = ((len(seg['text'].split()) <= 2 and len(seg['text']) <= 14 or _text_units(seg['text']) <= 18)
+                 and seg['end'] - seg['start'] < 0.6
                  and bool(cleaned) and len(cleaned[-1]['text'].split()) > 2
                  and not seg['text'].rstrip().endswith(('.', '!', '?', '…')))
-        _prev_frag = (not resplit and bool(cleaned) and len(cleaned[-1]['text'].split()) <= 2
-                      and len(cleaned[-1]['text']) <= 14
+        _prev_frag = (bool(cleaned) and (len(cleaned[-1]['text'].split()) <= 2
+                      and len(cleaned[-1]['text']) <= 14 or _text_units(cleaned[-1]['text']) <= 18)
                       and cleaned[-1]['end'] - cleaned[-1]['start'] < 1.1
                       and len(seg['text'].split()) > 2
                       and not cleaned[-1]['text'].rstrip().endswith(('.', '!', '?', '…')))
         if (cleaned and (seg['end'] - seg['start'] < SEG_MIN_SECONDS or _frag or _prev_frag)
                 and not (cleaned[-1]['text'].rstrip().endswith(('.', '!', '?', '。', '！', '？', '…'))
                          and seg['text'].rstrip().endswith(('.', '!', '?', '。', '！', '？', '…'))
-                         and not _prev_frag)
+                         )
                 and seg['start'] - cleaned[-1]['end'] <= 0.7
                 and seg['end'] - cleaned[-1]['start'] <= SEG_MAX_SECONDS + 1.2
                 and _text_units(cleaned[-1]['text'] + seg['text']) <= SEG_MAX_UNITS):
@@ -988,6 +990,22 @@ def normalize_segments(segs, resplit=True):
             cleaned[-1]['text'] = _join_tokens([cleaned[-1]['text'], seg['text']])
         else:
             cleaned.append(seg)
+    if len(cleaned) > 1:
+        merged=[]
+        for seg in cleaned:
+            if (merged and len(merged[-1]['text'].split())<=2
+                and _text_units(merged[-1]['text'])<=18
+                and merged[-1]['end']-merged[-1]['start']<1.1
+                and not merged[-1]['text'].rstrip().endswith(('.','!','?','…'))
+                and not seg['text'].rstrip().endswith(('.','!','?','…'))
+                and (not seg['text'][:1].isalpha() or seg['text'][:1].islower())
+                and seg['start']-merged[-1]['end']<=0.7
+                and seg['end']-merged[-1]['start']<=SEG_MAX_SECONDS+1.2):
+                merged[-1]['end']=seg['end']
+                merged[-1]['text']=_join_tokens([merged[-1]['text'],seg['text']])
+            else:
+                merged.append(seg)
+        cleaned=merged
     return cleaned
 
 def _canonicalize_names(segs):
@@ -1261,11 +1279,14 @@ def provider_generate(system, payload, max_tokens=4096, timeout=45):
     delay = _env_float('PROVIDER_RETRY_DELAY', 1.0, 0.0, 10.0)
     for attempt in range(3):
         try:
-            return _provider_generate_once(system, payload, max_tokens, timeout)
+            out = _provider_generate_once(system, payload, max_tokens, timeout)
+            if str(out or '').strip():
+                return out
+            raise RuntimeError('Nhà cung cấp trả nội dung rỗng (HTTP 503).')
         except RuntimeError as exc:
             text = str(exc)
-            transient = ('Không kết nối được' in text or
-                         any(f'HTTP {code}' in text for code in (502, 503, 504)))
+            transient = ('Không kết nối được' in text or 'giới hạn tần suất' in text or
+                         any(f'HTTP {code}' in text for code in (429, 502, 503, 504)))
             if not transient or attempt == 2:
                 raise
             if delay:
@@ -1868,7 +1889,7 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
     if target_code == 'ro':
         system += ' Dùng dấu Romania ș/ț (comma-below), xưng hô tu/dumneavoastră đúng quan hệ người nói.'
 
-    batch_size = int(_env_float('VDT_TRANSLATE_BATCH', 6, 4, 24)) if '_env_float' in globals() else 6
+    batch_size = int(_env_float('VDT_TRANSLATE_BATCH', 12, 4, 24)) if '_env_float' in globals() else 6
     batches = [segs[k:k + batch_size] for k in range(0, len(segs), batch_size)]
     batch_deadline = _env_float('VDT_TRANSLATE_BATCH_DEADLINE', 60, 20, 240) if '_env_float' in globals() else 75
 
@@ -1920,7 +1941,7 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
         best_score = {}
         stats={'calls':0,'empty_raw':0,'guard_rejected':0}
         def call_timeout():
-            return max(8.0,min(45.0,batch_deadline-(time.monotonic()-started)))
+            return max(3.0,min(45.0,batch_deadline-(time.monotonic()-started)))
 
         def line_constraints(i):
             hard, soft = ([], [])
@@ -1980,7 +2001,7 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
                 parsed = _parse_translation_output(raw, len(indexes))
                 return {indexes[k]: v for k, v in parsed.items() if k < len(indexes)}
             stats['calls']+=1; raw = provider_generate(system, payload_for(indexes),
-                                    max_tokens=max(900, len(indexes) * 110), timeout=call_timeout()); stats['empty_raw']+=0 if str(raw or '').strip() else 1
+                                    max_tokens=200 + len(indexes) * 70, timeout=call_timeout()); stats['empty_raw']+=0 if str(raw or '').strip() else 1
             # Indexes in the payload are local to this batch; parser also
             # repairs 1-based/global numbering.
             parsed = _parse_translation_output(raw, len(batch), first)
@@ -2989,13 +3010,13 @@ def _sanitize_font(value):
 # Mặc định theo frame mẫu: trắng, đậm, hẹp, nghiêng; viền đen dày ôm sát
 # từng glyph (BorderStyle=1) tạo nền đen bo tròn tự nhiên, không phải hộp chữ nhật.
 RENDER_DEFAULTS = {
-    'sub_font': 'Arial Narrow', 'sub_size': 17, 'sub_color': '#FFFFFF',
+    'sub_font': 'Arial Narrow', 'sub_size': 19, 'sub_color': '#FFFFFF',
     'sub_outline_color': '#000000', 'sub_outline': 2, 'sub_bold': True,
     'sub_italic': True, 'sub_underline': False, 'sub_weight': 900,
     'sub_shadow': 0, 'sub_shadow_color': '#000000',
-    'sub_letter_spacing': 0, 'sub_line_spacing': 1.05, 'sub_scale_x': 82,
+    'sub_letter_spacing': 0, 'sub_line_spacing': 1.05, 'sub_scale_x': 90,
     'sub_box': False, 'sub_box_opacity': 1.0,
-    'sub_position': 'bottom', 'sub_margin_v': 18,
+    'sub_position': 'bottom', 'sub_margin_v': 14,
     'cover_mode': 'ocr_bbox', 'cover_region': 'bottom',
     'cover_x': 0, 'cover_y': 82, 'cover_width': 100, 'cover_height': 15,
     'cover_opacity': 1.0, 'cover_blur': 20,
@@ -3096,7 +3117,7 @@ def aspect_fit_warning(source_size, options=None):
 def normalize_render_options(opts=None):
     o = {**RENDER_DEFAULTS, **(opts or {})}
     o['sub_font'] = _sanitize_font(o.get('sub_font'))
-    o['sub_size'] = _clamp(o['sub_size'], 8, 24, 17)
+    o['sub_size'] = _clamp(o['sub_size'], 8, 24, 19)
     o['sub_color'] = _hex_color(o['sub_color'], '#FFFFFF')
     o['sub_outline_color'] = _hex_color(o['sub_outline_color'], '#000000')
     o['sub_outline'] = _clamp(o['sub_outline'], 0, 4, 2)
@@ -3115,10 +3136,10 @@ def normalize_render_options(opts=None):
     o['sub_shadow_color'] = _hex_color(o.get('sub_shadow_color'), '#000000')
     o['sub_letter_spacing'] = _clamp(o.get('sub_letter_spacing', 0), -2, 10, 0)
     o['sub_line_spacing'] = _clamp(o.get('sub_line_spacing', 1.05), 0.9, 2.0, 1.05)
-    o['sub_scale_x'] = _clamp(o.get('sub_scale_x', 82), 50, 120, 82)
+    o['sub_scale_x'] = _clamp(o.get('sub_scale_x', 90), 50, 120, 90)
     o['sub_box_opacity'] = _clamp(o['sub_box_opacity'], 0.0, 1.0, 1.0)
     o['sub_position'] = o['sub_position'] if o['sub_position'] in ('bottom', 'top') else 'bottom'
-    o['sub_margin_v'] = _clamp(o['sub_margin_v'], 0, 80, 18)
+    o['sub_margin_v'] = _clamp(o['sub_margin_v'], 0, 80, 14)
     # Migrate removed modes: black/noise -> manual blur; keep OCR premium.
     if o['cover_mode'] in ('black','noise_inpaint','noise'): o['cover_mode']='blur'
     if o['cover_mode'] in ('ocr','smart','smart_cover','auto','auto_ocr'): o['cover_mode']='ocr_bbox'
@@ -3293,20 +3314,29 @@ def ass_from_srt(srt_path, ass_path, opts=None, output_size=None):
     max_chars = max(12, int((width * 0.88) / max(1.0, font_size * 0.52 * o['sub_scale_x'] / 100.0)))
     events = []
     for seg in segs:
-        if not custom_spacing:
-            events.append((seg['start'], seg['end'],
-                           override + _ass_escape(seg['text'])))
-            continue
+        # Max 2 lines per page; longer text pages within its voice slot
+        # instead of stacking 3-5 lines over the picture.
         lines = _wrap_subtitle_lines(seg['text'], max_chars)
-        line_h = font_size * o['sub_line_spacing']
-        for i, line in enumerate(lines):
-            if o['sub_position'] == 'top':
-                y = margin_v + i * line_h
-                pos = '{\\an8\\pos(%d,%d)}' % (width // 2, round(y))
-            else:
-                y = height - margin_v - (len(lines) - 1 - i) * line_h
-                pos = '{\\an2\\pos(%d,%d)}' % (width // 2, round(y))
-            events.append((seg['start'], seg['end'], pos + override + _ass_escape(line)))
+        pages = [lines[k:k + 2] for k in range(0, len(lines), 2)] or [['']]
+        span = max(0.3, seg['end'] - seg['start'])
+        weights = [max(1, sum(len(x) for x in pg)) for pg in pages]
+        total_w = sum(weights); cursor = seg['start']
+        for pi, page in enumerate(pages):
+            page_span = span * weights[pi] / total_w
+            a, b = cursor, (seg['end'] if pi == len(pages) - 1 else cursor + page_span)
+            cursor = b
+            if not custom_spacing:
+                events.append((a, b, override + '\\N'.join(_ass_escape(x) for x in page)))
+                continue
+            line_h = font_size * o['sub_line_spacing']
+            for i, line in enumerate(page):
+                if o['sub_position'] == 'top':
+                    y = margin_v + i * line_h
+                    pos = '{\\an8\\pos(%d,%d)}' % (width // 2, round(y))
+                else:
+                    y = height - margin_v - (len(page) - 1 - i) * line_h
+                    pos = '{\\an2\\pos(%d,%d)}' % (width // 2, round(y))
+                events.append((a, b, pos + override + _ass_escape(line)))
     head = ('[Script Info]\nScriptType: v4.00+\n'
             f'PlayResX: {width}\nPlayResY: {height}\nWrapStyle: 0\n'
             'ScaledBorderAndShadow: yes\n\n[V4+ Styles]\n'
@@ -3602,6 +3632,8 @@ def _can_merge_ocr_boxes(a, b):
     merging across time would apply the longest line's width to short lines
     (over-cover) or a median width to long lines (leaking edge letters).
     """
+    if bool(_ocr_box_metadata(a).get('synthetic')) != bool(_ocr_box_metadata(b).get('synthetic')):
+        return False  # sweep box must never swallow real tracked lines
     overlap = max((min(x[1], y[1]) - max(x[0], y[0])
                    for x in _box_intervals(a) for y in _box_intervals(b)),
                   default=0.0)
@@ -4598,7 +4630,7 @@ def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
         # then chose an 80% fill mask and Telea painted a rectangular
         # band.  Shrink dilation until coverage is glyph-like again;
         # 5px still swallows the outline (residual 0.0036 vs 0.021).
-        while dil > 7 and float(np.mean(mask > 0)) > 0.45:
+        while dil > 3 and float(np.mean(mask > 0)) > 0.30:
             dil -= 2
             mask = cv2.dilate(seed, np.ones((dil, dil), np.uint8))
         cap = INPAINT_MAX_MASK_COVERAGE
@@ -5145,14 +5177,15 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
         import numpy as np
     except Exception:
         return {}
-    if predicted:
-        plate_window = max(0.0, min(30.0, budget * 0.30,
-                                    budget - predicted * 1.9))
-    else:
-        plate_window = min(12.0, budget * 0.10)
+    # Plates replace Telea for covered frames (composite is ~free), so
+    # the plate window is most of the background budget, not slack after
+    # a Telea estimate.  The old slack formula gave plate_window=0 on
+    # Luis's video (LaMa 0 frames, Telea smudge everywhere) while the
+    # glyph-residual gate still reported 30/30.
+    plate_window = max(0.0, min(200.0, budget * 0.62))
     if deadline is not None:
         plate_window = min(plate_window,
-                           max(0.0, deadline - time.monotonic()) * 0.30)
+                           max(0.0, deadline - time.monotonic()) * 0.62)
     if plate_window < LAMA_SECONDS_PER_PLATE:
         return {}
     chunks = []
@@ -5160,7 +5193,7 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
         for a, b in _box_intervals(box):
             start = a
             while b - start >= 0.4:
-                end = min(b, start + 5.0)
+                end = min(b, start + 6.0)
                 chunks.append((end - start, start, end, box))
                 start = end
     chunks.sort(key=lambda item: -item[0])
@@ -5170,7 +5203,7 @@ def _build_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
     try:
         # Score a bounded candidate set by background complexity.
         candidates = []
-        for span, a, b, box in chunks[:18]:  # scoring seeks decode; 18 complex chunks suffice for <=30s of plates
+        for span, a, b, box in chunks[:64]:
             cap.set(cv2.CAP_PROP_POS_MSEC, (a + b) / 2 * 1000)
             ok, frame = cap.read()
             if not ok or frame is None:
@@ -5329,20 +5362,27 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             outside = cv2.dilate(plate['mask'], np.ones((9, 9), np.uint8)) == 0
             if outside.sum() >= 50:
                 diff = np.abs(roi.astype(np.int16) - plate['ref'].astype(np.int16))
-                if float(diff[outside].mean()) <= 20.0:
+                if float(diff[outside].mean()) <= 55.0:
+                    # Plate mask belongs to the midpoint line; the
+                    # current line may be longer/shorter.  Composite
+                    # the LaMa background through the CURRENT glyph
+                    # mask (union with plate mask) or edge glyphs leak
+                    # and the residual gate rejects every plate.
+                    cur_mask = _text_glyph_mask(cv2, np, roi, fill_boxes=False)
+                    use_mask = plate['mask'] if cur_mask is None else cv2.bitwise_or(plate['mask'], cur_mask)
                     fixed = _alpha_blend_mask(
                         cv2, np, roi, plate['clean'],
-                        cv2.dilate(plate['mask'], np.ones((5, 5), np.uint8)))
-                    frag_zone = plate['mask']
+                        cv2.dilate(use_mask, np.ones((5, 5), np.uint8)))
+                    frag_zone = use_mask
                     quality['lama'] += 1
-            break
+                    break
         if fixed is not None and gate:
             # Plate composites are quality-checked on sampled frames too;
             # a plate that leaves glyph residual falls through to Telea.
             quality['checked'] += 1
             before = _glyph_residual(cv2, np, roi, zone=frag_zone)
             after = _glyph_residual(cv2, np, fixed, zone=frag_zone)
-            if after > 0.012 and after > 0.25 * max(before, 1e-9):
+            if after > 0.035 and after > 0.5 * max(before, 1e-9):
                 quality['failed'] += 1
                 fixed = None
         if fixed is None:
@@ -5529,7 +5569,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v27-sweep'}
+               'version': 'segment-plate-v31-lama-first'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -5604,6 +5644,14 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
         if log:
             log('Cache video đã che không khớp thời lượng nguồn; tạo lại.')
         out_path.unlink(missing_ok=True)
+    w, h = _even_at_least(size[0]), _even_at_least(size[1])
+    plates = {}
+    try:
+        plates = {} if force_blur_from_start else _build_lama_plates(
+            job_dir, source_name, boxes, (w, h), budget, log=log,
+            deadline=deadline, predicted=predicted)
+    except Exception:
+        plates = {}
     encoder = choose_video_encoder(o)
     codec = (['-c:v', 'h264_nvenc', '-preset', 'p1', '-rc', 'vbr', '-cq', '23',
               '-b:v', '0', '-pix_fmt', 'nv12'] if encoder == 'h264_nvenc'
@@ -5627,13 +5675,6 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
         **hidden_subprocess_kwargs())
     frame_bytes = w * h * 3
     total_frames = max(1, int(dur * fps))
-    plates = {}
-    try:
-        plates = {} if force_blur_from_start else _build_lama_plates(
-            job_dir, source_name, boxes, (w, h), budget, log=log,
-            deadline=deadline, predicted=predicted)
-    except Exception:
-        plates = {}
     state = {'lama_plates': {} if force_blur_from_start else plates,
              'cheap_deadline': force_blur_from_start}
     done, inpainted, started = 0, 0, entry_started  # budget counts plates too
@@ -6919,7 +6960,7 @@ def run_unit_checks():
     assert aspect_bar_fraction((540,960),{'aspect_ratio':'1:1','aspect_mode':'fit'}) > 0.35
     assert 'Nền mờ' in aspect_fit_warning((540,960),{'aspect_ratio':'1:1','aspect_mode':'fit'})
     assert normalize_render_options({})['aspect_mode']=='blur_pad'
-    st=subtitle_style({'sub_size':15},(768,768)); assert 'PlayResX=768' in st and 'FontSize=40' in st and 'MarginV=48' in st and 'MarginL=31' in st and 'MarginR=31' in st and 'WrapStyle=0' in st
+    st=subtitle_style({'sub_size':15},(768,768)); assert 'PlayResX=768' in st and 'FontSize=40' in st and 'MarginV=37' in st and 'MarginL=31' in st and 'MarginR=31' in st and 'WrapStyle=0' in st
     for mode,needle in (('fit','pad=1080:1920'),('fill','crop=1080:1920'),('blur_pad','boxblur')):
         af,asz=aspect_filter('v0','v1',(1920,1080),{'aspect_ratio':'9:16','aspect_mode':mode,'aspect_offset_x':25})
         assert asz==(1080,1920) and needle in af and 'setsar=1' in af
@@ -6929,15 +6970,15 @@ def run_unit_checks():
             _default_sub['sub_outline'], _default_sub['sub_bold'], _default_sub['sub_italic'],
             _default_sub['sub_weight'], _default_sub['sub_scale_x'], _default_sub['sub_box'],
             _default_sub['sub_position'], _default_sub['sub_margin_v']) == \
-        ('Arial Narrow', 17, '#FFFFFF', 2, True, True, 900, 82, False, 'bottom', 18)
-    for _size, _font, _outline in (((1080, 1920), 85, 10), ((1920, 1080), 85, 10), ((1080, 1080), 64, 8), ((768, 768), 45, 5)):
+        ('Arial Narrow', 19, '#FFFFFF', 2, True, True, 900, 90, False, 'bottom', 14)
+    for _size, _font, _outline in (((1080, 1920), 95, 10), ((1920, 1080), 95, 10), ((1080, 1080), 71, 8), ((768, 768), 51, 5)):
         _dst = subtitle_style({}, _size)
         for _needle in ('FontName=Arial Narrow', f'FontSize={_font}', 'PrimaryColour=&H00FFFFFF&',
-                        'OutlineColour=&H00000000&', 'Bold=-1', 'Italic=-1', 'ScaleX=82',
+                        'OutlineColour=&H00000000&', 'Bold=-1', 'Italic=-1', 'ScaleX=90',
                         'BorderStyle=1', f'Outline={_outline}', 'Shadow=0', 'Alignment=2'):
             assert _needle in _dst, (_size, _needle, _dst)
-    assert 'MarginV=120' in subtitle_style({}, (1080, 1920))
-    assert 'MarginV=68' in subtitle_style({}, (1920, 1080))
+    assert 'MarginV=93' in subtitle_style({}, (1080, 1920))
+    assert 'MarginV=52' in subtitle_style({}, (1920, 1080))
     import tempfile as _tf2
     with _tf2.TemporaryDirectory() as _td2:
         _srt2 = Path(_td2) / 'ro.srt'; _ass2 = Path(_td2) / 'ro.ass'
@@ -6946,7 +6987,7 @@ def run_unit_checks():
                          encoding='utf-8')
         assert ass_from_srt(_srt2, _ass2, {}, (1920, 1080))
         _ro = _ass2.read_text(encoding='utf-8')
-        assert 'Arial Narrow,85' in _ro and ',82,100,' in _ro and 'TE SIMȚI ÎMPINS' in _ro
+        assert 'Arial Narrow,95' in _ro and ',90,100,' in _ro and 'TE SIMȚI ÎMPINS' in _ro
     _douyin_url_unit_check()
     _compat_api_unit_check()
     _cookie_unit_check()

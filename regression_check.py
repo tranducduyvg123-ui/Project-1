@@ -409,7 +409,7 @@ def check_voice_ocr_aspect_subtitle_regressions():
     assert P.INPAINT_MAX_MASK_COVERAGE <= 0.62
     pipe_src = (ROOT / 'pipeline.py').read_text(encoding='utf-8')
     for needle in ('inpaint_ocr_source', '_text_glyph_mask', 'INPAINT_TELEA',
-                   'segment-plate-v27-sweep', "('inpaint', 'none', cleaned)"):
+                   'segment-plate-v31-lama-first', "('inpaint', 'none', cleaned)"):
         assert needle in pipe_src, needle
     assert 'opencv-python-headless' in (ROOT / 'requirements.txt').read_text(encoding='utf-8')
     # Speed: detector-only OCR (no cls/rec), parallel engines, learned
@@ -451,7 +451,7 @@ def check_voice_ocr_aspect_subtitle_regressions():
         assert needle in style, needle
     default_sub = P.normalize_render_options({})
     assert default_sub['sub_font'] == 'Arial Narrow' and default_sub['sub_italic']
-    assert default_sub['sub_size'] == 17 and default_sub['sub_weight'] == 900 and default_sub['sub_outline'] == 2 and default_sub['sub_scale_x'] == 82
+    assert default_sub['sub_size'] == 19 and default_sub['sub_weight'] == 900 and default_sub['sub_outline'] == 2 and default_sub['sub_scale_x'] == 90
     assert 'BorderStyle=1' in P.subtitle_style({}, (1920, 1080))
     assert 'data-preset="reference"' in html and 'TE SIMȚI ÎMPINS' in html
     assert 'sub_scale_x' in js and 'scaleX(${o.sub_scale_x / 100})' in js
@@ -939,7 +939,7 @@ def check_segment_sync_regressions():
     src = (ROOT / 'pipeline.py').read_text('utf-8')
     for needle in ('word_timestamps=True', 'context_before', 'max_chars',
                    'Hard no-overlap guard', 'Bit-reversal',
-                   'residual quality gate runs only on sampled frames', 'segment-plate-v27-sweep',
+                   'residual quality gate runs only on sampled frames', 'segment-plate-v31-lama-first',
                    'Judge the frame that actually ships', '_frag_zone'):
         assert needle in src, needle
     assert 'state.clear()' not in src
@@ -1077,7 +1077,7 @@ def check_core_reset_acceptance():
     assert "('detailed', 'ocr_bbox'" not in pipe_src
     assert "('simple', 'ocr_bbox'" not in pipe_src
     assert "tag='ocrsimple'" not in pipe_src and "tag='ocr', use_enable" not in pipe_src
-    assert 'segment-plate-v27-sweep' in pipe_src and 'partial_until' in pipe_src
+    assert 'segment-plate-v31-lama-first' in pipe_src and 'partial_until' in pipe_src
     # Defaults agree: OCR inpaint everywhere, reset preset included.
     assert "'cover_mode': 'ocr_bbox'" in pipe_src
     assert "= 'ocr_bbox'" in main_src
@@ -1604,7 +1604,7 @@ def _cover95_guards():
     import pathlib as _pl
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
-        assert 'segment-plate-v27-sweep' in pipe and 'partial_until' in pipe
+        assert 'segment-plate-v31-lama-first' in pipe and 'partial_until' in pipe
         assert "('detailed', 'ocr_bbox'" not in pipe
         assert "('simple', 'ocr_bbox'" not in pipe
 _cover95_guards()

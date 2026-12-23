@@ -101,9 +101,9 @@ for needle in ('use_cls=False, use_rec=False','_ocr_worker_count',"'balanced':('
 # Default subtitle preset matching reference frame
 for needle in ('data-preset="reference"','Arial Narrow','TE SIMȚI ÎMPINS','id="subScaleX"'):
     assert needle in html, f'default subtitle preset HTML lost: {needle}'
-for needle in ('reference:{','subScaleX:82','sub_scale_x','outlineShadows'):
+for needle in ('reference:{','subScaleX:90','sub_scale_x','outlineShadows'):
     assert needle in js, f'default subtitle preset JS lost: {needle}'
-for needle in ("'sub_font': 'Arial Narrow'","'sub_scale_x': 82",'ScaleX=','BorderStyle=1'):
+for needle in ("'sub_font': 'Arial Narrow'","'sub_scale_x': 90",'ScaleX=','BorderStyle=1'):
     assert needle in _pipe, f'default subtitle preset pipeline lost: {needle}'
 _reg=(ROOT/'regression_check.py').read_text(encoding='utf-8')
 assert 'SKIP regression: parallel TTS benchmark (numpy not installed yet)' in _reg, 'pre-dependency numpy skip lost'
@@ -147,7 +147,7 @@ def _cover95_guards():
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
         assert '_inpaint_roi_ns' in pipe and 'INPAINT_NS' in pipe
-        assert 'segment-plate-v27-sweep' in pipe and "('detailed', 'ocr_bbox'" not in pipe
+        assert 'segment-plate-v31-lama-first' in pipe and "('detailed', 'ocr_bbox'" not in pipe
 _cover95_guards()
 
 # translation-fidelity guards: no hallucinated/changed facts in subtitles
