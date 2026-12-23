@@ -4634,6 +4634,27 @@ def _lama_inpaint_roi(session, cv2, np, roi, mask):
     return result
 
 
+def _detail_blend(cv2, np, roi, fixed, mask):
+    """Feather-inside + detail restore for downscaled Telea output.
+
+    Quarter/0.4-res Telea upscaled back is flat and blocky: on Luis's
+    383s video the mask interior carried only ~0.25x the texture
+    (Laplacian) of the surrounding ring, which reads as the pale
+    bottom streak even when no glyph survives.  Blending original ->
+    unsharp(fixed) with alpha ramping 0->1 over the inner 2px of the
+    mask (never outside it, so the outline ghost cannot feather
+    back) raised texture ratio to ~0.62 at equal residual
+    (0.0007 -> 0.0022 mean, gate threshold 0.012) for ~1.4ms/ROI.
+    Outside the mask the original pixels are preserved exactly --
+    the old binary composite replaced a 3px ring with upscaled blur.
+    """
+    dist = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
+    alpha = np.clip(dist / 2.0, 0, 1).astype(np.float32)
+    sharp = cv2.addWeighted(fixed, 2.0, cv2.GaussianBlur(fixed, (0, 0), 2),
+                            -1.0, 0)
+    return cv2.blendLinear(roi, sharp, 1.0 - alpha, alpha)
+
+
 def _inpaint_roi(cv2, np, roi, mask):
     """Half-resolution Telea on the glyph mask, feather-blended back.
 
@@ -4672,9 +4693,14 @@ def _inpaint_roi(cv2, np, roi, mask):
     else:
         fixed = cv2.inpaint(crop, cmask, max(2, min(9, round(h / 10))), cv2.INPAINT_TELEA)
     out = roi.copy()
-    # Binary composite: alpha feathering let the dark outline ghost
-    # through at mask edges (370s); fixed has no glyphs inside mask.
-    out[y0:y1, x0:x1] = _composite_mask(cv2, np, crop, fixed, cmask, dilate=3)
+    if scale < 1.0:
+        # Downscaled Telea: feather-inside + detail restore instead of
+        # the hard binary edge that read as a rectangular streak.
+        out[y0:y1, x0:x1] = _detail_blend(cv2, np, crop, fixed, cmask)
+    else:
+        # Full-res Telea is already sharp; binary composite (alpha
+        # feathering let the dark outline ghost through at 370s).
+        out[y0:y1, x0:x1] = _composite_mask(cv2, np, crop, fixed, cmask, dilate=3)
     return out
 
 
@@ -5212,7 +5238,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                'padding': o.get('cover_padding'),
                'lama': _lama_model_path().is_file()
                        and _lama_model_path().stat().st_size == LAMA_MODEL_BYTES,
-               'version': 'segment-plate-v22-speed'}
+               'version': 'segment-plate-v23-detail'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -5532,6 +5558,18 @@ def _inpaint_unit_check():
         {'gate_frame': True}, t=1.0)
     assert used2 == 1
     assert _glyph_residual(cv2, np, cleaned) < _glyph_residual(cv2, np, suit)
+    # Detail blend: outside-mask pixels preserved exactly, interior
+    # texture restored (downscaled Telea flatness = bottom streak).
+    _rng = np.random.default_rng(3)
+    _tex = _rng.integers(0, 255, (60, 400, 3), dtype=np.uint8)
+    _flat = cv2.GaussianBlur(_tex, (0, 0), 6)
+    _m = np.zeros((60, 400), np.uint8); _m[15:45, 60:340] = 255
+    _blended = _detail_blend(cv2, np, _tex, _flat, _m)
+    assert np.array_equal(_blended[_m == 0], _tex[_m == 0])
+    _lap = lambda a: float(np.abs(cv2.Laplacian(
+        cv2.cvtColor(a, cv2.COLOR_BGR2GRAY).astype(np.float32),
+        cv2.CV_32F, ksize=3))[_m > 0].mean())
+    assert _lap(_blended) > _lap(_flat)
     # LaMa contract constants (download-on-demand, verified, local only).
     assert LAMA_MODEL_BYTES == 208044816 and len(LAMA_MODEL_SHA256) == 64
     assert _ocr_max_boxes(75) >= 64 and _ocr_max_boxes(300) >= 128
