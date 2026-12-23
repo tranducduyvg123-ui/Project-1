@@ -492,6 +492,32 @@ def check_queue_store_regressions():
     for i in ids: store.delete(i)
     js = (ROOT / 'app.js').read_text(encoding='utf-8')
     assert js.count('structuredClone(snapshot)') == 2 and 'options: options()' not in js
+    # Final copy is atomic: a failed copy leaves no truncated finished MP4
+    # and no .part residue; a good copy lands byte-identical.
+    import settings as _settings
+    with tempfile.TemporaryDirectory() as _td:
+        _src = pathlib.Path(_td) / 'out_ro.mp4'; _src.write_bytes(b'x' * 4096)
+        _old_out = _settings.output_dir
+        _settings.output_dir = lambda: pathlib.Path(_td) / 'final'
+        try:
+            _dst = jobs.export_copy(_src, 'Phim hay', 'ro')
+            assert _dst.read_bytes() == b'x' * 4096
+            assert not list((pathlib.Path(_td) / 'final').glob('*.part'))
+            _real_copy2 = jobs.shutil.copy2
+            def _boom(a, b):
+                pathlib.Path(b).write_bytes(b'partial'); raise OSError('disk full')
+            jobs.shutil.copy2 = _boom
+            try:
+                try:
+                    jobs.export_copy(_src, 'Phim hay', 'ro'); assert False
+                except OSError:
+                    pass
+            finally:
+                jobs.shutil.copy2 = _real_copy2
+            assert not (pathlib.Path(_td) / 'final' / 'Phim hay - ro (2).mp4').exists()
+            assert not list((pathlib.Path(_td) / 'final').glob('*.part'))
+        finally:
+            _settings.output_dir = _old_out
     # Prosody: energetic is not one uniform rate/pitch; punctuation shapes it.
     plans = [P.prosody_plan(t, 'energetic', i, 5, {'rate':7,'pitch':5,'volume':8}) for i,t in enumerate([
         'Ai auzit ce s-a întâmplat?', 'Nu se poate!', 'Și apoi...', 'A plecat.', 'O propoziție foarte lungă despre familie; despre casă și despre tot ce a pierdut în acea zi grea de iarnă.'])]

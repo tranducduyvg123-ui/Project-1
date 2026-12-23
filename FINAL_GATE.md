@@ -1,0 +1,37 @@
+# Video Dub Tool — Final Gate Checklist
+
+Updated 2026-12-23. A build is **final only when every gate below passes on
+Luis's Acer Nitro laptop** (i7-11800H, 8 GB RAM, RTX 3050 Ti). VM/CI evidence
+alone never marks a build final or synced.
+
+## Proven on VM / CI
+
+- [x] Regression suite 17/17 + `ci_check OK` before packaging.
+- [x] Original-text cover on Luis's real 383.5s video: inpaint 148.8s,
+      internal gate 190/190 sampled frames, no blur band, original text
+      unreadable; detail-blend texture 0.39x -> 0.93x of surroundings.
+- [x] Subtitle/voice sync simulation: cues follow real placed voice_end,
+      drift 0.15-0.8s (was up to 2.6s).
+- [x] Export speed (VM CPU, libx264, 90s segment): fast 13.9s, balanced 30.4s.
+- [x] Batch: one settings snapshot + locked voice per language/gender/style;
+      deterministic prosody; energetic preset keeps clause rhythm even on
+      gTTS redo.
+- [x] Stability guards: ASR relaxed retry, gTTS/download/provider timeouts
+      and transient retries, corrupt-config backup recovery, checkpoint
+      timings guard, atomic render + atomic final copy, empty-SRT guard.
+- [x] Local OCR only; no API AI-vision for reading/covering original text.
+
+## Still required before final (laptop evidence)
+
+- [ ] Windows build from current main succeeds in CI (packaged selftest).
+- [ ] Installed app UI matches the approved demo; no overlapping controls.
+- [ ] Real render with Luis's API key + real TTS: translation faithful,
+      voice gender/locale correct, energetic preset natural, subtitle /
+      voice / cover synchronized end to end.
+- [ ] Total render time on the Acer Nitro (NVENC): 1-5 min video <= 5 min;
+      ~90s video toward 2-2.5 min.
+- [ ] Cover judged ~95% natural on a real render (no readable original
+      text, no visible rectangular blur/smudge) at Luis's own scoring.
+- [ ] Batch of several videos with one setting, no per-video tuning,
+      consistent voice/subtitles across the batch.
+- [ ] Luis confirms the installed build himself. Only then: final.

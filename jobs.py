@@ -198,7 +198,18 @@ def export_copy(src, title, lang):
     while dst.exists():
         dst = out_dir / f'{base} - {lang} ({n}).mp4'
         n += 1
-    shutil.copy2(src, dst)
+    # Atomic final copy: a full disk / crash mid-copy must never leave a
+    # truncated MP4 with the finished name. Copy beside the destination,
+    # verify the byte count, then rename; clean the partial on failure.
+    tmp = out_dir / f'.{dst.name}.{uuid.uuid4().hex[:8]}.part'
+    try:
+        shutil.copy2(src, tmp)
+        if tmp.stat().st_size != Path(src).stat().st_size:
+            raise RuntimeError('Chép video thành phẩm bị thiếu dữ liệu; thử lại.')
+        tmp.replace(dst)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
     return dst
 
 
