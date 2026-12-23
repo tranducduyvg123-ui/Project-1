@@ -608,7 +608,9 @@ def check_packaged_smoke_contract():
     desktop = (ROOT / 'desktop.py').read_text(encoding='utf-8')
     for needle in ('def selftest():', 'endpoint smoke', '/api/config',
                    '/api/settings', '/api/jobs', '/api/fonts',
-                   '/api/cookies/test', 'SELFTEST'):
+                   '/api/cookies/test', 'SELFTEST',
+                   'ui_static_parity', "'/app.js'", "'/style.css'",
+                   'id="aspectRatio"', 'id="coverMode"'):
         assert needle in desktop, f'packaged selftest lost: {needle}'
     spec = (ROOT / 'VideoDubTool.spec').read_text(encoding='utf-8')
     for needle in ("'vdt_app.pipeline'", 'missing in PYZ', 'cudart64_12.dll'):

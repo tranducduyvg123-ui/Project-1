@@ -106,7 +106,26 @@ def selftest():
     check('ffprobe', lambda: run_text('ffprobe', '-version').splitlines()[0])
     check('ffmpeg có bộ lọc phụ đề (libass)', lambda: 'subtitles' in run_text('ffmpeg', '-hide_banner', '-filters') or 1 / 0)
     check('ffmpeg có bộ mã hóa libx264', lambda: 'libx264' in run_text('ffmpeg', '-hide_banner', '-encoders') or 1 / 0)
-    check('giao diện', lambda: str(paths.BASE / 'static' / 'index.html') if (paths.BASE / 'static' / 'index.html').is_file() else (str(paths.BASE / 'app' / 'static' / 'index.html') if (paths.BASE / 'app' / 'static' / 'index.html').is_file() else 1 / 0))
+    def ui_static_parity():
+        # A green build once shipped stale/missing packaged UI assets while
+        # index.html alone existed. Require all three static files plus the
+        # controls Luis checks first (voice, subtitle, cover, aspect), so a
+        # mismatched installer fails selftest instead of reaching his laptop.
+        for root in (paths.BASE / 'static', paths.BASE / 'app' / 'static'):
+            files = {name: root / name for name in ('index.html', 'app.js', 'style.css')}
+            if all(p.is_file() and p.stat().st_size > 1000 for p in files.values()):
+                html = files['index.html'].read_text(encoding='utf-8', errors='replace')
+                js = files['app.js'].read_text(encoding='utf-8', errors='replace')
+                for marker in ('id="testKey"', 'id="voiceProfile"', 'id="subSize"',
+                               'id="coverMode"', 'id="aspectRatio"'):
+                    if marker not in html:
+                        raise AssertionError(f'Giao diện đóng gói thiếu {marker}')
+                for marker in ('voice_profile', 'cover_mode', 'aspect_ratio'):
+                    if marker not in js:
+                        raise AssertionError(f'app.js đóng gói thiếu {marker}')
+                return str(root)
+        raise AssertionError('Thiếu index.html/app.js/style.css trong bản đóng gói')
+    check('giao diện đóng gói đồng bộ (index/app/style)', ui_static_parity)
     for mod in ['faster_whisper', 'ctranslate2', 'av', 'onnxruntime', 'tokenizers', 'huggingface_hub',
                 'yt_dlp', 'edge_tts', 'gtts', 'anthropic', 'numpy', 'uvicorn', 'fastapi', 'multipart',
                 'rapidocr_onnxruntime', 'cv2', 'PIL']:
@@ -216,6 +235,11 @@ def selftest():
         try:
             status, html = request('/')
             assert status == 200 and 'Video Dub Tool' in html and 'id="testKey"' in html
+            assert 'id="voiceProfile"' in html and 'id="aspectRatio"' in html
+            status, js = request('/app.js')
+            assert status == 200 and 'aspect_ratio' in js and 'cover_mode' in js
+            status, css = request('/style.css')
+            assert status == 200 and len(css) > 1000
             status, config = request('/api/config')
             assert status == 200 and config['provider'] and config['langs']
             status, settings_body = request('/api/settings')
