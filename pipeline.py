@@ -1274,23 +1274,40 @@ def _provider_generate_once(system, payload, max_tokens=4096, timeout=45):
     return ''.join(b.text for b in msg.content if b.type == 'text')
 
 
+def _is_transient_provider_error(text):
+    """True for provider overload/network failures worth retrying.
+
+    Auth/balance/model errors (400/401/402/403/404) are never transient:
+    retrying them only wastes time and hides the real fix from the user.
+    """
+    text = str(text or '')
+    return ('Không kết nối được' in text or 'giới hạn tần suất' in text
+            or 'nội dung rỗng' in text or 'quá tải' in text
+            or any(f'HTTP {code}' in text
+                   for code in (408, 409, 425, 429, 500, 502, 503, 504, 529)))
+
+
 def provider_generate(system, payload, max_tokens=4096, timeout=45):
-    """Retry only transient provider failures; never retry auth/balance/model."""
-    delay = _env_float('PROVIDER_RETRY_DELAY', 1.0, 0.0, 10.0)
-    for attempt in range(3):
+    """Retry only transient provider failures; never retry auth/balance/model.
+
+    DeepSeek under load returns empty content / HTTP 503 for tens of
+    seconds (Luis job died at 31% on 2026-12-23 after 3 retries inside
+    ~3s).  Back off exponentially (2s, 4s, 8s) so the provider can
+    recover instead of hammering it and then killing the whole job.
+    """
+    delay = _env_float('PROVIDER_RETRY_DELAY', 2.0, 0.0, 10.0)
+    attempts = int(_env_float('PROVIDER_RETRY_ATTEMPTS', 4, 1, 6))
+    for attempt in range(attempts):
         try:
             out = _provider_generate_once(system, payload, max_tokens, timeout)
             if str(out or '').strip():
                 return out
             raise RuntimeError('Nhà cung cấp trả nội dung rỗng (HTTP 503).')
         except RuntimeError as exc:
-            text = str(exc)
-            transient = ('Không kết nối được' in text or 'giới hạn tần suất' in text or
-                         any(f'HTTP {code}' in text for code in (429, 502, 503, 504)))
-            if not transient or attempt == 2:
+            if not _is_transient_provider_error(exc) or attempt == attempts - 1:
                 raise
             if delay:
-                time.sleep(delay * (attempt + 1))
+                time.sleep(min(20.0, delay * (2 ** attempt)) + attempt * 0.37)
 
 
 def _clean_translation_text(value):
@@ -1921,6 +1938,10 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
             _partial_data=json.loads(open(partial_cache,encoding='utf-8').read()) or {}
         except Exception: _partial_data={}
     _partial_lock=threading.Lock()
+    # Lines left untranslated because the provider stayed down through
+    # every retry; used at the end to tell one bad batch (degrade and
+    # finish) apart from a provider-wide outage (stop, keep checkpoint).
+    _transient_fallback=[0]
     def _partial_get(src):
         v=_partial_data.get(src)
         return v if isinstance(v,str) and v.strip() else None
@@ -2063,6 +2084,12 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
                         best[i] = cleaned; best_score[i] = score
             usable = sum(1 for i in best if best_score.get(i, 99) < 5)
             report_progress(batch_index, usable)
+            # Checkpoint clean lines immediately, not only at batch end:
+            # a later 503 in this batch (or a crash) must not throw away
+            # sentences already paid for and verified.
+            for i, text in list(best.items()):
+                if text and not issues_for(i)[0]:
+                    _partial_put(batch[i]['text'], text)
 
         def needs_repair():
             # Only hard/empty errors earn another API call. Soft style
@@ -2080,27 +2107,40 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
         if len(best)==len(batch):
             report_progress(batch_index,len(batch),final=True)
             return batch_index,[{**seg,'text':best[i]} for i,seg in enumerate(batch)]
-        # Attempt 1: whole batch. Transient provider errors get exactly one
-        # short retry; auth/balance/model errors surface immediately.
+        # Attempt 1: whole batch. Transient provider errors (empty
+        # content / HTTP 503 under load) retry with growing backoff and a
+        # renewed deadline -- the old single 3s retry inside a 60s batch
+        # deadline killed Luis's whole job at 31% on 2026-12-23.
+        # Auth/balance/model errors still surface immediately.  If the
+        # provider stays down through every retry, this batch degrades
+        # to fallback lines instead of killing the job; translate()
+        # only fails when the outage is provider-wide.
         last_err = None
-        for attempt in range(2):
+        provider_down = False
+        retry_scale = _env_float('VDT_TRANSLATE_RETRY_DELAY', 1.0, 0.0, 4.0)
+        for attempt in range(4):
             try:
                 merge(call([i for i in range(len(batch)) if i not in best] or list(range(len(batch)))))
                 break
             except Exception as exc:
                 last_err = exc
-                msg = str(exc)
-                transient = any(k in msg for k in ('429', '500', '502', '503', '504',
-                                                   'quá tải', 'giới hạn', 'Không kết nối'))
-                if transient and attempt == 0 and within_deadline():
-                    time.sleep(3)
-                    continue
-                raise
+                if not _is_transient_provider_error(exc):
+                    raise
+                if attempt == 3:
+                    provider_down = True
+                    break
+                wait = (3, 10, 25)[attempt] * retry_scale
+                if log:
+                    log(f'Dịch lô {batch_index + 1}: nhà cung cấp lỗi tạm thời ({exc}); '
+                        f'thử lại sau {wait:.0f}s (lần {attempt + 2}/4), phần đã dịch được giữ nguyên.')
+                if wait:
+                    time.sleep(wait)
+                started = time.monotonic()  # renewed deadline per attempt
 
         # Attempt 2: repair only missing/questionable sentences, never the
         # whole batch again. If parsing recovered almost nothing, use the
         # simpler numbered-line format DeepSeek-like models follow better.
-        repair = needs_repair()
+        repair = [] if provider_down else needs_repair()
         if repair and within_deadline():
             try:
                 merge(call(repair, plain=len(best) < max(1, len(batch) // 2)))
@@ -2110,7 +2150,7 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
         # Final fallback: one plain call per line still carrying a hard
         # fact error (or unusable), capped so a pathological provider
         # cannot stall the job indefinitely.
-        unusable = [i for i in range(len(batch))
+        unusable = [] if provider_down else [i for i in range(len(batch))
                     if issues_for(i)[0] or best_score.get(i, 99) >= 5][:6]
         if unusable and within_deadline():
             from concurrent.futures import ThreadPoolExecutor as _TPE
@@ -2129,7 +2169,7 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
         # 2-3/10 lines per batch kept Chinese). Accept any non-CJK
         # result here; fidelity issues are logged, not fatal.
         import re as _re
-        rescue=[i for i in range(len(batch)) if not (best.get(i) and best_score.get(i,99)<5) and _re.search(r'[㐀-鿿]',str(batch[i].get('text') or ''))][:6]
+        rescue=[] if provider_down else [i for i in range(len(batch)) if not (best.get(i) and best_score.get(i,99)<5) and _re.search(r'[㐀-鿿]',str(batch[i].get('text') or ''))][:6]
         if rescue and within_deadline():
             from concurrent.futures import ThreadPoolExecutor as _TPE2
             def _rescue(i):
@@ -2160,6 +2200,13 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
                 text = '' if re.search(r'[㐀-鿿]', src_text) else src_text
                 fallback += 1
             translated.append({**seg, 'text': text})
+        if provider_down and fallback:
+            with _partial_lock:
+                _transient_fallback[0] += fallback
+            if log:
+                log(f'Dịch lô {batch_index + 1}: nhà cung cấp vẫn lỗi sau 4 lần thử ({last_err}); '
+                    f'giữ {len(batch) - fallback}/{len(batch)} câu đã dịch, {fallback} câu để trống, '
+                    'job vẫn chạy tiếp. Bấm Thử lại sau để dịch bù các câu trống từ checkpoint.')
         for i,seg in enumerate(batch):
             if best.get(i) and not issues_for(i)[0]: _partial_put(seg['text'],best[i])
         stats['guard_rejected']=sum(1 for i in range(len(batch)) if best.get(i) and issues_for(i)[0])
@@ -2176,8 +2223,21 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
         report_progress(batch_index, len(batch), final=True)
         return batch_index, translated
 
+    def _finish(flat):
+        # One degraded batch finishes the job; a provider-wide outage
+        # (everything, or at least half the video, untranslated) stops
+        # with the partial checkpoint intact so Thử lại resumes instead
+        # of rendering a mostly-empty video.
+        fb = _transient_fallback[0]
+        if fb and (fb >= len(segs) or (fb >= 12 and fb * 2 >= len(segs))):
+            raise RuntimeError(
+                f'Nhà cung cấp dịch đang lỗi tạm thời (HTTP 503/rỗng) cho {fb}/{len(segs)} câu '
+                'sau nhiều lần thử lại. Phần đã dịch đã lưu checkpoint; chờ ít phút rồi bấm Thử lại, '
+                'job sẽ dịch tiếp phần còn thiếu thay vì dịch lại từ đầu.')
+        return _canonicalize_names(normalize_segments(flat, resplit=False))
+
     if len(batches) <= 1:
-        return _canonicalize_names(normalize_segments(work(0, batches[0])[1], resplit=False))
+        return _finish(work(0, batches[0])[1])
     from concurrent.futures import ThreadPoolExecutor, as_completed
     workers = int(_env_float('VDT_TRANSLATE_WORKERS', 6, 1, 6)) if '_env_float' in globals() else 4
     results = [None] * len(batches)
@@ -2186,7 +2246,7 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
         for fut in as_completed(futures):
             idx, translated = fut.result()
             results[idx] = translated
-    return _canonicalize_names(normalize_segments([seg for batch in results for seg in batch], resplit=False))
+    return _finish([seg for batch in results for seg in batch])
 
 
 # ---------- 4. Phụ đề ----------

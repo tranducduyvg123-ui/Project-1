@@ -453,7 +453,21 @@ def process(jid):
                     log(f'Dùng lại bản dịch {P.LANG_NAMES[lang]} đã lưu từ lần chạy trước.')
                 else:
                     log(f'Đang dịch sang {P.LANG_NAMES[lang]}...')
-                    tr = P.translate(segs, lang, log, progress=cb('translate',lang), partial_cache=str(d / f'translation-partial-{lang}.json'))
+                    # Provider-wide transient outage (HTTP 503/empty):
+                    # wait and resume from the per-sentence checkpoint
+                    # instead of failing the whole job (Luis 2026-12-23:
+                    # job died at 31% on one 503). Auth/balance/model
+                    # errors are not transient and fail immediately.
+                    for _attempt in range(3):
+                        try:
+                            tr = P.translate(segs, lang, log, progress=cb('translate',lang), partial_cache=str(d / f'translation-partial-{lang}.json'))
+                            break
+                        except RuntimeError as _exc:
+                            if not P._is_transient_provider_error(_exc) or _attempt == 2:
+                                raise
+                            _wait = (20, 45)[_attempt]
+                            log(f'Nhà cung cấp dịch lỗi tạm thời ({_exc}); chờ {_wait}s rồi dịch tiếp từ checkpoint (lần {_attempt + 2}/3).')
+                            time.sleep(_wait)
                     _fallback_lines = sum(1 for _a, _b in zip(segs, tr)
                                           if _a.get('text') == _b.get('text')
                                           and re.search(r'[\u3400-\u9fff]', str(_b.get('text') or '')))

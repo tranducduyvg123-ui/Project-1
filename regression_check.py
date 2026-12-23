@@ -243,7 +243,7 @@ def check_provider_errors_are_vietnamese_and_secret_free():
                 else:
                     urllib.request.urlopen = _mock_urlopen(calls, status=status)
                 try:
-                    with _Env(**_provider_env(provider)):
+                    with _Env(**_provider_env(provider), PROVIDER_RETRY_DELAY='0'):
                         try:
                             P.provider_generate('system', 'ok', max_tokens=8)
                         except RuntimeError as exc:
@@ -286,8 +286,81 @@ def check_provider_errors_are_vietnamese_and_secret_free():
         with _Env(**_provider_env('deepseek'), PROVIDER_RETRY_DELAY='0'):
             assert P.provider_generate('system', 'ok', max_tokens=8) == 'ok'
         assert state['n'] == 2
+        # HTTP 500/529 are transient too; 401 is not.
+        assert P._is_transient_provider_error('Máy chủ DeepSeek đang lỗi (HTTP 500).')
+        assert P._is_transient_provider_error('Nhà cung cấp trả nội dung rỗng (HTTP 503).')
+        assert not P._is_transient_provider_error('Khóa API DeepSeek không đúng (HTTP 401).')
     finally:
         urllib.request.urlopen = old_urlopen
+
+    # One batch dying on persistent empty/503 must not kill the job:
+    # other batches finish, clean lines are checkpointed per sentence,
+    # and a retry only re-asks the missing lines.  Provider-wide
+    # outage still stops with a checkpoint message.
+    import tempfile as _tf
+    orig_generate = P.provider_generate
+    segs = [{'start': float(i * 2), 'end': float(i * 2 + 1),
+             'text': '我们回家' + chr(0x4e00 + i)} for i in range(36)]
+    logs = []
+    try:
+        def flaky_batch(system, payload, max_tokens=4096, timeout=45):
+            if chr(0x4e00) in payload and '"lines"' in payload and payload.index(chr(0x4e00)) < payload.index('context_after'):
+                raise RuntimeError('Nhà cung cấp trả nội dung rỗng (HTTP 503).')
+            import json as _json
+            try:
+                lines = _json.loads(payload)['lines']
+            except Exception:
+                return 'Ne întoarcem acasă.'
+            words = ('unu doi trei patru cinci șase șapte opt nouă zece '
+                     'soare lună stea râu munte mare pădure câmp sat oraș '
+                     'casă drum pod floare copac pasăre cal câine pisică '
+                     'carte masă scaun ușă fereastră grădină').split()
+            return _json.dumps([{'i': ln['i'],
+                                 't': 'Ne întoarcem acasă lângă ' + words[(ord(ln['t'][-1]) - 0x4e00) % len(words)] + '.'}
+                                for ln in lines], ensure_ascii=False)
+        P.provider_generate = flaky_batch
+        with _tf.TemporaryDirectory() as td, _Env(VDT_TRANSLATE_RETRY_DELAY='0',
+                                                  VDT_TRANSLATE_WORKERS='3'):
+            cache = str(pathlib.Path(td) / 'partial.json')
+            out = P.translate(segs, 'ro', logs.append, partial_cache=cache)
+            done = [x for x in out if x['text'].strip()]
+            assert len(done) == 24, (len(done), out)  # 1 of 3 batches degraded, empties dropped
+            saved = json.loads(pathlib.Path(cache).read_text('utf-8'))
+            assert len(saved) >= 20, saved  # per-sentence checkpoint
+            # Retry with a healthy provider fills only the missing batch.
+            asked = []
+            def healthy(system, payload, max_tokens=4096, timeout=45):
+                asked.append(payload)
+                return flaky_batch(system, 'x') if False else _healthy(payload)
+            def _healthy(payload):
+                try:
+                    lines = json.loads(payload)['lines']
+                except Exception:
+                    return 'Ne întoarcem acasă acum.'
+                words = ('unu doi trei patru cinci șase șapte opt nouă zece '
+                         'soare lună stea râu munte mare pădure câmp sat oraș '
+                         'casă drum pod floare copac pasăre cal câine pisică '
+                         'carte masă scaun ușă fereastră grădină').split()
+                return json.dumps([{'i': ln['i'],
+                                    't': 'Ne întoarcem acasă lângă ' + words[(ord(ln['t'][-1]) - 0x4e00) % len(words)] + '.'}
+                                   for ln in lines], ensure_ascii=False)
+            P.provider_generate = healthy
+            out2 = P.translate(segs, 'ro', logs.append, partial_cache=cache)
+            assert all(x['text'].strip() for x in out2), out2
+            assert asked and all(chr(0x4e00 + 24) not in p.split('context_after')[0] for p in asked), asked
+        # Provider-wide outage: stops, message promises checkpoint resume.
+        P.provider_generate = lambda *a, **k: (_ for _ in ()).throw(
+            RuntimeError('Nhà cung cấp trả nội dung rỗng (HTTP 503).'))
+        with _Env(VDT_TRANSLATE_RETRY_DELAY='0'):
+            try:
+                P.translate(segs[:12], 'ro', logs.append)
+            except RuntimeError as exc:
+                assert 'checkpoint' in str(exc), exc
+            else:
+                raise AssertionError('provider-wide outage must stop')
+        assert any('thử lại sau' in m for m in logs), logs
+    finally:
+        P.provider_generate = orig_generate
 
 
 def check_settings_migration_and_secret_hints():
