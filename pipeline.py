@@ -3637,6 +3637,115 @@ def _evict_tts_cache(path):
         pass
 
 
+def _rfft_mags_stdlib(frame):
+    """Magnitude spectrum (rfft bins) via iterative Cooley-Tukey FFT.
+
+    Only used when numpy is absent (ci_check runs before dependencies
+    are installed); frame length must be a power of two.
+    """
+    import math
+    n = len(frame)
+    a = [complex(v, 0.0) for v in frame]
+    j = 0
+    for i in range(1, n):
+        bit = n >> 1
+        while j & bit:
+            j ^= bit
+            bit >>= 1
+        j |= bit
+        if i < j:
+            a[i], a[j] = a[j], a[i]
+    length = 2
+    while length <= n:
+        ang = -2.0 * math.pi / length
+        wlen = complex(math.cos(ang), math.sin(ang))
+        for i in range(0, n, length):
+            w = 1.0 + 0.0j
+            half = length // 2
+            for k in range(half):
+                u = a[i + k]
+                v = a[i + k + half] * w
+                a[i + k] = u + v
+                a[i + k + half] = u - v
+                w *= wlen
+        length <<= 1
+    return [abs(v) for v in a[:n // 2 + 1]]
+
+
+def _tts_speech_likeness_problem_stdlib(audio):
+    """Stdlib twin of _tts_speech_likeness_problem, same thresholds.
+
+    ci_check/qa_check run before pip install (build #85 failed here:
+    _validate_tts_clip hard-required numpy, so a valid clip was
+    rejected as 'hỏng' in clean CI). Skipping the speech-likeness
+    gate pre-dependency would leave the fail-closed contract
+    untested there, so replicate it with array/math + a pure-Python
+    FFT instead of lowering the bar.
+    """
+    import math
+    a = [float(v) for v in audio]
+    if len(a) < SR // 2:
+        return None
+    peak = max((abs(v) for v in a), default=0.0)
+    if peak <= 0:
+        return None
+    mean = sum(a) / len(a)
+    std = math.sqrt(sum((v - mean) ** 2 for v in a) / len(a))
+    if abs(mean) > 0.3 * peak and std < 0.1 * peak:
+        return 'không phải tiếng nói (âm thanh hằng/DC)'
+    dur = len(a) / SR
+    if dur < 0.8:
+        return None
+    win = SR // 10
+    env = []
+    for i in range(0, len(a) - win + 1, win):
+        seg = a[i:i + win]
+        rms = math.sqrt(sum(v * v for v in seg) / len(seg))
+        if rms > 0.01:
+            env.append(rms)
+    if len(env) < 4:
+        return None
+    env_mean = sum(env) / len(env)
+    env_cv = (math.sqrt(sum((v - env_mean) ** 2 for v in env) / len(env))
+              / max(1e-9, env_mean))
+    n, hop = 2048, 1024
+    window = [0.5 - 0.5 * math.cos(2.0 * math.pi * i / (n - 1))
+              for i in range(n)]  # np.hanning
+    flats, cents, zcrs = [], [], []
+    for start in range(0, len(a) - n + 1, hop):
+        frame = a[start:start + n]
+        if math.sqrt(sum(v * v for v in frame) / n) < 0.01:
+            continue
+        mag = [m + 1e-12 for m in _rfft_mags_stdlib(
+            [frame[i] * window[i] for i in range(n)])]
+        band = [(k * SR / n, mag[k]) for k in range(len(mag))
+                if 80 <= k * SR / n <= 8000]
+        mvals = [m for _f, m in band]
+        flats.append(math.exp(sum(math.log(m) for m in mvals) / len(mvals))
+                     / (sum(mvals) / len(mvals)))
+        cents.append(sum(f * m for f, m in band) / sum(mvals))
+        def _sign(v):
+            return 1 if v > 0 else (-1 if v < 0 else 0)
+        zcrs.append(sum(1 for i in range(1, n)
+                        if _sign(frame[i]) != _sign(frame[i - 1])) / (n - 1))
+    if len(flats) < 8:
+        return None
+    cent_mean = sum(cents) / len(cents)
+    cent_cv = (math.sqrt(sum((v - cent_mean) ** 2 for v in cents)
+                         / len(cents)) / max(1.0, cent_mean))
+    flats_sorted = sorted(flats)
+    flat_p90 = flats_sorted[min(len(flats_sorted) - 1,
+                                int(0.90 * len(flats_sorted)))]
+    zcr_med = sorted(zcrs)[len(zcrs) // 2]
+    if zcr_med > 0.40:
+        return 'không phải tiếng nói (nhiễu trắng/xì)'
+    if env_cv < 0.06 and cent_cv < 0.06:
+        return 'không phải tiếng nói (âm đơn điệu/nhiễu hằng)'
+    if env_cv < 0.06 and flat_p90 < 0.002:
+        return 'không phải tiếng nói (âm đơn tần)'
+    return None
+
+
 def _tts_speech_likeness_problem(audio):
     """Reject non-speech audio passing as a voice clip, or None.
 
@@ -3652,7 +3761,10 @@ def _tts_speech_likeness_problem(audio):
     failing here evicts the cache and a retry would regenerate the
     same legit clip into the same wall.
     """
-    import numpy as np
+    try:
+        import numpy as np
+    except ImportError:
+        return _tts_speech_likeness_problem_stdlib(audio)
     a = np.asarray(audio, dtype=np.float64)
     if len(a) < SR // 2:
         return None
@@ -3724,15 +3836,29 @@ def _validate_tts_clip(path, text, label='Giọng đọc', audio=None):
             _evict_tts_cache(path)
             raise QualityGateError(
                 f'{label} hỏng, đã xóa cache; bấm Thử lại để tạo lại giọng.') from exc
-    import numpy as np
-    peak = float(np.abs(audio).max()) if len(audio) else 0.0
+    # ci_check runs before dependencies are installed (build #85):
+    # this gate must not hard-require numpy, same rule as
+    # validate_voice_wav. Stdlib stats, exact same thresholds.
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+    if np is not None:
+        peak = float(np.abs(audio).max()) if len(audio) else 0.0
+    else:
+        peak = max((abs(float(v)) for v in audio), default=0.0)
     dur = len(audio) / SR
     alnum = sum(ch.isalnum() for ch in str(text or ''))
 
     def _rms(a, b):
         window = audio[int(a * SR):max(int(b * SR), int(a * SR) + 1)]
-        return (float(np.sqrt(np.mean(np.square(window))))
-                if len(window) else 0.0)
+        if not len(window):
+            return 0.0
+        if np is not None:
+            return float(np.sqrt(np.mean(np.square(window))))
+        import math as _math
+        return _math.sqrt(sum(float(v) * float(v) for v in window)
+                          / len(window))
 
     fraction, interior_run, count = _subwindow_coverage(
         _rms, 0.0, dur, threshold=0.005)
@@ -3903,8 +4029,20 @@ def decode(path, tempo=1.0, cwd=None, stream_index=None):
     if abs(tempo - 1) > 0.01:
         cmd += ['-filter:a', f'atempo={tempo:.3f}']
     cmd += ['-f', 's16le', '-ar', str(SR), '-ac', '1', '-']
-    import numpy as np
-    return np.frombuffer(run(cmd, cwd, timeout=300), dtype=np.int16).astype(np.float32) / 32768.0
+    raw = run(cmd, cwd, timeout=300)
+    try:
+        import numpy as np
+    except ImportError:
+        # Pre-dependency CI only (build #85): return stdlib samples;
+        # _validate_tts_clip handles both. Production bundle always
+        # ships numpy, so render-path callers keep the ndarray.
+        import array as _array
+        samples = _array.array('h')
+        samples.frombytes(raw[:len(raw) - (len(raw) % 2)])
+        if _array.array('h', [1]).tobytes() != b'\x01\x00':
+            samples.byteswap()  # ffmpeg s16le is little-endian
+        return _array.array('f', (v / 32768.0 for v in samples))
+    return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
 
 def duration(path):
@@ -3923,9 +4061,21 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
                                'để đọc; kiểm tra nhận lời/dịch rồi thử lại.')
     work = Path(work)
     total = duration(source)
-    import numpy as np
+    # ci_check runs before dependencies are installed (build #85):
+    # qa gates call build_dub expecting QualityGateError on bad
+    # clips, so mixing must not crash on missing numpy there.
+    # Stdlib array mixing below mirrors the numpy path; the
+    # production bundle always ships numpy and keeps the fast path.
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    mix = np.zeros(int(total * SR) + SR, dtype=np.float32)
+    if np is not None:
+        mix = np.zeros(int(total * SR) + SR, dtype=np.float32)
+    else:
+        import array as _array
+        mix = _array.array('f', bytes(4 * (int(total * SR) + SR)))
     try:
         bg_volume = float(bg_volume)
     except (TypeError, ValueError):
@@ -4222,9 +4372,12 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
                         'Âm thanh gốc làm nền trống; không xuất video '
                         'thiếu nền đã chọn. Đặt âm lượng nền về 0 nếu '
                         'video thật sự không có tiếng.')
-            else:
+            elif np is not None:
                 bg = bg * bg_volume
                 mix[:min(len(bg), len(mix))] += bg[:len(mix)]
+            else:
+                for _i in range(min(len(bg), len(mix))):
+                    mix[_i] += bg[_i] * bg_volume
     bg_pool.shutdown(wait=False)
     if _synth_exc is not None:
         raise _synth_exc
@@ -4388,9 +4541,14 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         _norm_text = re.sub(r'\s+', ' ',
                             str(seg.get('text') or '')).strip().casefold()
         if len(_norm_text) >= 8:
-            _audio_hash = hashlib.sha256(
-                (np.clip(a, -1, 1) * 32767).astype(np.int16).tobytes()
-            ).hexdigest()
+            if np is not None:
+                _pcm = (np.clip(a, -1, 1) * 32767).astype(np.int16).tobytes()
+            else:
+                import array as _array
+                _pcm = _array.array('h', (
+                    int(max(-1.0, min(1.0, float(v))) * 32767)
+                    for v in a)).tobytes()
+            _audio_hash = hashlib.sha256(_pcm).hexdigest()
             _seen = _clip_audio_seen.get(_audio_hash)
             if _seen and _seen[0] != _norm_text:
                 _evict_tts_cache(clip)
@@ -4423,9 +4581,19 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         if dur > slot:
             a = decode(clip, min(dur / slot, 1.5))  # avoid cutting words off
         # Per-clip loudness normalize so Edge/gTTS clips match in level.
-        rms = float(np.sqrt(np.mean(np.square(a)))) if len(a) else 0.0
+        if np is not None:
+            rms = float(np.sqrt(np.mean(np.square(a)))) if len(a) else 0.0
+        else:
+            import math as _math
+            rms = (_math.sqrt(sum(float(v) * float(v) for v in a) / len(a))
+                   if len(a) else 0.0)
         if rms > 1e-4:
-            a = a * min(2.5, max(0.4, 0.16 / rms))
+            _gain = min(2.5, max(0.4, 0.16 / rms))
+            if np is not None:
+                a = a * _gain
+            else:
+                import array as _array
+                a = _array.array('f', (float(v) * _gain for v in a))
         # Hard no-overlap guard: a still-too-long clip fades out before the
         # next line instead of stacking voices/subtitles out of sync.
         hard = max(0.3, nxt - seg['start'] - 0.03)
@@ -4440,8 +4608,12 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         if len(a) / SR > hard:
             a = a[:int(hard * SR)].copy()
             fade = min(len(a), int(0.08 * SR))
-            if fade:
+            if fade and np is not None:
                 a[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
+            elif fade:
+                for _i in range(fade):
+                    a[len(a) - fade + _i] *= (
+                        1.0 - _i / max(1, fade - 1) if fade > 1 else 0.0)
         st = int(seg['start'] * SR)
         end = min(st + len(a), len(mix))
         if st >= len(mix):
@@ -4449,19 +4621,36 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
                 f'Câu {i + 1} nằm ngoài thời lượng video; '
                 'không xuất video thiếu giọng/phụ đề câu này.')
         if end > st:
-            mix[st:end] += a[:end - st]
+            if np is not None:
+                mix[st:end] += a[:end - st]
+            else:
+                for _i in range(end - st):
+                    mix[st + _i] += a[_i]
             timed.append({**seg, 'voice_end': round(end / SR, 3)})
         else:
             timed.append({**seg, 'voice_end': seg['start']})
-    peak = float(np.abs(mix).max()) if len(mix) else 0.0
+    if np is not None:
+        peak = float(np.abs(mix).max()) if len(mix) else 0.0
+    else:
+        peak = max((abs(float(v)) for v in mix), default=0.0)
     if peak < 0.01:
         raise QualityGateError('Bản trộn lồng tiếng gần như im lặng; '
                                'không đánh dấu hoàn thành.')
     if peak > 0.98:
-        mix *= 0.98 / peak
+        if np is not None:
+            mix *= 0.98 / peak
+        else:
+            import array as _array
+            mix = _array.array('f', (float(v) * 0.98 / peak for v in mix))
     with wave.open(str(out_wav), 'wb') as w:
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(SR)
-        w.writeframes((mix * 32767).astype(np.int16).tobytes())
+        if np is not None:
+            w.writeframes((mix * 32767).astype(np.int16).tobytes())
+        else:
+            import array as _array
+            w.writeframes(_array.array('h', (
+                int(max(-1.0, min(1.0, float(v))) * 32767)
+                for v in mix)).tobytes())
     return timed
 
 
@@ -6932,24 +7121,39 @@ def _glyph_residual(cv2, np, roi, zone=None, orig=None):
     _cands = [(cv2.inRange(gray, lo, hi),
                cv2.inRange(ogray, lo, hi) if ogray is not None else None)
               for lo, hi in ((180, 255), (210, 255), (0, 55), (0, 85))]
-    _sat = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)[:, :, 1]
+    _hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    _sat = _hsv[:, :, 1]
     _osat = cv2.cvtColor(orig, cv2.COLOR_BGR2HSV)[:, :, 1] \
         if orig is not None and orig.shape[:2] == (h, w) else None
     _cands.append((cv2.inRange(_sat, 100, 255),
                    cv2.inRange(_osat, 100, 255)
                    if _osat is not None else None))
+    # Mid-luma candidate: semi-transparent white (alpha ~0.35-0.55
+    # over a dark scene) and flat grey glyphs land at luma 125-205,
+    # between every bright/dark candidate, and shipped readable at
+    # residual 0.0.  Like saturation it counts only as a baseline-
+    # aligned cluster: skin/gradient/foliage mid-luma masses form
+    # no cluster (0.0 on 60 real clean ROIs + synthetic clean).
+    _cands.append((cv2.inRange(gray, 125, 205),
+                   cv2.inRange(ogray, 125, 205)
+                   if ogray is not None else None))
     best = 0.0
     for _ci, (_cand, _ocand) in enumerate(_cands):
         seed, kept = _residual_kept_comps(
             cv2, np, roi, _cand, zone, orig, _ocand)
         if _ci == len(_cands) - 1:
+            # Mid-luma only counts as an aligned glyph cluster.
+            _cl = _aligned_glyph_cluster(kept, h, w)
+            kept = _cl['comps'] if _cl and len(_cl['comps']) >= 3 \
+                else []
+        if _ci == len(_cands) - 2:
             # Saturation only counts as a hue-consistent aligned
             # glyph cluster: saturated background texture (foliage,
             # clothing, synthetic noise bg) forms scattered multi-hue
             # components whose raw area false-failed every 1080p gate
             # frame, while a coloured line's glyphs share one hue
             # (exact in synthetic red/cyan) and one baseline.
-            _hue = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)[:, :, 0]
+            _hue = _hsv[:, :, 0]  # reuse saturation conversion
             _comp_hue = []
             for _x, _y, _cw, _ch, _a in kept:
                 _m = seed[_y:_y + _ch, _x:_x + _cw] > 0
@@ -8993,7 +9197,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                # v41: stride-sampled candidates + overlapped plates
                # change which chunks are plated, so a v40 cached
                # clean must not be reused as if it had them.
-               'version': 'segment-plate-v40-replicate-reuse-mask-v41-stride-overlap-v42-streamselect-v43-vfr-cfr-v44-randn-grain-v45-cpu-alloc-v46-detail-tex-seam-v47-residual-mass-v48-sat-mask-v49-fill-band'}
+               'version': 'segment-plate-v40-replicate-reuse-mask-v41-stride-overlap-v42-streamselect-v43-vfr-cfr-v44-randn-grain-v45-cpu-alloc-v46-detail-tex-seam-v47-residual-mass-v48-sat-mask-v49-fill-band-v50-mid-residual'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'

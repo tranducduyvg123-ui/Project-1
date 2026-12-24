@@ -68,6 +68,13 @@ alone never marks a build final or synced.
       output validators. Full bg 346.6/345.2s with deadline tail
       under contention -- clean rerun still owed; laptop render +
       Luis scoring still decide.
+      Post-5507685 round (audit section 22): clean reruns settle bg
+      -- v50 316.6/345.2s and v51 311.8/345.2s, deadline tail 0/0,
+      residual+natural 284/284 both; mid-luma residual candidate
+      closes semi-transparent/grey glyph blind spot (was 0.0);
+      independent drift measured from output: cue onset -0.33s vs
+      voice, offset linger 0.15-0.83s. Laptop render + Luis
+      scoring still decide.
 - [ ] Batch of several videos with one setting, no per-video tuning,
       consistent voice/subtitles across the batch.
 - [ ] Luis confirms the installed build himself. Only then: final.

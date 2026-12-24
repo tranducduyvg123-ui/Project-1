@@ -809,3 +809,70 @@ Still NOT final: clean contention-free full rerun (bg budget/tail),
 Windows CI build from new commit, all Acer Nitro evidence (NVENC
 total, real API/TTS, UI, batch, Luis confirmation/scoring). Do not
 send a non-final build.
+
+## 22. Clean bg rerun + mid-luma residual + independent drift (2026-12-24, from 5507685)
+
+Clean contention-free full reruns (VDT_CPU_BUDGET=1.5, fresh job/cache,
+qa-vdt-550-next/): v50 (HSV reuse merged) OCR 149.7s, bg 316.6/345.2s,
+deadline tail 0/0, residual 284/284, natural 284/284, LaMa 0 plates
+(slack calc after slow OCR; Telea only, quality unchanged). v51 (with
+mid-luma candidate below) OCR 114.3s, bg 311.8/345.2s, tail 0/0,
+residual 284/284, natural 284/284, LaMa 93. The 346.6s/tail-378s
+result was contention, not budget: margin now ~29-33s. Saturation
+candidate profiled at 6.5ms of 33ms per _glyph_residual call (HSV
+conversions only 1.4ms); identical-output HSV reuse applied in
+_glyph_residual (hue reuses saturation conversion), no quality change.
+
+Adversarial new round found a real blind spot: semi-transparent white
+(alpha 0.35-0.55) and flat grey-140 glyphs sit at mid luma 125-205,
+between every bright/dark candidate, residual 0.0 while readable.
+Fix: mid-luma candidate in _glyph_residual counting only as a
+baseline-aligned cluster >=3 (same discipline as saturation);
+transparent55 0.0687, transparent35 0.0655, grey140 0.0691; clean
+blank/gradient/noise/foliage/skin 0.0 and 60 real clean ROIs 0.0.
+Mask already covered these (coverage 0.22). Cache
+v50-mid-residual. Other adversarial: magenta/orange/green 0.018-0.066,
+skin-bg, rotated 8deg, rainbow-bg pass; tiny 18px passes at tight ROI
+(0.0297, H=44) -- the H=90 failure was unrealistic padding. Known
+residual blind spots, not chased: checkerboard-pattern glyphs and
+vertical stacked text (not burned-subtitle styles; OCR presence/mask
+still apply). Prior adversarial suite still FAILURES: none.
+
+Independent sync drift (drift_e2e.py, mock TTS placed +0.35s offset
+and 1.0s shorter than ASR segments, measured only from output file:
+audio RMS envelope vs burned-subtitle white-pixel band at 25fps):
+voice windows recovered exactly; cue onset 0.33s before voice onset
+(cue follows segment start), cue offset lingers 0.15-0.83s after
+voice_end (reading time). E2E done 32.5s, validators pass.
+Regression 23/23 + ci_check OK.
+
+Still NOT final: Windows CI build from new commit (dispatch via
+Luis's browser), all Acer Nitro evidence (NVENC total, real API/TTS,
+installed UI, batch consistency, Luis confirmation/scoring). Do not
+send a non-final build.
+
+## Build #85 CI failure (2026-12-24) — root cause + fix
+
+Run 51561314278 @ a2c2533 (Piper) failed at "Run CI checks" (~1m, no
+artifact, so no download section). Workflow runs `python ci_check.py`
+BEFORE `pip install`, i.e. stdlib-only. `validate_voice_wav` already
+had a stdlib fallback (build #83), but the newer fail-closed gates did
+not: `_validate_tts_clip` -> `decode()` hard-imported numpy, so a valid
+clip was rejected as "hỏng" (QualityGateError wrapping
+ModuleNotFoundError); behind it, `build_dub` mixing also hard-required
+numpy and crashed qa_check's truncated/silent/dup-clip gates with
+ModuleNotFoundError instead of QualityGateError.
+
+Reproduced locally in a clean venv without numpy (same traceback),
+then fixed without lowering any gate: stdlib twins with identical
+thresholds — `decode` returns array('f') samples, `_validate_tts_clip`
+math stats, `_tts_speech_likeness_problem_stdlib` (pure-Python FFT,
+same envelope/centroid/flatness/ZCR thresholds), `build_dub` array('f')
+mixing. Production bundle ships numpy and keeps the numpy fast path
+unchanged. ci_check guard needles added so the fallback cannot be
+removed silently.
+
+Evidence: clean venv (no numpy) ci_check 23/23 + ci_check OK;
+normal env (numpy) ci_check 23/23 + ci_check OK; py3.11 parse OK.
+Still NOT final: Windows CI build from the pushed commit + Acer Nitro
+evidence remain open.

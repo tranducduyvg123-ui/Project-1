@@ -108,6 +108,12 @@ for needle in ("'sub_font': 'Arial Narrow'","'sub_scale_x': 90",'ScaleX=','Borde
 _reg=(ROOT/'regression_check.py').read_text(encoding='utf-8')
 assert 'SKIP regression: parallel TTS benchmark (numpy not installed yet)' in _reg, 'pre-dependency numpy skip lost'
 assert 'fall back to stdlib PCM stats' in _pipe, 'voice gate numpy-free CI fallback lost (qa_check crashes pre-dependency)'
+# Build #85: ci_check runs BEFORE pip install, so every gate qa_check
+# exercises (_validate_tts_clip/decode/build_dub) needs a stdlib path;
+# hard-requiring numpy rejected valid clips and crashed build_dub.
+for needle in ('_tts_speech_likeness_problem_stdlib','_rfft_mags_stdlib',
+               'Pre-dependency CI only (build #85)'):
+    assert needle in _pipe, f'numpy-free CI fallback lost: {needle}'
 # Packaged GUI reruns must not flash black console windows for ffmpeg/ffprobe
 # or library-internal helpers (yt-dlp post-processing).
 for needle in ('def hidden_subprocess_kwargs','CREATE_NO_WINDOW','STARTF_USESHOWWINDOW','SW_HIDE','_install_hidden_console_popen()','class HiddenConsolePopen(original_popen)'):
