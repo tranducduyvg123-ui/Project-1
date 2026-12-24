@@ -742,3 +742,70 @@ clean), Windows CI build from new commit, and all Acer Nitro
 evidence (NVENC total time, real API/TTS, UI, batch, Luis
 confirmation/scoring of cover naturalness). Do not send a
 non-final build.
+
+## Piper Mihai offline (Luis duyệt 2026-12-24)
+- Chuỗi fallback giọng nam Romania: Edge Emil -> Piper Mihai offline
+  (sherpa-onnx==1.13.8, model vits-piper-ro_RO-mihai-medium ~63MB tải lần
+  đầu vào models/, không đóng gói installer) -> gTTS hạ pitch.
+- Marker `piper-ro-mihai`, bám suốt job, thống nhất giọng cả video ưu tiên
+  Piper; chỉ ro/nam, ép cho giọng nữ fail-closed. PIPER_PREFER=1 ép dùng
+  ngay, PIPER_FALLBACK=0 tắt.
+- sherpa-onnx 2.x bỏ espeak frontend cho Piper VITS (generate rỗng) nên pin
+  1.13.8. Test thật VM: clip ro 3,9s marker đúng. Regression 23/23,
+  ci_check OK, voice-mix gate ALL PASS. Chưa gửi build (Release Gate).
+
+## 21. Residual-mass classification + coloured/karaoke cover (2026-12-24, from 03898ea)
+
+Residual 17 failing frames classified visually (qa-vdt-038-next/,
+fail-t*.jpg, roi-t*.jpg): subtitle removed in every frame. Fails were
+driven by 1-2 large background components (height 38-69px in 90px
+ROI: arm/shirt/table/robe/silhouette/palm print), t237-243 glass-door
+silhouette edge (not lettering), t126 TOILET sign reconstruction blob,
+t153/t308 no subtitle present. Two honest reconstruction-blob fails
+(t171 bright blob, t243 glass fragment). Metric not loosened:
+`_residual_kept_comps` excludes mass components (height >0.60 ROI,
+fill >0.78, width >2.0 height) and unchanged background objects
+matching a loose-mass component in the original ROI (IoU >=0.45,
+median diff <=6, fraction diff>25 <=0.35); aligned clusters >=3 are
+never excluded (tight-ROI bold Latin glyphs). Gate before/after now
+re-judged under the shipped mask's zone. Saturation candidate added
+to residual (red/cyan mid-luma leftover read 0.0 before): hue-
+consistent aligned cluster only, 2-comp cluster counts when area
+>=0.8% ROI (red glyphs merge into 2 blobs).
+
+Diverse production tests found real cover bugs, fixed: karaoke
+highlight rectangle shipped readable 12/12 (wide solid saturated
+rectangle now added to mask); red text shipped readable (saturation
+mask group added, 2-comp cluster no longer outranks dark-outline
+seed, fill band expands to OCR band when component extent <60% ROI
+width). Plate-gate recompute bug (UnboundLocalError, fail-closed)
+found by fullhd case and fixed with regression cases. Cache
+v47-residual-mass-v48-sat-mask-v49-fill-band.
+
+Evidence (VDT_CPU_BUDGET=1.5, fresh job/cache, qa-vdt-038-next/):
+full 383.5s residual 284/284, natural 284/284, blurred 0, absent-
+checked 191, OCR 116.0s/104 boxes, LaMa 93, bg 346.6/345.2s --
+deadline tail at 378s (partial, load 4.0 contended; inpaint cost up
+from saturation candidates, HSV reuse applied after this run, needs
+clean rerun to settle). real90 residual 61/61, natural 61/61,
+bg 79.4/90s. Independent RapidOCR 103 points: clean 2/103 >=2 CJK
+(131.5 carton sign, 175.9 in-scene), no readable original subtitle.
+Diverse (12s each, independent letter count): latin_ro 150->0,
+vertical 720x1280 130->0, fullhd 1920x1080 152->0 (LaMa 46),
+karaoke 187->2, colored 154->0, top_title 116->0, twoline_small
+330->0; gate 12/12 except colored 11/12, natural 12/12 all.
+E2E through jobs.process (mocked transcribe/translate/dub only):
+synthetic Latin 12s done 24.2s, real 60-90s segment done 64.5s;
+voice validator 3/3 and 6/6, subtitle burn 3/3 and 5/5, output
+media 1024x576 h264/aac; sync by timed-segment construction, drift
+not independently measured. Adversarial: leftover Latin/bold/yellow/
+red/cyan/dark/white-on-white/karaoke/small/huge/diacritics residual
+>0.012, mass-only <0.012, degenerate boxes/options finite, plate
+clean/dirty paths -- all pass. Regression 23/23 + ci_check OK
+(one transient Piper fallback unit flake observed once, passed
+isolated and on rerun).
+
+Still NOT final: clean contention-free full rerun (bg budget/tail),
+Windows CI build from new commit, all Acer Nitro evidence (NVENC
+total, real API/TTS, UI, batch, Luis confirmation/scoring). Do not
+send a non-final build.

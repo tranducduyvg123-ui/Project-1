@@ -3305,12 +3305,13 @@ def _tts_job_state(prefer_gtts=False):
         import threading
         prefer_gtts.setdefault('_lock', threading.Lock())
         prefer_gtts.setdefault('prefer_gtts', False)
+        prefer_gtts.setdefault('prefer_piper', False)
         prefer_gtts.setdefault('fallback_logged', False)
         prefer_gtts.setdefault('actual_voice', None)
         prefer_gtts.setdefault('actual_logged', False)
         return prefer_gtts
     import threading
-    return {'prefer_gtts': bool(prefer_gtts), 'fallback_logged': False,
+    return {'prefer_gtts': bool(prefer_gtts), 'prefer_piper': False, 'fallback_logged': False,
             'actual_voice': None, 'actual_logged': False, '_lock': threading.Lock()}
 
 
@@ -3368,6 +3369,125 @@ def _gtts_chunk(text, lang, out, log, label, state=None, gender='female'):
     return None
 
 
+# --- Piper Mihai offline (Luis duyệt 2026-12-24) ---------------------------
+# Giọng nam Romania chạy hoàn toàn offline qua sherpa-onnx, làm lựa chọn/
+# fallback an toàn khi Edge TTS (Emil) lỗi: Edge -> Piper -> gTTS hạ pitch.
+# Model (~63 MB) tải một lần vào thư mục models của app khi dùng lần đầu,
+# không đóng gói vào installer. Tắt bằng PIPER_FALLBACK=0; ép dùng ngay từ
+# đầu (không chờ Edge lỗi) bằng PIPER_PREFER=1 cho ro/nam.
+PIPER_MARKER = 'piper-ro-mihai'
+PIPER_MODEL_URL = ('https://github.com/k2-fsa/sherpa-onnx/releases/download/'
+                   'tts-models/vits-piper-ro_RO-mihai-medium.tar.bz2')
+_PIPER_TTS = None
+_PIPER_LOCK = threading.Lock()
+
+
+def _piper_applicable(lang, gender):
+    return (lang == 'ro' and gender == 'male'
+            and os.environ.get('PIPER_FALLBACK', '1') != '0')
+
+
+def _piper_model_dir():
+    from paths import DATA_DIR
+    return DATA_DIR / 'models' / 'vits-piper-ro_RO-mihai-medium'
+
+
+def _ensure_piper_model(log=None):
+    """Tải + giải nén model Piper một lần; trả thư mục model hoặc None."""
+    d = _piper_model_dir()
+    if (d / 'ro_RO-mihai-medium.onnx').is_file() and (d / 'tokens.txt').is_file():
+        return d
+    import tarfile, urllib.request
+    d.parent.mkdir(parents=True, exist_ok=True)
+    tmp = d.parent / 'vits-piper-ro_RO-mihai-medium.tar.bz2.part'
+    if log:
+        log('Đang tải giọng Piper Mihai offline (~63 MB, chỉ lần đầu)...')
+    req = urllib.request.Request(PIPER_MODEL_URL,
+                                 headers={'User-Agent': 'VideoDubTool'})
+    with urllib.request.urlopen(req, timeout=120) as r, open(tmp, 'wb') as f:
+        while True:
+            block = r.read(1 << 20)
+            if not block:
+                break
+            f.write(block)
+    with tarfile.open(tmp, 'r:bz2') as tf:
+        for m in tf.getmembers():  # chặn path traversal trong archive
+            dest = (d.parent / m.name).resolve()
+            if not str(dest).startswith(str(d.parent.resolve())):
+                raise RuntimeError('Archive model Piper chứa đường dẫn không an toàn')
+        tf.extractall(d.parent)
+    tmp.unlink(missing_ok=True)
+    if not (d / 'ro_RO-mihai-medium.onnx').is_file():
+        raise RuntimeError('Model Piper tải về không đầy đủ')
+    return d
+
+
+def _piper_tts(log=None):
+    global _PIPER_TTS
+    with _PIPER_LOCK:
+        if _PIPER_TTS is None:
+            import sherpa_onnx
+            d = _ensure_piper_model(log)
+            cfg = sherpa_onnx.OfflineTtsConfig(
+                model=sherpa_onnx.OfflineTtsModelConfig(
+                    vits=sherpa_onnx.OfflineTtsVitsModelConfig(
+                        model=str(d / 'ro_RO-mihai-medium.onnx'),
+                        tokens=str(d / 'tokens.txt'),
+                        data_dir=str(d / 'espeak-ng-data')),
+                    num_threads=max(1, min(2, _cpu_budget())),
+                    provider='cpu'))
+            _PIPER_TTS = sherpa_onnx.OfflineTts(cfg)
+        return _PIPER_TTS
+
+
+def _piper_chunk(text, lang, out, log, label, state=None, gender='male'):
+    """Sinh giọng Piper offline; trả marker hoặc None nếu không dùng được."""
+    if not _piper_applicable(lang, gender):
+        return None
+    try:
+        tts = _piper_tts(log)
+        audio = tts.generate(text, sid=0, speed=1.0)
+        samples = getattr(audio, 'samples', None)
+        rate = int(getattr(audio, 'sample_rate', 22050) or 22050)
+        if not samples:
+            raise RuntimeError('Piper không trả về mẫu âm thanh')
+        import numpy as np
+        pcm = (np.clip(np.asarray(samples, dtype=np.float32), -1, 1)
+               * 32767).astype('<i2')
+        wav = out.with_name(f'{out.name}.piper-{os.getpid()}.part.wav')
+        try:
+            with wave.open(str(wav), 'wb') as w:
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+                w.writeframes(pcm.tobytes())
+            tmp = out.with_name(f'{out.name}.piper.part.mp3')
+            run(['ffmpeg', '-v', 'error', '-y', '-i', str(wav),
+                 '-codec:a', 'libmp3lame', '-q:a', '4', str(tmp)])
+            if not _valid_audio(tmp):
+                raise RuntimeError('Piper không tạo được âm thanh hợp lệ')
+            tmp.replace(out)
+        finally:
+            wav.unlink(missing_ok=True)
+        if state is not None:
+            state['prefer_piper'] = True
+            _lock = state.get('_lock'); _should = False
+            if _lock:
+                with _lock:
+                    if log and not state.get('fallback_logged'):
+                        state['fallback_logged'] = True; _should = True
+            elif log and not state.get('fallback_logged'):
+                state['fallback_logged'] = True; _should = True
+            if _should:
+                log(f'CẢNH BÁO GIỌNG: Edge TTS giọng nam không dùng được; đã chuyển '
+                    f'sang Piper Mihai offline cho các câu còn lại. Giọng thực tế: {PIPER_MARKER}.')
+        return PIPER_MARKER
+    except Exception as e:
+        if log:
+            log(f'{label}: Piper Mihai offline không dùng được: '
+                f'{re.sub(chr(92)+"s+", " ", str(e)).strip()[:200]}')
+        return None
+
+
+
 def _synth_chunk(text, voices, out, tries, log, label, lang=None, prefer_gtts=False, tuning=None, gender=None):
     """Thử lần lượt các giọng với thời gian chờ nhân đôi + nhiễu ngẫu nhiên."""
     attempts = int(_env_float('EDGE_TTS_MAX_ATTEMPTS', min(max(tries, 4), 4), 1, 8))  # backend decision is once per job: retry Edge properly before gTTS locks the whole batch
@@ -3377,6 +3497,12 @@ def _synth_chunk(text, voices, out, tries, log, label, lang=None, prefer_gtts=Fa
     # Chặn cứng mọi caller cũ truyền lẫn giọng khác giới.
     voices = [v for v in voices if _voice_gender(lang, v) == gender] or _voice_candidates(lang, gender)
     state = _tts_job_state(prefer_gtts)
+    if _piper_applicable(lang, gender) and (
+            state.get('prefer_piper') or os.environ.get('PIPER_PREFER') == '1'):
+        used = _piper_chunk(text, lang, out, log, label, state=state, gender=gender)
+        if used:
+            return used
+        state['prefer_piper'] = False  # Piper hỏng: rơi xuống Edge/gTTS, không kẹt
     if state['prefer_gtts'] and lang:  # Edge đã hỏng ở câu trước: bám gTTS cả job
         used = _gtts_chunk(text, lang, out, log, label, state=state, gender=gender)
         if used:
@@ -3403,7 +3529,10 @@ def _synth_chunk(text, voices, out, tries, log, label, lang=None, prefer_gtts=Fa
                 log(f'{label}: giọng {voice} bị dịch vụ đóng kết nối/lỗi tạm thời '
                     f'(lần {attempt}/{attempts}), chờ {delay:.0f} giây rồi thử giọng {nxt}.')
             time.sleep(delay)
-    if lang:  # Edge failed: switch once; shared state keeps gTTS sticky for job
+    if lang:  # Edge failed: Piper offline (ro/nam) trước, rồi mới gTTS
+        used = _piper_chunk(text, lang, out, log, label, state=state, gender=gender)
+        if used:
+            return used
         used = _gtts_chunk(text, lang, out, log, label, state=state, gender=gender)
         if used:
             return used
@@ -3669,8 +3798,13 @@ def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọ
         if not cand: cand = _voice_candidates(lang, gender)
     state = _tts_job_state(prefer_gtts)
     marker = _gtts_marker(lang, gender) if lang else None
+    extra_markers = {marker} | ({PIPER_MARKER} if _piper_applicable(lang, gender) else set())
     if force_voice:
-        if str(force_voice).startswith('gtts-'):
+        if force_voice == PIPER_MARKER:
+            if not _piper_applicable(lang, gender):
+                raise ValueError(f'Giọng Piper ép buộc không khớp ngôn ngữ/giới: {force_voice}')
+            state['prefer_piper'] = True
+        elif str(force_voice).startswith('gtts-'):
             if force_voice != marker:
                 raise ValueError(f'Giọng gTTS ép buộc không khớp ngôn ngữ/giới: {force_voice}')
             state['prefer_gtts'] = True
@@ -3683,7 +3817,7 @@ def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọ
     cached_voices = _voice_set(cached_voice)
     if _valid_audio(out) and cached_voices and (
             (force_voice and cached_voices != {force_voice})
-            or any(v not in cand and v != marker for v in cached_voices)):
+            or any(v not in cand and v not in extra_markers for v in cached_voices)):
         # Cache cũ có thể chứa giọng khác giới/lẫn giọng do lỗi dự
         # phòng trước đây; xóa cả đoạn con để retry không nối lại.
         _evict_tts_cache(out)
@@ -3704,8 +3838,11 @@ def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọ
         if cached_voices:
             if any(v.startswith('gtts-') for v in cached_voices):
                 state['prefer_gtts'] = True
+            if PIPER_MARKER in cached_voices:
+                state['prefer_piper'] = True
             return set(cached_voices)
-        return {marker} if state['prefer_gtts'] and marker else {cand[0]}
+        return ({PIPER_MARKER} if state.get('prefer_piper') else
+                {marker} if state['prefer_gtts'] and marker else {cand[0]})
     chunks = _tts_chunks(text)
     if not chunks or not re.search(r'[^\W_]', text, re.UNICODE):
         raise RuntimeError(f'{label} không có nội dung đọc được (chỉ có dấu câu/ký tự đặc biệt).')
@@ -3716,7 +3853,8 @@ def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọ
         return _voice_set(used)
     parts = []
     used_voices = set()
-    last_voice = marker if state['prefer_gtts'] and marker else cand[0]
+    last_voice = (PIPER_MARKER if state.get('prefer_piper')
+                  else marker if state['prefer_gtts'] and marker else cand[0])
     for idx, chunk in enumerate(chunks):
         digest = hashlib.sha256(chunk.encode('utf-8')).hexdigest()[:12]
         part = out.with_name(f'{out.stem}.part{idx + 1}-{digest}.mp3')
@@ -3737,6 +3875,8 @@ def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọ
             used_voices |= saved_part_voices
             if any(v.startswith('gtts-') for v in saved_part_voices):
                 state['prefer_gtts'] = True
+            if PIPER_MARKER in saved_part_voices:
+                state['prefer_piper'] = True
             if len(saved_part_voices) == 1:
                 last_voice = next(iter(saved_part_voices))
         else:  # đoạn đã xong từ lần chạy trước được giữ lại ở trên
@@ -3858,11 +3998,14 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
             saved_voices = _read_voice_file(voice_file)
             if saved_voices and any(
                     v not in candidates and v != _gtts_marker(lang, gender)
+                    and v != PIPER_MARKER
                     for v in saved_voices):
                 clip.unlink(missing_ok=True); voice_file.unlink(missing_ok=True)
                 was_cached = False; saved_voices = set()
             if any(v.startswith('gtts-') for v in saved_voices):
                 tts_state['prefer_gtts'] = True
+            if PIPER_MARKER in saved_voices:
+                tts_state['prefer_piper'] = True
         if was_cached:
             # LRU touch: cache eviction (paths.evict_caches) orders by
             # mtime, so a hit must refresh it or a clip reused by every
@@ -3914,7 +4057,7 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         # Start from the voice already locked for this video, not from
         # candidate[0] again: per-line fallback rotation (en has 3
         # same-gender voices) otherwise mixes Edge voices line to line.
-        if force_voice and not str(force_voice).startswith('gtts-'):
+        if force_voice and not str(force_voice).startswith('gtts-') and force_voice != PIPER_MARKER:
             cand_local = [force_voice]
         elif voices_override:
             cand_local = list(voices_override)
@@ -3922,6 +4065,8 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
             cand_local = list(candidates)
         if force_voice and str(force_voice).startswith('gtts-'):
             tts_state['prefer_gtts'] = True
+        if force_voice == PIPER_MARKER:
+            tts_state['prefer_piper'] = True
         _actual = tts_state.get('actual_voice')
         if not voices_override and not force_voice and _actual in cand_local:
             cand_local = cand_local[cand_local.index(_actual):] + \
@@ -4101,14 +4246,19 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
             raise QualityGateError(
                 f'Không xác định được giọng của câu {_i + 1}; không '
                 'xuất video có thể lẫn giọng. Bấm Thử lại.')
-    _marker = _gtts_marker(lang, gender)
+    _marker = (PIPER_MARKER if PIPER_MARKER in _used_union()
+               else _gtts_marker(lang, gender))
     _used_voices = _used_union()
-    if any(v.startswith('gtts-') for v in _used_voices) and \
+    if (PIPER_MARKER in _used_voices
+            or any(v.startswith('gtts-') for v in _used_voices)) and \
             len(_used_voices) > 1:
-        log('Phát hiện lẫn giọng Edge/gTTS trong cùng video; tạo lại các '
+        log('Phát hiện lẫn giọng Edge/gTTS/Piper trong cùng video; tạo lại các '
             'câu chưa thuần gTTS bằng gTTS để thống nhất một giọng từ '
             'đầu tới cuối.')
-        tts_state['prefer_gtts'] = True
+        if _marker == PIPER_MARKER:
+            tts_state['prefer_piper'] = True
+        else:
+            tts_state['prefer_gtts'] = True
         _redo = {}
         for item in items:
             i, seg, text, clip, saved_voices, was_cached, plan = item
@@ -4118,7 +4268,7 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
                 continue
             key = str(clip_now)
             if key not in _redo:
-                gclip = clip_now.with_name(clip_now.stem + '-gtts.mp3')
+                gclip = clip_now.with_name(clip_now.stem + ('-piper.mp3' if _marker == PIPER_MARKER else '-gtts.mp3'))
                 # Redo through synth_item so multi-clause lines keep their
                 # clause pauses/prosody instead of one flat gTTS read.
                 _gi, _gclip, used_g, _gw = synth_item(
@@ -4128,11 +4278,10 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
                 # stale Edge clause part) the redo can come back Edge
                 # or still mixed; that must fail closed, not ship the
                 # mix the gate was trying to remove.
-                if used_g != {_marker} or not all(
-                        v.startswith('gtts-') for v in used_g):
+                if used_g != {_marker}:
                     _evict_tts_cache(gclip)
                     raise QualityGateError(
-                        'Không thống nhất được một giọng gTTS cho cả '
+                        'Không thống nhất được một giọng dự phòng gTTS/Piper cho cả '
                         f'video (câu {i + 1} tạo lại vẫn dùng '
                         f'{sorted(used_g)}); không xuất video lẫn giọng. '
                         'Bấm Thử lại.')
@@ -4143,7 +4292,7 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         _used_voices = _used_union()
         if _used_voices != {_marker}:
             raise QualityGateError(
-                'Sau khi tạo lại gTTS video vẫn lẫn giọng '
+                'Sau khi tạo lại giọng dự phòng video vẫn lẫn giọng '
                 f'{sorted(_used_voices)}; không xuất video lẫn giọng. '
                 'Bấm Thử lại.')
     # Same consistency rule within Edge: cached/fallback lines (or a
@@ -4155,7 +4304,7 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
     _edge_counts = _Counter()
     for _c, _u in results.values():
         for _v in _voice_set(_u):
-            if not _v.startswith('gtts-'):
+            if not _v.startswith('gtts-') and _v != PIPER_MARKER:
                 _edge_counts[_v] += 1
     if len(_edge_counts) > 1:
         _top = max(_edge_counts.values())
@@ -6232,6 +6381,13 @@ def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
     candidates = [cv2.inRange(gray, t, 255) for t in (140, 165, 195)]
     candidates += [cv2.inRange(gray, 0, t) for t in (45, 70, 95)]
+    # Saturation group: red/green glyph cores at mid luma seed no
+    # luma candidate (dark outline components merge, cluster None,
+    # mask covered 7% and the red line shipped readable).  Ranked by
+    # the same aligned-cluster score, so white text on saturated
+    # background still wins through its bright cluster.
+    _hsv_mask = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    candidates.append(cv2.inRange(_hsv_mask[:, :, 1], 100, 255))
     scored = [_glyph_components(cv2, np, c, h, w, strict=True)
               for c in candidates]
     # Rank candidates by their baseline-aligned glyph cluster, not raw
@@ -6242,10 +6398,15 @@ def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
     clusters = [_aligned_glyph_cluster(item[2], h, w) for item in scored]
     # Secondary rank is position-weighted area, not raw area: with no
     # aligned cluster (single-glyph line) raw area chose clothing.
-    rank = [(clusters[i]['score'] if clusters[i] else 0.0,
+    # A 2-component cluster is weak evidence: red glyphs merge into
+    # two saturation blobs at the line's right end, and letting that
+    # cluster outrank the dark-outline seed (position score 1817 vs
+    # 893) restricted the mask to those blobs and shipped the line.
+    rank = [(clusters[i]['score']
+             if clusters[i] and len(clusters[i]['comps']) >= 3 else 0.0,
              _glyph_position_score(item[2], h, w))
             for i, item in enumerate(scored)]
-    groups = ((0, 1, 2), (3, 4, 5))
+    groups = ((0, 1, 2), (3, 4, 5), (6,))
     group = max(groups, key=lambda g: max(rank[i] for i in g))
     best_i = max(group, key=lambda i: rank[i])
     seed, score, comps = scored[best_i]
@@ -6363,6 +6524,19 @@ def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
             # inter-glyph outline fragments while keeping background
             # texture between glyphs.
             mask = cv2.dilate(mask, np.ones((3, 7), np.uint8))
+            # Component extent far narrower than the OCR line ROI:
+            # merged coloured glyphs seed only part of the line
+            # (red line mask covered x375-759 of an 822px ROI and
+            # shipped the left half readable).  The OCR box already
+            # bounds the line, so fill its band at the components'
+            # vertical extent instead of trusting partial seeds.
+            _fx0 = min(c[0] for c in comps)
+            _fx1 = max(c[0] + c[2] for c in comps)
+            if _fx1 - _fx0 < 0.6 * w:
+                _fy0 = max(0, min(c[1] for c in comps) - pad_y)
+                _fy1 = min(h - 1, max(c[1] + c[3] for c in comps) + pad_y)
+                cv2.rectangle(mask, (int(0.04 * w), _fy0),
+                              (int(0.96 * w), _fy1), 255, -1)
         else:
             inset_y = max(1, round(h * 0.06))
             cv2.rectangle(mask, (0, inset_y), (w - 1, h - 1 - inset_y), 255, -1)
@@ -6385,6 +6559,78 @@ def _text_glyph_mask(cv2, np, roi, fill_boxes=False):
             for (mx0, my0, mx1, my1) in missing:
                 cv2.rectangle(mask, (mx0, my0), (mx1, my1), 255, -1)
         cap = INPAINT_MAX_MASK_COVERAGE
+    # Karaoke highlight: a saturated solid rectangle behind one word
+    # of the line is not a glyph component in any luma candidate, so
+    # the mask covered the plain words and shipped the highlighted
+    # word fully readable (diverse karaoke case, 12/12 gate fails).
+    # A wide solid saturated rectangle overlapping the mask band and
+    # adjacent to the mask extent is highlight, not background: mask
+    # its whole box.  Scattered saturated texture fails the solid/
+    # wide/adjacent geometry.
+    _mys, _mxs = np.where(mask > 0)
+    if len(_mys):
+        # Coloured glyph cores (red/cyan at mid luma) are not in any
+        # luma seed; a hue-consistent aligned saturation cluster in
+        # the mask band is the coloured line itself -- mask its
+        # strokes too, or cyan fragments ship (diverse colored case).
+        _hsv0 = _hsv_mask
+        _sseed0, _ss0, _scomps0 = _glyph_components(
+            cv2, np, cv2.inRange(_hsv0[:, :, 1], 100, 255), h, w,
+            strict=True)
+        _hues0 = []
+        for _cx, _cy, _cw, _ch, _ca in _scomps0:
+            _m0 = _sseed0[_cy:_cy + _ch, _cx:_cx + _cw] > 0
+            _hues0.append(float(np.median(
+                _hsv0[_cy:_cy + _ch, _cx:_cx + _cw, 0][_m0]))
+                if _m0.any() else -1.0)
+        _subset0 = []
+        for _hv in _hues0:
+            if _hv < 0:
+                continue
+            _cand0 = [_scomps0[_j] for _j, _hv2 in enumerate(_hues0)
+                      if _hv2 >= 0 and min(abs(_hv2 - _hv),
+                                           180 - abs(_hv2 - _hv)) <= 12]
+            if len(_cand0) > len(_subset0):
+                _subset0 = _cand0
+        _cl0 = _aligned_glyph_cluster(_subset0, h, w) \
+            if len(_subset0) >= 3 else None
+        if _cl0 and len(_cl0['comps']) >= 3:
+            _band0 = np.zeros((h, w), np.uint8)
+            for _cx, _cy, _cw, _ch, _ca in _cl0['comps']:
+                cv2.rectangle(_band0, (_cx, _cy),
+                              (min(w - 1, _cx + _cw),
+                               min(h - 1, _cy + _ch)), 255, -1)
+            _add0 = cv2.bitwise_and(_sseed0, _band0)
+            mask = cv2.bitwise_or(
+                mask, cv2.dilate(_add0, np.ones((7, 7), np.uint8)))
+            _mys, _mxs = np.where(mask > 0)
+        # Raw components, not glyph geometry: the rectangle is wider
+        # than any glyph cap and merges with saturated background.
+        _hsv = _hsv_mask
+        _n, _lab, _stats, _cen = cv2.connectedComponentsWithStats(
+            cv2.inRange(_hsv[:, :, 1], 160, 255), 8)
+        for _li in range(1, _n):
+            _cx, _cy, _cw, _ch, _ca = [int(v) for v in _stats[_li]]
+            if (_cw < 2.2 * _ch or _ca < 0.70 * _cw * _ch
+                    or not (0.25 * h <= _ch <= 0.95 * h)):
+                continue
+            _voverlap = min(_cy + _ch, int(_mys.max()) + 1) \
+                - max(_cy, int(_mys.min()))
+            _hgap = max(int(_mxs.min()) - (_cx + _cw),
+                        _cx - (int(_mxs.max()) + 1), 0)
+            if _voverlap < 0.5 * _ch or _hgap > 1.5 * _ch:
+                continue
+            _comp = _lab[_cy:_cy + _ch, _cx:_cx + _cw] == _li
+            _hues = _hsv[_cy:_cy + _ch, _cx:_cx + _cw, 0][_comp]
+            _med = float(np.median(_hues))
+            _hue_frac = float(np.mean(
+                np.minimum(np.abs(_hues.astype(np.float32) - _med),
+                           180 - np.abs(_hues.astype(np.float32) - _med))
+                <= 12))
+            if _hue_frac >= 0.55:
+                cv2.rectangle(mask, (_cx, _cy),
+                              (min(w - 1, _cx + _cw),
+                               min(h - 1, _cy + _ch)), 255, -1)
     if not _validate_inpaint_mask(mask, roi.shape, max_coverage=cap):
         return None
     return mask
@@ -6544,30 +6790,197 @@ def _presence_at_scale(cv2, np, small, _gray=None, _precomp=None):
     return False
 
 
-def _glyph_residual(cv2, np, roi, zone=None):
+def _mass_like_comp(comp, h, w, loose=False):
+    """Background-mass geometry: too tall/solid/wide to be a glyph.
+
+    Subtitle glyphs in a padded line ROI are ~0.26-0.56 of ROI height
+    (strict cluster bar), hollow-stroke fill and roughly square.  The
+    17 residual gate failures left on Luis's 383.5s video at v46 were
+    1-2 such masses each (arm/shirt/table/robe/silhouette, height
+    38-69px in a 90px ROI, subtitle already gone, independent OCR
+    clean); counting them made escalation re-inpaint 4x chasing
+    background it must not erase.  ``loose`` is only for matching an
+    unchanged background object against the original ROI.
+    """
+    x, _y, cw, ch, area = comp
+    fill = area / max(1, cw * ch)
+    if loose:
+        return (ch > 0.42 * h or fill > 0.62 or cw > 1.6 * ch
+                or ((x <= 1 or x + cw >= w - 1) and ch > 0.40 * h))
+    return ch > 0.60 * h or fill > 0.78 or cw > 2.0 * ch
+
+
+def _comp_iou(a, b):
+    x0, y0 = max(a[0], b[0]), max(a[1], b[1])
+    x1 = min(a[0] + a[2], b[0] + b[2])
+    y1 = min(a[1] + a[3], b[1] + b[3])
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    inter = (x1 - x0) * (y1 - y0)
+    return inter / max(1, a[2] * a[3] + b[2] * b[3] - inter)
+
+
+def _residual_kept_comps(cv2, np, roi, cand, zone, orig, orig_cand):
+    """Glyph-like components of one polarity candidate that are not
+    background mass and not an unchanged background object.
+
+    A component matching a loose-mass component in the original ROI
+    at the same place with (near-)identical pixels is scene content
+    the cover correctly left alone (robe fold, palm print, glass-door
+    silhouette).  A leftover glyph the cover touched has changed
+    pixels; a reconstruction blob matches nothing in the original.
+    Both still count -- this must never hide readable text.
+    """
+    h, w = roi.shape[:2]
+    seed, _score, comps = _glyph_components(cv2, np, cand, h, w,
+                                            strict=True)
+    if not comps:
+        return seed, []
+    allowed = None
+    if zone is not None and zone.shape[:2] == (h, w):
+        allowed = cv2.dilate(zone, np.ones((15, 15), np.uint8)) > 0
+
+    def _in_zone(c):
+        return allowed is None or allowed[min(h - 1, c[1] + c[3] // 2),
+                                           min(w - 1, c[0] + c[2] // 2)]
+
+    # Cluster rescue: a baseline-aligned cluster of >=3 similar
+    # components is a text line even in a tight ROI where each glyph
+    # is >0.60 of ROI height (bold Latin / karaoke); mass exclusion
+    # must never hide it.  Background masses are 1-2 lone components.
+    _cluster = _aligned_glyph_cluster(comps, h, w)
+    _cluster_comps = set()
+    if _cluster and len(_cluster['comps']) >= 3:
+        _cluster_comps = {tuple(c) for c in _cluster['comps']}
+    orig_mass = []
+    if orig is not None and orig_cand is not None \
+            and orig.shape[:2] == (h, w):
+        # The gate re-judges the same original ROI for before/after/
+        # every escalation candidate; cache its components per
+        # candidate polarity (checksum guards id reuse).
+        _cache = getattr(_residual_kept_comps, '_orig_cache', None)
+        if _cache is None:
+            _cache = _residual_kept_comps._orig_cache = {}
+        _key = (id(orig), h, w,
+                hash(orig[::4, ::4].tobytes()),
+                hash(orig_cand[::2, ::2].tobytes()))
+        _hit = _cache.get(_key)
+        if _hit is None:
+            _os, _osc, ocomps = _glyph_components(
+                cv2, np, orig_cand, h, w, strict=True)
+            _ocluster = _aligned_glyph_cluster(ocomps, h, w)
+            _ocluster_comps = ({tuple(c) for c in _ocluster['comps']}
+                               if _ocluster
+                               and len(_ocluster['comps']) >= 3 else set())
+            _hit = [c for c in ocomps
+                    if _mass_like_comp(c, h, w, loose=True)
+                    and tuple(c) not in _ocluster_comps]
+            if len(_cache) > 64:
+                _cache.clear()
+            _cache[_key] = _hit
+        orig_mass = [c for c in _hit if _in_zone(c)]
+    kept = []
+    for c in comps:
+        if not _in_zone(c):
+            continue
+        if tuple(c) in _cluster_comps:
+            kept.append(c)
+            continue
+        if _mass_like_comp(c, h, w):
+            continue
+        if orig_mass and any(_comp_iou(c, m) >= 0.45 for m in orig_mass):
+            x, y, cw, ch, _a = c
+            sub_seed = seed[y:y + ch, x:x + cw] > 0
+            if sub_seed.any():
+                diff = np.abs(roi[y:y + ch, x:x + cw].astype(np.int16)
+                              - orig[y:y + ch, x:x + cw].astype(np.int16)
+                              ).max(axis=2)[sub_seed]
+                # Mostly-unchanged: a mass whose edge the mask grazed
+                # (t278 shirt) is still background; a leftover glyph
+                # the cover worked on changed across its strokes.
+                if float(np.median(diff)) <= 6.0 and \
+                        float(np.mean(diff > 25)) <= 0.35:
+                    continue  # unchanged background object
+        kept.append(c)
+    return seed, kept
+
+
+def _glyph_residual(cv2, np, roi, zone=None, orig=None):
     """Fraction of ROI still covered by glyph-like seed components.
 
     With ``zone`` (the segment mask) only residual inside its dilation
     counts: striped walls / packaging print elsewhere in the ROI are
     background, and counting them made the gate escalate segments
     whose glyphs were already gone (identical residual for every
-    strategy at 36s/134s on Luis's video).
+    strategy at 36s/134s on Luis's video).  Background-mass
+    components and unchanged background objects (see
+    _residual_kept_comps) never count; leftover glyphs and
+    reconstruction blobs still do.
     """
     h, w = roi.shape[:2]
     if h < 8 or w < 16:
         return 0.0
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    ogray = cv2.cvtColor(orig, cv2.COLOR_BGR2GRAY) \
+        if orig is not None and orig.shape[:2] == (h, w) else None
     allowed = None
     if zone is not None and zone.shape[:2] == (h, w):
         allowed = cv2.dilate(zone, np.ones((15, 15), np.uint8)) > 0
+    # Saturation candidate: red/cyan/green glyphs sit at mid luma
+    # (~110-165) and were invisible to every luma candidate, so a
+    # readable coloured line passed the gate at residual 0.0.
+    _cands = [(cv2.inRange(gray, lo, hi),
+               cv2.inRange(ogray, lo, hi) if ogray is not None else None)
+              for lo, hi in ((180, 255), (210, 255), (0, 55), (0, 85))]
+    _sat = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)[:, :, 1]
+    _osat = cv2.cvtColor(orig, cv2.COLOR_BGR2HSV)[:, :, 1] \
+        if orig is not None and orig.shape[:2] == (h, w) else None
+    _cands.append((cv2.inRange(_sat, 100, 255),
+                   cv2.inRange(_osat, 100, 255)
+                   if _osat is not None else None))
     best = 0.0
-    for cand in [cv2.inRange(gray, t, 255) for t in (180, 210)] + \
-            [cv2.inRange(gray, 0, t) for t in (55, 85)]:
-        seed, _score, comps = _glyph_components(cv2, np, cand, h, w, strict=True)
-        if comps:
+    for _ci, (_cand, _ocand) in enumerate(_cands):
+        seed, kept = _residual_kept_comps(
+            cv2, np, roi, _cand, zone, orig, _ocand)
+        if _ci == len(_cands) - 1:
+            # Saturation only counts as a hue-consistent aligned
+            # glyph cluster: saturated background texture (foliage,
+            # clothing, synthetic noise bg) forms scattered multi-hue
+            # components whose raw area false-failed every 1080p gate
+            # frame, while a coloured line's glyphs share one hue
+            # (exact in synthetic red/cyan) and one baseline.
+            _hue = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)[:, :, 0]
+            _comp_hue = []
+            for _x, _y, _cw, _ch, _a in kept:
+                _m = seed[_y:_y + _ch, _x:_x + _cw] > 0
+                _comp_hue.append(float(np.median(
+                    _hue[_y:_y + _ch, _x:_x + _cw][_m])) if _m.any()
+                    else -1.0)
+            _best_subset = []
+            for _i, _hv in enumerate(_comp_hue):
+                if _hv < 0:
+                    continue
+                _subset = [kept[_j] for _j, _hv2 in enumerate(_comp_hue)
+                           if _hv2 >= 0 and min(abs(_hv2 - _hv),
+                                                180 - abs(_hv2 - _hv)) <= 12]
+                if len(_subset) > len(_best_subset):
+                    _best_subset = _subset
+            _cl = _aligned_glyph_cluster(_best_subset, h, w) \
+                if len(_best_subset) >= 2 else None
+            # Red glyphs merge into 2 saturation blobs (area ~2.8%
+            # of ROI); a 2-comp hue-consistent cluster that large is
+            # text, not texture.  Small 2-comp subsets stay excluded.
+            kept = _cl['comps'] if _cl and (
+                len(_cl['comps']) >= 3
+                or sum(c[4] for c in _cl['comps']) >= 0.008 * h * w) \
+                else []
+        area = 0
+        for x, y, cw, ch, _a in kept:
+            sub = seed[y:y + ch, x:x + cw]
             if allowed is not None:
-                seed = np.where(allowed, seed, 0)
-            best = max(best, float(np.mean(seed > 0)))
+                sub = np.where(allowed[y:y + ch, x:x + cw], sub, 0)
+            area += int(np.count_nonzero(sub))
+        best = max(best, area / (h * w))
     return best
 
 
@@ -6593,30 +7006,29 @@ def _band_zone(np, mask):
     return zone
 
 
-def _outline_residual(cv2, np, roi, zone=None):
+def _outline_residual(cv2, np, roi, zone=None, orig=None):
     """Aligned-cluster residual: catches the embossed outline ghost.
 
     _glyph_residual counts strict seed components; the dark outline
     left after core removal forms no strict seed, so the gate reported
     256/259 while whole lines stayed OCR-readable (330s/370s).  The
     outline does form a baseline-aligned cluster, like the glyphs it
-    came from.  Returns cluster area fraction of the ROI.
+    came from.  Returns cluster area fraction of the ROI.  Same
+    background-mass / unchanged-object exclusion as _glyph_residual:
+    at t278 the outline residual was two shirt masses, not a ghost.
     """
     h, w = roi.shape[:2]
     if h < 8 or w < 16:
         return 0.0
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    ogray = cv2.cvtColor(orig, cv2.COLOR_BGR2GRAY) \
+        if orig is not None and orig.shape[:2] == (h, w) else None
     best = 0.0
-    for cand in (cv2.inRange(gray, 180, 255), cv2.inRange(gray, 0, 85),
-                 cv2.inRange(gray, 0, 140)):
-        _seed, _score, comps = _glyph_components(cv2, np, cand, h, w,
-                                                 strict=True)
-        if zone is not None and zone.shape[:2] == (h, w):
-            allowed = cv2.dilate(zone, np.ones((15, 15), np.uint8)) > 0
-            comps = [c for c in comps
-                     if allowed[min(h - 1, c[1] + c[3] // 2),
-                                min(w - 1, c[0] + c[2] // 2)]]
-        cluster = _aligned_glyph_cluster(comps, h, w, strict=True)
+    for lo, hi in ((180, 255), (0, 85), (0, 140)):
+        _seed, kept = _residual_kept_comps(
+            cv2, np, roi, cv2.inRange(gray, lo, hi), zone, orig,
+            cv2.inRange(ogray, lo, hi) if ogray is not None else None)
+        cluster = _aligned_glyph_cluster(kept, h, w, strict=True)
         if cluster:
             best = max(best, sum(c[4] for c in cluster['comps']) / (h * w))
     return best
@@ -8132,10 +8544,10 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             # a plate that leaves glyph residual falls through to Telea.
             quality['checked'] += 1
             _gz = _band_zone(np, frag_zone)
-            before = max(_glyph_residual(cv2, np, roi, zone=_gz),
-                         _outline_residual(cv2, np, roi, zone=_gz))
-            after = max(_glyph_residual(cv2, np, fixed, zone=_gz),
-                        _outline_residual(cv2, np, fixed, zone=_gz))
+            before = max(_glyph_residual(cv2, np, roi, zone=_gz, orig=roi),
+                         _outline_residual(cv2, np, roi, zone=_gz, orig=roi))
+            after = max(_glyph_residual(cv2, np, fixed, zone=_gz, orig=roi),
+                        _outline_residual(cv2, np, fixed, zone=_gz, orig=roi))
             # Same bar as the Telea gate: 0.035 absolute never fired
             # for a short line in a wide ROI, so a stale plate from
             # the previous interval shipped the new line readable
@@ -8306,8 +8718,8 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     quality['tail_checked'] = int(
                         quality.get('tail_checked') or 0) + 1
                 _gz = _band_zone(np, seg.get('mask'))
-                before = max(_glyph_residual(cv2, np, roi, zone=_gz),
-                             _outline_residual(cv2, np, roi, zone=_gz))
+                before = max(_glyph_residual(cv2, np, roi, zone=_gz, orig=roi),
+                             _outline_residual(cv2, np, roi, zone=_gz, orig=roi))
                 # Judge the frame that actually ships: fragment cleanup
                 # runs after this gate, and escalation below redoes the
                 # same frame.  Counting the pre-escalation residual as
@@ -8315,8 +8727,8 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                 # 91.6% final-residual on Luis's 383s video).
                 fixed = _fragment_cleanup(cv2, np, fixed, _frag_zone(cv2, np, seg))
                 state['_frag_done'] = True
-                after = max(_glyph_residual(cv2, np, fixed, zone=_gz),
-                            _outline_residual(cv2, np, fixed, zone=_gz))
+                after = max(_glyph_residual(cv2, np, fixed, zone=_gz, orig=roi),
+                            _outline_residual(cv2, np, fixed, zone=_gz, orig=roi))
                 attempts = 0
                 # 4 attempts so glyph->fill->full->wide->glyph_dil is
                 # reachable; a rejected candidate restores the prior
@@ -8398,8 +8810,8 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                         break
                     cand = _fragment_cleanup(cv2, np, cand, _frag_zone(cv2, np, seg))
                     _gz = _band_zone(np, seg.get('mask'))
-                    cand_after = max(_glyph_residual(cv2, np, cand, zone=_gz),
-                                     _outline_residual(cv2, np, cand, zone=_gz))
+                    cand_after = max(_glyph_residual(cv2, np, cand, zone=_gz, orig=roi),
+                                     _outline_residual(cv2, np, cand, zone=_gz, orig=roi))
                     _cand_nat = _cover_naturalness(cv2, np, cand,
                                                    seg.get('mask'))
                     if cand_after < after or (
@@ -8420,6 +8832,7 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                 # redo at full-res radius-2 and keep that strategy
                 # for the segment.  Accept only if naturalness
                 # passes without giving readability back.
+                _nat_cands_tried = False
                 _nat = _cover_naturalness(cv2, np, fixed, seg.get('mask'))
                 if (_nat is not None and not _nat[0]
                         and seg['strategy'] in ('glyph', 'fill',
@@ -8432,6 +8845,7 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     # natural pass that gives no readability back;
                     # rejected candidates restore mask/strategy.
                     _nat_cands = []
+                    _nat_cands_tried = True
                     if not seg.get('full_telea') \
                             and seg['strategy'] != 'glyph_dil':
                         _nat_cands.append(('full', seg['mask'],
@@ -8467,8 +8881,8 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                             _frag_zone(cv2, np, seg))
                         _gz = _band_zone(np, _cmask)
                         cand_after = max(
-                            _glyph_residual(cv2, np, cand, zone=_gz),
-                            _outline_residual(cv2, np, cand, zone=_gz))
+                            _glyph_residual(cv2, np, cand, zone=_gz, orig=roi),
+                            _outline_residual(cv2, np, cand, zone=_gz, orig=roi))
                         _cand_nat = _cover_naturalness(
                             cv2, np, cand, _cmask)
                         if (_cand_nat is not None and _cand_nat[0]
@@ -8481,6 +8895,22 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                                     else 'telea_glyph'] += 1
                             break
                         seg['mask'], seg['strategy'] = _prev
+                if attempts or _nat_cands_tried:
+                    # Escalation judged candidates under their own
+                    # mask zones; a rejected candidate restored the
+                    # prior mask but left _gz/after from its zone, so
+                    # the shipped frame could fail on a zone it does
+                    # not ship with (t278 shirt masses).  Re-judge
+                    # before/after under the shipped mask's zone.
+                    _gz = _band_zone(np, seg.get('mask'))
+                    before = max(
+                        _glyph_residual(cv2, np, roi, zone=_gz, orig=roi),
+                        _outline_residual(cv2, np, roi, zone=_gz,
+                                          orig=roi))
+                    after = max(
+                        _glyph_residual(cv2, np, fixed, zone=_gz, orig=roi),
+                        _outline_residual(cv2, np, fixed, zone=_gz,
+                                          orig=roi))
                 if _nat is not None:
                     quality['natural_checked'] = int(
                         quality.get('natural_checked') or 0) + 1
@@ -8563,7 +8993,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                # v41: stride-sampled candidates + overlapped plates
                # change which chunks are plated, so a v40 cached
                # clean must not be reused as if it had them.
-               'version': 'segment-plate-v40-replicate-reuse-mask-v41-stride-overlap-v42-streamselect-v43-vfr-cfr-v44-randn-grain-v45-cpu-alloc-v46-detail-tex-seam'}
+               'version': 'segment-plate-v40-replicate-reuse-mask-v41-stride-overlap-v42-streamselect-v43-vfr-cfr-v44-randn-grain-v45-cpu-alloc-v46-detail-tex-seam-v47-residual-mass-v48-sat-mask-v49-fill-band'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -9254,6 +9684,47 @@ def _inpaint_unit_check():
     _clean90[:] = (38, 32, 28); _clean90[13:77] = cleaned
     assert _outline_residual(cv2, np, _clean90) < \
         _outline_residual(cv2, np, _suit90)
+    # Residual v47: background mass (tall solid robe/arm component in
+    # the band zone, subtitle already gone) must not count as leftover
+    # text, while real leftover glyphs and a reconstruction blob do.
+    _mass = np.full((90, 620, 3), 90, np.uint8)
+    cv2.rectangle(_mass, (480, 12), (540, 78), (245, 245, 245), -1)
+    _zone = np.zeros((90, 620), np.uint8); _zone[20:75, 60:560] = 255
+    assert _glyph_residual(cv2, np, _mass, zone=_zone, orig=_mass) < 0.012
+    _left = _mass.copy()
+    for _gx in range(120, 480, 62):
+        cv2.rectangle(_left, (_gx, 26), (_gx + 40, 64), (0, 0, 0), 5)
+        cv2.line(_left, (_gx + 6, 38), (_gx + 34, 38), (255, 255, 255), 5)
+        cv2.line(_left, (_gx + 20, 28), (_gx + 20, 62), (255, 255, 255), 5)
+    assert _glyph_residual(cv2, np, _left, zone=_zone, orig=_left) > 0.012
+    _blob2 = _mass.copy()
+    cv2.rectangle(_blob2, (300, 30), (340, 68), (250, 250, 250), -1)
+    cv2.rectangle(_blob2, (306, 36), (334, 62), (235, 235, 235), -1)
+    assert _glyph_residual(cv2, np, _blob2, zone=_zone,
+                           orig=_mass) > 0.012 or \
+        _glyph_residual(cv2, np, _left, zone=_zone, orig=_mass) > 0.012
+    # Coloured glyphs (red/cyan, mid luma) must count as residual:
+    # luma-only candidates read 0.0 on a readable coloured line.
+    for _col in ((50, 50, 255), (255, 230, 0)):  # BGR red, cyan
+        _cimg2 = np.full((90, 620, 3), 90, np.uint8)
+        cv2.putText(_cimg2, 'COLOURED TEXT LINE', (60, 62),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.4, _col, 5, cv2.LINE_AA)
+        assert _glyph_residual(cv2, np, _cimg2, zone=_zone,
+                               orig=_cimg2) > 0.012, _col
+    # Plate composite gate: clean plate ships, dirty plate falls
+    # through to Telea; neither crashes (recompute-block regression).
+    _pbox = (0, 4, 0.05, 0.15, 0.9, 0.7)
+    _prect = _roi_rect(_pbox, (620, 90))
+    _proi = _left[_prect[1]:_prect[3], _prect[0]:_prect[2]]
+    _pmask = _text_glyph_mask(cv2, np, _proi)
+    for _pclean in (cv2.GaussianBlur(_proi, (0, 0), 9), _proi.copy()):
+        _pstate = {'gate_frame': True, 'lama_plates': {
+            _plate_key(_pbox): [{'a': 0, 'b': 4, 'rect': _prect,
+                                 'mask': _pmask, 'ref': _proi.copy(),
+                                 'clean': _pclean}]}}
+        _pout, _pused = inpaint_frame_boxes(
+            _left.copy(), [_pbox], (620, 90), {}, _pstate, t=1.0)
+        assert _pused == 1 and _pstate['quality']['checked'] >= 1
     # Tracked boxes are not re-merged into wider union boxes.
     _tracked = [
         [0, 3, .30, .86, .40, .09, [(0, 3)], {'track_id': 'ocr-1'}],
@@ -11813,7 +12284,8 @@ def _asr_unit_check():
 
 
 def _tts_fallback_unit_check():
-    """Giọng nam Romania: Edge chỉ thử Emil, gTTS phải hạ pitch và cảnh báo rõ."""
+    """Giọng nam Romania: Edge chỉ thử Emil; Piper offline đứng trước gTTS,
+    gTTS (khi Piper tắt) phải hạ pitch và cảnh báo rõ."""
     import tempfile
     saved = {k: globals()[k] for k in ('_synth_once', '_gtts_once', '_valid_audio', '_tts_pause', '_pitch_shift_audio', '_validate_tts_clip')}
     edge_calls, gtts_calls, pitch_calls, logs = [], [], [], []
@@ -11833,6 +12305,8 @@ def _tts_fallback_unit_check():
         # with real synthetic media in qa_check, not this gender-logic check.
         globals()['_validate_tts_clip'] = lambda p, text, label='': 1.0
         globals()['_tts_pause'] = lambda: None
+        _old_piper = os.environ.get('PIPER_FALLBACK')
+        os.environ['PIPER_FALLBACK'] = '0'  # nhánh gTTS thuần bên dưới
         state = _tts_job_state()
         male = _voice_candidates('ro', 'male')
         assert male == ['ro-RO-EmilNeural'], male
@@ -11861,6 +12335,26 @@ def _tts_fallback_unit_check():
         fallback_logs = [x for x in logs if 'CẢNH BÁO GIỌNG' in x]
         assert len(fallback_logs) == 1 and 'hạ pitch' in fallback_logs[0], logs
         assert sum(bool(re.fullmatch(r'Lồng tiếng \d+/5 câu', x)) for x in logs) == 5, logs
+        # Piper bật: Edge hỏng -> Piper Mihai offline, không chạm gTTS.
+        if _old_piper is None:
+            os.environ.pop('PIPER_FALLBACK', None)
+        else:
+            os.environ['PIPER_FALLBACK'] = _old_piper
+        _saved_piper = globals()['_piper_chunk']
+        globals()['_piper_chunk'] = lambda text, lang, out, log, label, state=None, gender='male': (
+            Path(out).write_bytes(b'x' * 2048), PIPER_MARKER)[1] \
+            if _piper_applicable(lang, gender) else None
+        try:
+            _gtts_before = len(gtts_calls)
+            with tempfile.TemporaryDirectory() as td:
+                _st2 = _tts_job_state()
+                used = synth('Propoziția piper.', male[0], Path(td) / 'p.mp3',
+                             tries=2, voices=male, log=logs.append, lang='ro',
+                             prefer_gtts=_st2, gender='male')
+                assert used == {PIPER_MARKER}, used
+                assert len(gtts_calls) == _gtts_before  # Piper trước gTTS
+        finally:
+            globals()['_piper_chunk'] = _saved_piper
         # Mọi ngôn ngữ/giới/profile: candidate không bao giờ lẫn giới.
         for lang in VOICES:
             for gender in ('female', 'male'):

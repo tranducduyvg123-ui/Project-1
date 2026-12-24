@@ -1,6 +1,6 @@
 # Video Dub Tool — Final Gate Checklist
 
-Updated 2026-12-23. A build is **final only when every gate below passes on
+Updated 2026-12-24. A build is **final only when every gate below passes on
 Luis's Acer Nitro laptop** (i7-11800H, 8 GB RAM, RTX 3050 Ti). VM/CI evidence
 alone never marks a build final or synced.
 
@@ -57,6 +57,17 @@ alone never marks a build final or synced.
       natural 61/61, bg 86.0/90s; independent clean 3/103 >=2 CJK
       all in-scene/texture, no readable subtitle. VM naturalness
       gate now passes; laptop render + Luis scoring still decide.
+      Post-03898ea residual/diverse round (audit section 21):
+      residual-mass classification (17 fails = background mass, no
+      readable subtitle), saturation residual+mask, karaoke
+      highlight and red-text cover fixes: full residual 284/284,
+      natural 284/284, blurred 0, independent clean 2/103 >=2 CJK
+      in-scene; real90 61/61 both, bg 79.4/90s; diverse Latin/
+      vertical/1080p/karaoke/colored/top/twoline letters ->0
+      (karaoke 2); e2e synthetic+real30 done with voice/subtitle/
+      output validators. Full bg 346.6/345.2s with deadline tail
+      under contention -- clean rerun still owed; laptop render +
+      Luis scoring still decide.
 - [ ] Batch of several videos with one setting, no per-video tuning,
       consistent voice/subtitles across the batch.
 - [ ] Luis confirms the installed build himself. Only then: final.
