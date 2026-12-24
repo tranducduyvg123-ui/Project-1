@@ -50,6 +50,13 @@ alone never marks a build final or synced.
       residual 251/284, independent clean 2/103 >=2 CJK both
       in-scene/texture, no readable subtitle; plates 0/4/8 all
       ~93.7 natural -- laptop render + Luis scoring decide.
+      Post-e3d46bf cover round (audit section 20): detail-blend
+      texture/seam measured restore + escalation/polygon/dark-shard
+      fixes, metric unchanged: full natural 281/281, residual
+      264/281, blurred 0, bg 314.3/345.2s contended; real90
+      natural 61/61, bg 86.0/90s; independent clean 3/103 >=2 CJK
+      all in-scene/texture, no readable subtitle. VM naturalness
+      gate now passes; laptop render + Luis scoring still decide.
 - [ ] Batch of several videos with one setting, no per-video tuning,
       consistent voice/subtitles across the batch.
 - [ ] Luis confirms the installed build himself. Only then: final.

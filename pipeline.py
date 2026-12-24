@@ -6917,19 +6917,40 @@ def _lama_inpaint_rois(session, cv2, np, items):
 _DETAIL_CACHE = {}
 
 
-def _detail_blend(cv2, np, roi, fixed, mask):
-    """Feather-inside + detail restore for downscaled Telea output.
+def _blurred_lap(cv2, np, img):
+    """Laplacian energy after sigma-1.5 blur (naturalness texture)."""
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    return np.abs(cv2.Laplacian(cv2.GaussianBlur(gray, (0, 0), 1.5),
+                                cv2.CV_32F, ksize=3))
 
-    Quarter/0.4-res Telea upscaled back is flat and blocky: on Luis's
-    383s video the mask interior carried only ~0.25x the texture
-    (Laplacian) of the surrounding ring, which reads as the pale
-    bottom streak even when no glyph survives.  Blending original ->
-    unsharp(fixed) with alpha ramping 0->1 over the inner 2px of the
-    mask (never outside it, so the outline ghost cannot feather
-    back) raised texture ratio to ~0.62 at equal residual
-    (0.0007 -> 0.0022 mean, gate threshold 0.012) for ~1.4ms/ROI.
-    Outside the mask the original pixels are preserved exactly --
-    the old binary composite replaced a 3px ring with upscaled blur.
+
+def _detail_blend(cv2, np, roi, fixed, mask):
+    """Feather-inside + measured detail restore for Telea output.
+
+    Root-cause round 2026-12-24 (full 383.5s, natural 266/284):
+    the 18 natural failures split into low-texture fill smudge
+    (tex 0.25-0.32 over brick/paisley/carton/glass), high-texture
+    glyph overshoot (tex 2.4-3.7 over smooth skin/wall -- the
+    unconditional 2x unsharp + fine grain), seam (inner/outer edge
+    colour diff 3.8-4.2) and blur-band frames.  Fixes, all measured
+    against the same blurred-Laplacian texture the naturalness
+    gate uses (fine grain cannot fake it, metric unchanged):
+    - unsharp strength adapts to the reconstruction's measured
+      texture ratio (1.0 flat -> 0 already over-textured, plus a
+      mask-local smoothing blend when tex > 1.5);
+    - low texture (<0.55x ring) gets mid-frequency (sigma-1.1)
+      luma noise whose amplitude map is the ring texture
+      extrapolated into the mask (half-res Telea on the texture
+      map), so grain lands on brick/glass parts of the mask, not
+      on a flat shirt/skin part; amp = 0.55 x local deficit,
+      capped 7, interior-gated;
+    - seam harmonisation: per-channel edge colour delta (outer
+      edge of the original vs inner edge of the blend, capped
+      +-12) decayed exp(-dist/3) inside the mask -- Poisson-style
+      boundary matching without feathering glyph outline back.
+    Outside-mask pixels stay exact.  Alpha reaches 1 within ~1px
+    of the mask edge (dist/1.2): slower ramps blended the dark
+    outline back and embossed it into a readable ghost.
     """
     _dc = _DETAIL_CACHE.get(id(mask))
     if _dc is None or _dc[0] is not mask:
@@ -6938,52 +6959,83 @@ def _detail_blend(cv2, np, roi, fixed, mask):
         _inside = mask > 0
         _ring = (cv2.dilate(mask, np.ones((15, 15), np.uint8)) > 0) & ~_inside
         _gate = np.clip(dist / 3.0, 0, 1).astype(np.float32)
+        _inner_edge = (_inside
+                       & ~(cv2.erode(mask, np.ones((3, 3), np.uint8)) > 0))
+        _outer_edge = ((cv2.dilate(mask, np.ones((3, 3), np.uint8)) > 0)
+                       & ~_inside)
         if len(_DETAIL_CACHE) > 4: _DETAIL_CACHE.clear()
-        _DETAIL_CACHE[id(mask)] = (mask, dist, _alpha, _inside, _ring,
-                                   _gate, 1.0 - _alpha,
-                                   int(_inside.sum()), int(_ring.sum()))
+        _DETAIL_CACHE[id(mask)] = (
+            mask, dist, _alpha, _inside, _ring, _gate, 1.0 - _alpha,
+            int(_inside.sum()), int(_ring.sum()),
+            (_inner_edge.astype(np.uint8) * 255),
+            (_outer_edge.astype(np.uint8) * 255),
+            int(_inner_edge.sum()), int(_outer_edge.sum()),
+            np.exp(-dist / 3.0).astype(np.float32) * _inside)
         _dc = _DETAIL_CACHE[id(mask)]
     (_, dist, _alpha_c, _inside_c, _ring_c, _gate_c, _inv_alpha_c,
-     _inside_n, _ring_n) = _dc
-    # Alpha must reach 1 within ~1px of the mask edge: the old dist/2
-    # ramp blended the original dark outline back in at the boundary
-    # and the unsharp below embossed it into a readable ghost
-    # (330s/370s).  Sharpen the inpainted result only, never the
-    # blended output that still contains original outline pixels.
-    alpha = _alpha_c
-    sharp = cv2.addWeighted(fixed, 2.0, cv2.GaussianBlur(fixed, (0, 0), 2),
-                            -1.0, 0)
-    out = cv2.blendLinear(roi, sharp, _inv_alpha_c, alpha)
-    # Smudge reduction (2026-12-23, 17 real frames): the blend alone
-    # left interior texture at ~0.39x the surrounding ring, reading as
-    # a pale flat smudge on clothing.  A finer unsharp (sigma 1.2)
-    # plus adaptive fine grain sized by the measured Laplacian
-    # deficit raised texture to ~0.93x with residual unchanged
-    # (median 0.0026 -> 0.0021) and colour difference down.  Grain is
-    # luma-only, interior-gated (dist/3) so outside-mask pixels stay
-    # exact, and seeded from ROI content so it varies per frame like
-    # film grain instead of a fixed dirt pattern.  Cluster-filtering
-    # the mask was rejected: it dropped a real glyph (residual max
-    # 0.012 -> 0.021).
+     _inside_n, _ring_n, _inner_m, _outer_m, _inner_n, _outer_n,
+     _seam_w) = _dc
+    measurable = _inside_n >= 50 and _ring_n >= 50
+    tex = 1.0
+    ring_tex = 0.0
+    lap_roi = None
+    if measurable:
+        lap_roi = _blurred_lap(cv2, np, roi)
+        ring_tex = float(lap_roi[_ring_c].mean())
+        in_tex = float(_blurred_lap(cv2, np, fixed)[_inside_c].mean())
+        tex = in_tex / max(ring_tex, 0.8)
+    strength = (1.0 if tex < 0.5 else 0.7 if tex < 1.1
+                else 0.3 if tex < 1.8 else 0.0)
+    if strength > 0:
+        sharp = cv2.addWeighted(fixed, 1.0 + strength,
+                                cv2.GaussianBlur(fixed, (0, 0), 2),
+                                -strength, 0)
+    else:
+        sharp = fixed
+    out = cv2.blendLinear(roi, sharp, _inv_alpha_c, _alpha_c)
     out_f = out.astype(np.float32)
-    gray = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    lap = np.abs(cv2.Laplacian(gray, cv2.CV_32F, ksize=3))
-    inside = _inside_c
-    ring = _ring_c
-    if _inside_n >= 50 and _ring_n >= 50:
-        deficit = float(lap[ring].mean() - lap[inside].mean())
-        amp = min(2.6, deficit * 0.18)
-        if amp >= 0.7:
+    if measurable and tex > 1.5:
+        # Over-textured reconstruction over a smooth background:
+        # pull the mask interior toward its own blur, gated by
+        # distance so the edge stays matched to the original.
+        blur = cv2.GaussianBlur(out, (0, 0), 1.5).astype(np.float32)
+        w = np.clip((tex - 1.5) * 0.45, 0, 0.55) * _gate_c
+        out_f = out_f * (1.0 - w[:, :, None]) + blur * w[:, :, None]
+    if measurable and ring_tex > 1.2:
+        lap_out = _blurred_lap(
+            cv2, np, np.clip(out_f, 0, 255).astype(np.uint8))
+        tex_out = float(lap_out[_inside_c].mean()) / ring_tex
+        if tex_out < 0.55:
+            # Expected-texture map: extrapolate the original ring
+            # texture into the mask (half-res Telea on the scaled
+            # texture map); amplitude follows the local deficit.
+            scale = 255.0 / max(30.0, float(np.percentile(lap_roi, 99)))
+            texmap = np.clip(lap_roi * scale, 0, 255).astype(np.uint8)
+            hw = (max(8, mask.shape[1] // 2), max(4, mask.shape[0] // 2))
+            small = cv2.resize(texmap, hw, interpolation=cv2.INTER_AREA)
+            smask = cv2.resize(mask, hw, interpolation=cv2.INTER_NEAREST)
+            expected = cv2.resize(
+                cv2.inpaint(small, smask, 3, cv2.INPAINT_TELEA),
+                (mask.shape[1], mask.shape[0]),
+                interpolation=cv2.INTER_LINEAR).astype(np.float32) / scale
+            deficit = np.clip(expected - lap_out, 0, None)
+            # Seeded from ROI content: varies per frame like film
+            # grain instead of a fixed dirt pattern.
             seed = int(abs(float(roi.mean())) * 997) % 100000
-            # cv2.randn: same Gaussian distribution/amp as
-            # default_rng().standard_normal at ~1/3 the cost
-            # (0.4-0.5ms vs 1.3-2.1ms per 70x700 ROI, VM 2026-12-24);
-            # grain is statistical texture, not pixel-identity.
             cv2.setRNGSeed(seed)
-            noise = cv2.randn(np.empty(out.shape[:2], np.float32),
-                              0.0, 1.0) * amp
-            gate = _gate_c
-            out_f += noise[:, :, None] * gate[:, :, None]
+            noise = cv2.GaussianBlur(
+                cv2.randn(np.empty(out.shape[:2], np.float32), 0.0, 1.0),
+                (0, 0), 1.1)
+            noise /= max(1e-6, float(noise.std()))
+            amp = np.clip(deficit * 0.55, 0, 7.0) * _gate_c
+            out_f += noise[:, :, None] * amp[:, :, None]
+    if _inner_n >= 20 and _outer_n >= 20:
+        delta = (np.array(cv2.mean(roi, mask=_outer_m)[:3], np.float32)
+                 - np.array(cv2.mean(np.clip(out_f, 0, 255).astype(np.uint8),
+                                     mask=_inner_m)[:3], np.float32))
+        if float(np.abs(delta).mean()) > 1.5:
+            delta = np.clip(delta, -12, 12)
+            out_f += delta[None, None, :] * _seam_w[:, :, None]
     return np.clip(out_f, 0, 255).astype(np.uint8)
 
 
@@ -7105,8 +7157,7 @@ def _fragment_cleanup(cv2, np, roi, zone=None):
     into a thick band.  Only small components are re-inpainted, and
     when the segment mask is known (``zone``) only inside its dilation:
     bright clothing texture elsewhere in the ROI is background,
-    not a glyph shard, and erasing it was collateral smear.  (Dark
-    shards were tried and removed: same final residual, slower.)
+    not a glyph shard, and erasing it was collateral smear.
     """
     # Crop to the zone bbox: full-ROI component labelling with a 15px
     # zone dilation measured 5.7ms/frame (46s over a long video).
@@ -7129,23 +7180,29 @@ def _fragment_cleanup(cv2, np, roi, zone=None):
     # at grey 185-210 after inpaint and the 200 floor left them
     # OCR-readable (172.2s/257.3s).  Zone restriction below keeps
     # bright background texture outside the line out of the mask.
-    seed = cv2.inRange(gray, 185, 255)
-    if cv2.countNonZero(seed) <= 20:
-        # Kept-fragment mask is a subset of the seed and the zone
-        # restriction only shrinks it, so the <=20 exit below is
-        # already decided; skip the labelling pass (~35% of calls).
-        return roi
-    count, labels, stats, _cent = cv2.connectedComponentsWithStats(seed, 8)
-    keep = np.zeros(count, bool)
-    if count > 1:
+    # Bright shards (185+) and dark outline shards (<=85): dark
+    # cleanup was removed pre-zone-restriction as no-win; with the
+    # zone restriction it clears glass/door dark-text remnants
+    # (t228 resid 0.034->0.007, t266 0.057->0.005 on Luis's video)
+    # without erasing dark clothing outside the line.
+    mask = np.zeros(gray.shape, np.uint8)
+    for seed in (cv2.inRange(gray, 185, 255), cv2.inRange(gray, 0, 85)):
+        if cv2.countNonZero(seed) <= 20:
+            continue
+        count, labels, stats, _cent = \
+            cv2.connectedComponentsWithStats(seed, 8)
+        if count <= 1:
+            continue
         s = stats[1:]
         # Ghost streaks are larger than outline shards: a bottom
         # stroke sliver is ~30x12 and a Telea core streak ~20x30.
         # The old 80px/24x16 cap kept exactly those (257.3s).
+        keep = np.zeros(count, bool)
         keep[1:] = (s[:, cv2.CC_STAT_AREA] <= 400) & \
-            (s[:, cv2.CC_STAT_WIDTH] <= 44) & (s[:, cv2.CC_STAT_HEIGHT] <= 36)
-    _lut = np.zeros(count, np.uint8); _lut[keep] = 255
-    mask = _lut[labels]
+            (s[:, cv2.CC_STAT_WIDTH] <= 44) & \
+            (s[:, cv2.CC_STAT_HEIGHT] <= 36)
+        _lut = np.zeros(count, np.uint8); _lut[keep] = 255
+        mask = cv2.bitwise_or(mask, _lut[labels])
     if work_zone is not None:
         # Tuple zone arrives pre-dilated; raw mask zone dilates here.
         allowed = work_zone if isinstance(zone, tuple) else \
@@ -8142,6 +8199,30 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     if fill is not None:
                         seg = {'rect': (x0, y0, x1, y1), 'mask': fill,
                                'strategy': 'fill'}
+                    elif not _synthetic:
+                        # Both masks rejected (top/mid in-scene text,
+                        # glass lettering t223 / door sign t258 on
+                        # Luis's video): the OCR polygon mask through
+                        # Telea reconstructs naturally (tex 0.38-1.98,
+                        # seam <0.7, coverage 0.21-0.33) where the
+                        # blur band was unnatural by construction and
+                        # accounted for the last natural failures.
+                        # No polygon: central-band Telea mask, still
+                        # reconstruction, never a blur rectangle.
+                        # Synthetic sweep keeps band/skip: no glyph
+                        # evidence must not cover the whole zone.
+                        poly = _polygon_mask(cv2, np, box,
+                                             (x0, y0, x1, y1), size)
+                        if poly is None or not (0.004
+                                                <= float(np.mean(poly > 0))
+                                                <= 0.85):
+                            poly = np.zeros(roi.shape[:2], np.uint8)
+                            _hh, _ww = roi.shape[:2]
+                            poly[int(_hh * 0.14):max(int(_hh * 0.86),
+                                                     int(_hh * 0.14) + 2),
+                                 2:max(_ww - 2, 4)] = 255
+                        seg = {'rect': (x0, y0, x1, y1), 'mask': poly,
+                               'strategy': 'fill'}
                     else:
                         seg = {'rect': (x0, y0, x1, y1), 'mask': None,
                                'strategy': 'band'}
@@ -8237,10 +8318,19 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                 after = max(_glyph_residual(cv2, np, fixed, zone=_gz),
                             _outline_residual(cv2, np, fixed, zone=_gz))
                 attempts = 0
+                # 4 attempts so glyph->fill->full->wide->glyph_dil is
+                # reachable; a rejected candidate restores the prior
+                # mask/strategy (wide/fill masks used to persist on
+                # reject, so later frames shipped the worse cover),
+                # with tried-flags keeping the sequence progressing.
                 while (after > 0.012 and after > 0.25 * max(before, 1e-9)
-                       and attempts < 3):
+                       and attempts < 4):
                     attempts += 1
-                    if seg['strategy'] == 'glyph':
+                    seg['_prev_mask_strategy'] = (
+                        seg['mask'], seg['strategy'])
+                    if seg['strategy'] == 'glyph' \
+                            and not seg.get('_fill_tried'):
+                        seg['_fill_tried'] = True
                         fill = _text_glyph_mask(cv2, np, roi, fill_boxes=True)
                         if fill is None:
                             break
@@ -8249,7 +8339,10 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                         cand = _inpaint_roi(cv2, np, roi, fill,
                                             full=bool(seg.get('full_telea')))
                         quality['telea_fill'] += 1
-                    elif seg['strategy'] == 'fill' and not seg.get('full_telea'):
+                    elif seg['strategy'] == 'fill' \
+                            and not seg.get('full_telea') \
+                            and not seg.get('_full_tried'):
+                        seg['_full_tried'] = True
                         # Full-res radius-2 before wider dilation:
                         # sharper reconstruction removes the outline
                         # ghost the half-res pass left (t370 residual
@@ -8274,7 +8367,19 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                                             full=bool(seg.get('full_telea')))
                         quality['telea_fill'] += 1
                     elif seg['strategy'] == 'fill' \
-                            and seg.get('glyph_mask') is not None:
+                            and not seg.get('_gdil_tried'):
+                        seg['_gdil_tried'] = True
+                        if seg.get('glyph_mask') is None:
+                            # Segments created directly as fill (glyph
+                            # mask rejected / carried fill) never
+                            # stored a glyph mask, so this escalation
+                            # was unreachable exactly where fill
+                            # interiors streak (t379 resid 0.089 fill
+                            # vs 0.003 glyph on Luis's video).
+                            seg['glyph_mask'] = _text_glyph_mask(
+                                cv2, np, roi, fill_boxes=False)
+                        if seg.get('glyph_mask') is None:
+                            break
                         # Filled rectangles are too thick for Telea
                         # radius-2: interiors reconstruct as vertical
                         # core streaks (257.3s fragments, resid
@@ -8317,23 +8422,65 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                 # passes without giving readability back.
                 _nat = _cover_naturalness(cv2, np, fixed, seg.get('mask'))
                 if (_nat is not None and not _nat[0]
-                        and seg['strategy'] in ('glyph', 'fill')
-                        and not seg.get('full_telea')):
-                    cand = _fragment_cleanup(
-                        cv2, np,
-                        _inpaint_roi(cv2, np, roi, seg['mask'], full=True),
-                        _frag_zone(cv2, np, seg))
-                    _gz = _band_zone(np, seg.get('mask'))
-                    cand_after = max(_glyph_residual(cv2, np, cand, zone=_gz),
-                                     _outline_residual(cv2, np, cand, zone=_gz))
-                    _cand_nat = _cover_naturalness(cv2, np, cand,
-                                                   seg.get('mask'))
-                    if (_cand_nat is not None and _cand_nat[0]
-                            and cand_after <= max(after, 0.012) + 0.002):
-                        fixed, after, _nat = cand, cand_after, _cand_nat
-                        seg['full_telea'] = True
-                        quality['telea_fill' if seg['strategy'] == 'fill'
-                                else 'telea_glyph'] += 1
+                        and seg['strategy'] in ('glyph', 'fill',
+                                                'glyph_dil')):
+                    # Full-res first, then the alternate mask strategy:
+                    # segments already at full-res (or whose full-res
+                    # candidate still smudges) previously had no
+                    # naturalness escalation left and failed every
+                    # gate frame of the segment.  Accept only a
+                    # natural pass that gives no readability back;
+                    # rejected candidates restore mask/strategy.
+                    _nat_cands = []
+                    if not seg.get('full_telea') \
+                            and seg['strategy'] != 'glyph_dil':
+                        _nat_cands.append(('full', seg['mask'],
+                                           seg['strategy'], True))
+                    if seg['strategy'] == 'fill' \
+                            and not seg.get('_nat_gdil_tried'):
+                        seg['_nat_gdil_tried'] = True
+                        _gm = seg.get('glyph_mask')
+                        if _gm is None:
+                            _gm = _text_glyph_mask(
+                                cv2, np, roi, fill_boxes=False)
+                        if _gm is not None:
+                            seg['glyph_mask'] = _gm
+                            _nat_cands.append((
+                                'glyph_dil',
+                                cv2.dilate(_gm, np.ones((9, 9), np.uint8)),
+                                'glyph_dil', False))
+                    elif seg['strategy'] in ('glyph', 'glyph_dil') \
+                            and not seg.get('_nat_fill_tried'):
+                        seg['_nat_fill_tried'] = True
+                        _fm = _text_glyph_mask(cv2, np, roi,
+                                               fill_boxes=True)
+                        if _fm is not None:
+                            _nat_cands.append((
+                                'fill', _fm, 'fill',
+                                bool(seg.get('full_telea'))))
+                    for _cname, _cmask, _cstrat, _cfull in _nat_cands:
+                        _prev = (seg['mask'], seg['strategy'])
+                        seg['mask'], seg['strategy'] = _cmask, _cstrat
+                        cand = _fragment_cleanup(
+                            cv2, np,
+                            _inpaint_roi(cv2, np, roi, _cmask, full=_cfull),
+                            _frag_zone(cv2, np, seg))
+                        _gz = _band_zone(np, _cmask)
+                        cand_after = max(
+                            _glyph_residual(cv2, np, cand, zone=_gz),
+                            _outline_residual(cv2, np, cand, zone=_gz))
+                        _cand_nat = _cover_naturalness(
+                            cv2, np, cand, _cmask)
+                        if (_cand_nat is not None and _cand_nat[0]
+                                and cand_after
+                                <= max(after, 0.012) + 0.002):
+                            fixed, after, _nat = cand, cand_after, _cand_nat
+                            if _cname == 'full':
+                                seg['full_telea'] = True
+                            quality['telea_fill' if _cstrat == 'fill'
+                                    else 'telea_glyph'] += 1
+                            break
+                        seg['mask'], seg['strategy'] = _prev
                 if _nat is not None:
                     quality['natural_checked'] = int(
                         quality.get('natural_checked') or 0) + 1
@@ -8416,7 +8563,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                # v41: stride-sampled candidates + overlapped plates
                # change which chunks are plated, so a v40 cached
                # clean must not be reused as if it had them.
-               'version': 'segment-plate-v40-replicate-reuse-mask-v41-stride-overlap-v42-streamselect-v43-vfr-cfr-v44-randn-grain-v45-cpu-alloc'}
+               'version': 'segment-plate-v40-replicate-reuse-mask-v41-stride-overlap-v42-streamselect-v43-vfr-cfr-v44-randn-grain-v45-cpu-alloc-v46-detail-tex-seam'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -9022,6 +9169,42 @@ def _inpaint_unit_check():
     assert _cover_naturalness(cv2, np, _tex,
                               np.zeros((60, 400), np.uint8)) is None
     assert _cover_naturalness(cv2, np, _tex, None) is None
+    # Detail-blend v46: a flat Telea interior over textured
+    # surroundings must come back natural (mid-frequency texture
+    # restore + seam harmonisation), outside-mask pixels exact,
+    # and an over-textured interior over a smooth background must
+    # be pulled down instead of sharpened further.
+    _pat2 = np.clip(np.stack(
+        [110 + 20 * np.sin(_xx / 6.0) + _yy * 0.3,
+         115 + 20 * np.cos(_xx / 7.0),
+         105 + 20 * np.sin((_xx + _yy) / 8.0)], -1), 0, 255).astype(np.uint8)
+    _flat_in = _pat2.copy(); _flat_in[_m > 0] = (112, 112, 112)
+    assert not _cover_naturalness(cv2, np, _flat_in, _m)[0]
+    _restored = _detail_blend(cv2, np, _pat2, _flat_in, _m)
+    assert np.array_equal(_restored[_m == 0], _pat2[_m == 0])
+    _nat_restored = _cover_naturalness(cv2, np, _restored, _m)
+    assert _nat_restored is not None and _nat_restored[0], _nat_restored
+    _noisy_in = _pat2.copy()
+    _noise = cv2.GaussianBlur(
+        _rng.standard_normal((60, 400)).astype(np.float32), (0, 0), 1.0)
+    _noise /= max(1e-6, float(_noise.std()))
+    _noisy_in[_m > 0] = np.clip(
+        _pat2[_m > 0].astype(np.float32)
+        + 15 * _noise[_m > 0][:, None], 0, 255).astype(np.uint8)
+    _tex_before = _cover_naturalness(cv2, np, _noisy_in, _m)[1]
+    _calmed = _detail_blend(cv2, np, _pat2, _noisy_in, _m)
+    assert np.array_equal(_calmed[_m == 0], _pat2[_m == 0])
+    _nat_calmed = _cover_naturalness(cv2, np, _calmed, _m)
+    assert _nat_calmed is not None \
+        and _nat_calmed[1] < _tex_before, (_nat_calmed, _tex_before)
+    # Dark fragment cleanup: small dark outline shards inside the
+    # zone are re-inpainted, dark background outside stays exact.
+    _shard = np.full((60, 400, 3), 200, np.uint8)
+    for _gx in range(80, 340, 42):
+        cv2.rectangle(_shard, (_gx, 22), (_gx + 18, 40), (20, 20, 20), 3)
+    _shard_out = _fragment_cleanup(cv2, np, _shard, _m)
+    assert _glyph_residual(cv2, np, _shard_out) \
+        < _glyph_residual(cv2, np, _shard)
     # LaMa contract constants (download-on-demand, verified, local only).
     assert LAMA_MODEL_BYTES == 208044816 and len(LAMA_MODEL_SHA256) == 64
     assert _ocr_max_boxes(75) >= 64 and _ocr_max_boxes(300) >= 128

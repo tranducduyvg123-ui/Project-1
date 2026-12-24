@@ -671,3 +671,74 @@ scheduling -- plates 0/4/8 all ~93.7), Windows CI build from new
 commit, and all Acer Nitro evidence (NVENC total time, real
 API/TTS, UI, batch, Luis confirmation). Do not send a non-final
 build.
+
+## 20. Post-e3d46bf round: cover naturalness root-cause (2026-12-24, not final)
+
+Exact reproduction of the section-19 full run in a no-encode harness
+(cached boxes, Telea-only): checked 284, residual fail 33,
+natural fail 18, blurred 36. The 18 natural failures classified by
+segment: 8 low-texture fill smudge (blurred-Laplacian tex 0.25-0.32
+over brick/paisley/carton/glass, t130/165/185/197/198/228/229/238),
+4 high-texture glyph overshoot (tex 2.4-3.7 over smooth skin/wall,
+t81/126/131/293 -- the unconditional 2x unsharp + fine grain),
+2 seam (edge colour diff 3.8-4.2, t56/266; t293 both), 4 blur-band
+frames (t223/240/241/258; glyph+fill masks both rejected on top/mid
+in-scene text). Residual fails: many identical across every
+candidate strategy (t40 0.0266, t102 0.0344, t237 ~0.06) -- glyph-like
+background masses (arm/hair/clothing) inside the band zone but
+outside the mask, not shipped subtitle; plus glass-lettering boxes
+237-242, fill-interior streaks (t379 fill 0.089 vs glyph 0.003) and
+dark outline shards (t228/t266).
+
+Fixes (metric unchanged, no blur band, cache v46):
+- _detail_blend measured against the gate's blurred-Laplacian
+  texture: unsharp strength adapts to reconstruction tex ratio
+  (1.0 flat -> 0 over-textured, mask-local smoothing tex>1.5);
+  low texture (<0.55x ring) gets mid-frequency sigma-1.1 luma noise
+  with amplitude map = ring texture extrapolated into the mask
+  (half-res Telea on the texture map, amp 0.55x local deficit cap 7,
+  interior-gated) so grain lands on brick/glass, not flat shirt;
+  seam harmonisation (edge colour delta cap +-12, exp(-dist/3)
+  inside mask). Outside-mask pixels exact (unit-asserted).
+- Escalation: rejected candidates restore prior mask/strategy
+  (wide/fill masks used to persist on reject); tried-flags keep the
+  sequence progressing; attempts 3->4 so glyph_dil is reachable;
+  glyph_dil computes a fresh glyph mask when the segment was
+  created directly as fill (previously unreachable); naturalness
+  escalation also tries the alternate mask strategy when full-res
+  fails or is already active.
+- Mask-rejected non-synthetic segments use the OCR polygon mask
+  through Telea (coverage 0.21-0.33, natural pass t223/t258) or a
+  central-band Telea mask -- never a blur rectangle; synthetic
+  sweep still skips without glyph evidence.
+- Fragment cleanup also removes dark (<=85) outline shards inside
+  the zone (t228 resid 0.034->0.007, t266 0.057->0.005 in
+  prototype); pre-zone dark cleanup was a no-win, zone-restricted
+  it is not.
+
+Evidence (VDT_CPU_BUDGET=1.5, fresh job/cache, production budgets,
+qa-vdt-e3d-next/; VM contended load 3.8-5.1 from parallel work, so
+walls are upper bounds): full 383.5s bg 314.3/345.2s complete, no
+partial tail, OCR 118.1s/104 boxes, inpaint 196.0s, 4/4 plates,
+natural 281/281 (100%, was 266/284=93.7%), residual 264/281
+(94.0%, was 251/284), blurred 0 (was 36), absent-checked 194
+(denominator 281 vs 284: 3 gate frames moved present->absent via
+strategy-carry path changes). real90 bg 86.0/90s complete, natural
+61/61 (was 58/61), residual 58/61 (was 57/61). No-encode diag loop
+wall 112.5s vs 100.0s baseline (+12% cover cost, inside budget
+slack). Independent RapidOCR 103 points: original 52 frames >=2
+CJK, clean 3/103 -- 131.5 carton print, 175.9 palm pattern, 205.5
+texture, all in-scene/false, no readable original subtitle
+(previous round 2/103; 175.9 palm re-crossed the >=2 bar).
+Adversarial: degenerate masks/ROIs (empty/full/tiny/border/
+checkerboard, 3x3), extreme constant ROI, degenerate polygons
+(zero-area/out-of-frame), synthetic blank untouched, outside-mask
+exactness -- all pass; one real bug found and fixed (`array or`
+truthiness in natural escalation). Regression 23/23 + ci_check OK.
+
+Still NOT final: residual 94.0% gate rate (remaining fails mostly
+band-zone background masses + glass lettering, independent OCR
+clean), Windows CI build from new commit, and all Acer Nitro
+evidence (NVENC total time, real API/TTS, UI, batch, Luis
+confirmation/scoring of cover naturalness). Do not send a
+non-final build.
