@@ -6,7 +6,7 @@ alone never marks a build final or synced.
 
 ## Proven on VM / CI
 
-- [x] Regression suite 20/20 (incl. qa_check quality gate) + `ci_check OK` before packaging.
+- [x] Regression suite 23/23 (incl. qa_check quality gate) + `ci_check OK` before packaging.
 - [x] Fail-closed quality gate: missing/silent voice, empty/partial subtitles,
       untranslated lines, unavailable OCR cover, silent/truncated output all
       FAIL the job instead of completing degraded (FAILURE_REPORT_AUDIT.md).

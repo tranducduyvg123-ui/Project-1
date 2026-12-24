@@ -250,19 +250,24 @@ def _source_fingerprint(path):
 
     Sampled head/mid/tail hashing collided for files differing outside
     the samples, reusing another video's transcript/translation cache.
+    Delegates to pipeline._content_fingerprint (same SHA-256) so the
+    transcript/OCR/inpaint cache keys share one memoized hash of the
+    source instead of re-reading it per stage.
     """
-    digest = hashlib.sha256()
-    with Path(path).open('rb') as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b''):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return P._content_fingerprint(path)
 
 
 def _cache_load(path, key):
     """Đọc cache trong thư mục job; sai khóa/hỏng file thì coi như chưa có."""
     try:
         data = json.loads(Path(path).read_text('utf-8'))
-        return data['value'] if data.get('key') == key else None
+        if data.get('key') != key:
+            return None
+        try:
+            os.utime(path)  # LRU: eviction order is last use, not birth
+        except Exception:
+            pass
+        return data['value']
     except Exception:
         return None
 
@@ -419,6 +424,122 @@ def _publish_and_complete(jid, staged_outputs, checkpoint):
         time.sleep(0.25)
 
 
+def _validate_job_options(o):
+    """Fail-closed option check for the jobs layer; error str or None.
+
+    main.Options validates the API path, but old jobs.json rows and
+    direct Store.create calls bypass it, and normalize_render_options
+    silently replaces every invalid value with a default: gender
+    "Male" dubbed female, a mistyped cover_region moved the manual
+    blur band to the bottom, sub_position/export_speed/encoder/font/
+    colours all downgraded without a word, bg_volume outside 0-1
+    mixed raw. A requested setting that cannot be honoured must
+    fail the job by name, never complete with a substitute.
+    """
+    import math as _math
+    langs = o.get('langs') or []
+    if not langs or any(l not in P.VOICES for l in langs):
+        return 'Chưa chọn ngôn ngữ đầu ra hợp lệ; không hoàn thành job không có video xuất.'
+    for _k in ('dub', 'subs', 'music_enabled', 'music_ducking',
+               'sub_bold', 'sub_italic', 'sub_underline', 'sub_box',
+               'ocr_diagnostics'):
+        if _k in o and not isinstance(o[_k], bool):
+            return f'Tùy chọn {_k} không hợp lệ ({o[_k]!r}); không xuất video sai cài đặt đã chọn.'
+    if not (o.get('dub') or o.get('subs')):
+        return 'Hãy bật lồng tiếng hoặc phụ đề.'
+    _enums = {
+        'gender': ('female', 'male'),
+        'voice_profile': tuple(P.VOICE_PROFILES),
+        'cover_mode': ('none', 'blur', 'ocr_bbox'),
+        'cover_region': ('bottom', 'top', 'custom'),
+        'aspect_ratio': ('original', '9:16', '16:9', '1:1', '4:5'),
+        'aspect_mode': ('fit', 'fill', 'blur_pad'),
+        'sub_position': ('bottom', 'top'),
+        'export_speed': ('fast', 'balanced', 'quality'),
+        'export_encoder': ('auto', 'cpu'),
+    }
+    for _k, _allowed in _enums.items():
+        if o.get(_k) not in _allowed:
+            return (f'Tùy chọn {_k} không hợp lệ: {o.get(_k)!r}; '
+                    'không xuất video sai cài đặt đã chọn.')
+    _ranges = {
+        'bg_volume': (0, 1), 'sub_size': (8, 24), 'sub_outline': (0, 4),
+        'sub_weight': (100, 900), 'sub_shadow': (0, 8),
+        'sub_letter_spacing': (-2, 10), 'sub_line_spacing': (0.9, 2.0),
+        'sub_scale_x': (50, 120), 'sub_box_opacity': (0, 1),
+        'sub_margin_v': (0, 80), 'cover_x': (0, 96), 'cover_y': (0, 96),
+        'cover_width': (4, 100), 'cover_height': (4, 60),
+        'cover_opacity': (0, 1), 'cover_blur': (1, 50),
+        'cover_strength': (0, 100), 'cover_sensitivity': (0, 100),
+        'cover_padding': (0, 200), 'music_volume': (0, 1),
+        'music_fade_in': (0, 15), 'music_fade_out': (0, 15),
+        'aspect_offset_x': (-50, 50), 'aspect_offset_y': (-50, 50),
+    }
+    for _k, (_lo, _hi) in _ranges.items():
+        _v = o.get(_k)
+        if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                or not _math.isfinite(float(_v)) or not _lo <= float(_v) <= _hi:
+            return (f'Tùy chọn {_k} ngoài khoảng hợp lệ: {_v!r} '
+                    f'(cần {_lo}..{_hi}); không xuất video sai cài đặt đã chọn.')
+    for _k in ('voice_rate', 'voice_pitch', 'voice_volume'):
+        _v = o.get(_k)
+        if _v is not None and (isinstance(_v, bool)
+                               or not isinstance(_v, (int, float))
+                               or not _math.isfinite(float(_v))
+                               or not -50 <= float(_v) <= 50):
+            return f'Tùy chọn {_k} không hợp lệ: {_v!r}; không xuất video sai giọng đã chọn.'
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .&'_-]{0,63}",
+                        str(o.get('sub_font') or '')):
+        return f"Font phụ đề không hợp lệ: {o.get('sub_font')!r}; không xuất video sai font đã chọn."
+    for _k in ('sub_color', 'sub_outline_color', 'sub_shadow_color'):
+        if not re.fullmatch(r'#[0-9A-Fa-f]{6}', str(o.get(_k) or '')):
+            return f'Màu {_k} không hợp lệ: {o.get(_k)!r}; không xuất video sai màu đã chọn.'
+    if o.get('music_enabled'):
+        if float(o.get('music_volume', 0.15) or 0) <= 0:
+            return 'Đã bật nhạc nền nhưng âm lượng nhạc bằng 0; tăng âm lượng hoặc tắt nhạc nền.'
+        if not re.fullmatch(r'[a-f0-9]{16}', str(o.get('music_id') or '')):
+            return 'Đã bật nhạc nền nhưng chưa chọn file nhạc hợp lệ.'
+    if o.get('cover_mode') == 'blur' and float(o.get('cover_opacity', 1) or 0) <= 0:
+        return 'Đã bật che mờ thủ công nhưng độ đục bằng 0; tăng độ đục hoặc tắt che text.'
+    _locked = o.get('locked_voices') or {}
+    if not isinstance(_locked, dict):
+        return 'Giọng đã khóa của lô không hợp lệ; không xuất video có thể sai giọng.'
+    for _lang, _voice in _locked.items():
+        if _lang not in P.VOICES or _voice not in P.voice_catalog()[_lang][o['gender']]:
+            return (f'Giọng đã khóa {_voice!r} không thuộc ngôn ngữ/giới '
+                    'đã chọn; không xuất video sai giọng.')
+    _env = o.get('env_snapshot') or {}
+    if not isinstance(_env, dict):
+        return 'Ảnh chụp cài đặt của lô không hợp lệ.'
+    if _env.get('TRANSLATE_PROVIDER') and \
+            _env['TRANSLATE_PROVIDER'] not in settings.PROVIDERS:
+        return (f"Nhà cung cấp dịch không hợp lệ: "
+                f"{_env['TRANSLATE_PROVIDER']!r}; không dịch bằng nhà cung cấp khác.")
+    if _env.get('WHISPER_MODEL') and \
+            _env['WHISPER_MODEL'] not in settings.WHISPER_MODELS:
+        return f"Mô hình nhận lời không hợp lệ: {_env['WHISPER_MODEL']!r}."
+    if _env.get('VDT_COOKIE_SOURCE') and _env['VDT_COOKIE_SOURCE'] not in \
+            ('none', 'coccoc', 'chrome', 'edge', 'firefox', 'file'):
+        return f"Nguồn cookie không hợp lệ: {_env['VDT_COOKIE_SOURCE']!r}."
+    for _k in ('ocr_include_regions', 'ocr_exclude_regions'):
+        _regions = o.get(_k) or []
+        if not isinstance(_regions, (list, tuple)):
+            return f'Vùng OCR {_k} không hợp lệ.'
+        for _r in _regions:
+            try:
+                _x, _y, _w, _h = [float(v) for v in _r[:4]]
+                _ok = (len(_r) >= 4 and all(
+                    _math.isfinite(v) for v in (_x, _y, _w, _h))
+                    and 0 <= _x < 1 and 0 <= _y < 1
+                    and 0 < _w <= 1 - _x and 0 < _h <= 1 - _y)
+            except Exception:
+                _ok = False
+            if not _ok:
+                return (f'Vùng OCR {_k} không hợp lệ: {_r!r}; '
+                        'không che text sai vùng đã chọn.')
+    return None
+
+
 def process(jid):
     if ocr_active(jid):
         # Previous run's OCR/inpaint thread still owns the job dir.
@@ -436,23 +557,7 @@ def process(jid):
     langs = list(dict.fromkeys(
         l for l in _langs_raw if isinstance(l, str)))
     o['langs'] = langs
-    _option_error = None
-    if not langs or any(l not in P.VOICES for l in langs):
-        _option_error = 'Chưa chọn ngôn ngữ đầu ra hợp lệ; không hoàn thành job không có video xuất.'
-    elif not (o.get('dub') or o.get('subs')):
-        _option_error = 'Hãy bật lồng tiếng hoặc phụ đề.'
-    elif o.get('cover_mode') not in ('none', 'blur', 'ocr_bbox'):
-        _option_error = f"Chế độ che text gốc không hợp lệ: {o.get('cover_mode')!r}; không xuất video chưa che."
-    elif o.get('aspect_ratio') not in ('original', '9:16', '16:9', '1:1', '4:5'):
-        # normalize_render_options maps an unknown ratio to 'original';
-        # a requested aspect must fail closed, never silently downgrade.
-        _option_error = f"Tỉ lệ khung hình không hợp lệ: {o.get('aspect_ratio')!r}; không xuất video sai tỉ lệ đã chọn."
-    elif o.get('aspect_mode') not in ('fit', 'fill', 'blur_pad'):
-        _option_error = f"Chế độ vừa khung không hợp lệ: {o.get('aspect_mode')!r}; không xuất video sai cách vừa khung đã chọn."
-    elif o.get('music_enabled') and float(o.get('music_volume', 0.15) or 0) <= 0:
-        _option_error = 'Đã bật nhạc nền nhưng âm lượng nhạc bằng 0; tăng âm lượng hoặc tắt nhạc nền.'
-    elif o.get('cover_mode') == 'blur' and float(o.get('cover_opacity', 1) or 0) <= 0:
-        _option_error = 'Đã bật che mờ thủ công nhưng độ đục bằng 0; tăng độ đục hoặc tắt che text.'
+    _option_error = _validate_job_options(o)
     if _option_error:
         store.update(jid, status='error', error=_option_error,
                      finished_at=time.time(), paused=False)
@@ -638,11 +743,31 @@ def process(jid):
             existing = d / job['file'] if job.get('file') else None
             if existing and existing.is_file() and existing.stat().st_size > 0:
                 name = job['file']  # Thử lại: dùng file đã tải xong, không tải lại
+                # A file truncated after the download (disk/crash) is
+                # still playable and would complete as a shorter
+                # video; compare against the duration recorded when
+                # the download finished (legacy jobs have none).
+                _want_dur = float(job.get('source_duration') or 0)
+                if _want_dur > 10:
+                    try:
+                        _got_dur = P.duration(existing)
+                    except Exception:
+                        _got_dur = 0
+                    if _got_dur and _got_dur < _want_dur - max(2.0, 0.05 * _want_dur):
+                        raise P.QualityGateError(
+                            f'Video đã tải bị cụt ({_got_dur:.0f}s so với '
+                            f'{_want_dur:.0f}s lúc tải xong); xóa job và '
+                            'thêm lại link để tải lại.')
                 log('Dùng lại video đã tải từ lần chạy trước.')
             else:
                 log('Đang tải video...')
                 name, title = P.download(job['url'], d, progress=cb('download'))
-                store.update(jid, title=title, file=name)
+                try:
+                    _dl_dur = P.duration(d / name)
+                except Exception:
+                    _dl_dur = 0
+                store.update(jid, title=title, file=name,
+                             source_duration=_dl_dur or None)
             finish('download')
         else:
             step('download'); name = job['file']; log('File local đã sẵn sàng, bỏ qua tải.'); finish('download')
@@ -811,7 +936,17 @@ def process(jid):
 
         for lang in langs:
             checkpoint(); step('translate',lang)
-            if lang == src_lang:
+            # ASR language ID can be wrong (Spanish detected as
+            # Portuguese): skipping translation then ships subtitle+
+            # voice in the wrong language. Positive wrong-language
+            # evidence on the transcript revokes the skip.
+            _src_wrong_lang = (lang == src_lang
+                               and P._transcript_wrong_language(segs, lang))
+            if _src_wrong_lang:
+                log(f'Nhận lời báo ngôn ngữ gốc là {P.LANG_NAMES[lang]} '
+                    'nhưng nội dung có dấu hiệu ngôn ngữ khác; vẫn dịch '
+                    'để không xuất phụ đề/giọng sai ngôn ngữ.')
+            if lang == src_lang and not _src_wrong_lang:
                 tr = segs
                 log(f'Ngôn ngữ gốc đã là {P.LANG_NAMES[lang]}, bỏ qua bước dịch.')
             else:
@@ -883,7 +1018,7 @@ def process(jid):
                     else:
                         _tr_value = {'aligned_src': len(segs), 'segs': tr}
                         _cache_save(translation_cache, trkey, _tr_value); _cache_save(d / f'translation-cache-{lang}.json', trkey, _tr_value)
-            if lang != src_lang:
+            if lang != src_lang or _src_wrong_lang:
                 # Timeline coverage: zip() below silently truncates, so a
                 # cached translation missing its tail lines used to dub/
                 # subtitle only the head and still complete. Merged
@@ -1098,19 +1233,24 @@ def process(jid):
             tmp_out = f'out_{lang}.tmp.mp4'
             (d / tmp_out).unlink(missing_ok=True)
             P.render(d, name, wav, srt, tmp_out, options=render_options, progress=cb('render',lang), log=log, checkpoint=checkpoint)
+            # Geometry/fps/audio-presence are part of the request at
+            # every aspect, not just a chosen ratio: original-aspect
+            # output from a small first stream, a gross fps change,
+            # or a subs-only export that dropped the original audio
+            # all completed before. Admission already required a
+            # source audio stream (dub or subs), so the output must
+            # carry audio; loudness floors stay dub/music-scoped.
+            _gate_size = _expected_size
+            if _gate_size is None and _admission.get('display_width'):
+                _gate_size = (_admission['display_width'],
+                              _admission['display_height'])
             _out_report = P.validate_output_media(
                 d / tmp_out, expected_duration=video_duration,
-                require_audio=bool(o['dub'] or o.get('music_enabled')),
-                segs=tr if o['dub'] else None)
-            if _expected_size is not None and (
-                    (_out_report.get('width'), _out_report.get('height'))
-                    != tuple(_expected_size)):
-                # Requested aspect was not applied (probe/filter
-                # downgrade): fail instead of completing wrong geometry.
-                raise P.QualityGateError(
-                    f"Video xuất {_out_report.get('width')}x{_out_report.get('height')} "
-                    f"không đúng tỉ lệ {o.get('aspect_ratio')} đã chọn "
-                    f"({_expected_size[0]}x{_expected_size[1]}); không hoàn thành.")
+                require_audio=True,
+                audible_audio=bool(o['dub'] or o.get('music_enabled')),
+                segs=tr if o['dub'] else None,
+                expected_size=_gate_size,
+                expected_fps=_admission.get('fps') or 0)
             log(f"Kiểm tra video xuất đạt: {_out_report['width']}x{_out_report['height']}, "
                 f"{_out_report['duration']:.1f}s, codec {_out_report['vcodec']}"
                 + (f"/{_out_report['acodec']}, âm lượng mean {_out_report.get('mean_volume_db')} dB/max {_out_report.get('max_volume_db')} dB."
@@ -1175,6 +1315,58 @@ def process(jid):
         log('Lỗi: ' + str(e)[:300])
 
 
+_PRUNE_LOCK = threading.Lock()
+_last_prune_at = [0.0]
+
+
+def prune_caches(reason='', force=False, protected_paths=()):
+    """Bounded cache eviction at safe points (startup / job end).
+
+    Supplies the evictor with what it must never touch: every
+    running/queued/paused job (by status), job dirs whose background
+    OCR/inpaint thread is still writing, caller-protected preview/scan
+    dirs, and music files referenced by any retained job (a retry
+    re-copies music from DATA/music).  Throttled, and fail-safe: an
+    eviction error is swallowed here and inside paths.evict_caches, so
+    it can never fail or delay-fail a job.
+    """
+    now = time.time()
+    with _PRUNE_LOCK:
+        if not force and now - _last_prune_at[0] < 300:
+            return {}
+        _last_prune_at[0] = now
+    def _live_state():
+        # Cheap live read (no deepcopy of logs): revalidate may run
+        # once per deletion candidate during eviction.
+        with store.lock:
+            jobs = list(store.jobs.values())
+            job_states = {j['id']: {'status': j.get('status'),
+                                    'finished_at': j.get('finished_at')}
+                          for j in jobs}
+            referenced_music = {
+                str((j.get('options') or {}).get('music_id'))
+                for j in jobs if (j.get('options') or {}).get('music_id')}
+        return {
+            'job_states': job_states,
+            'referenced_music': referenced_music,
+            'protected_paths': [JOBS_DIR / jid for jid in list(_OCR_ACTIVE)
+                                if ocr_active(jid)]
+                               + list(protected_paths or ()),
+        }
+    try:
+        live = _live_state()
+        # revalidate closes the snapshot race: a job retried or
+        # created (referencing old music) after this snapshot must
+        # not lose its source/resume/music to the stale snapshot.
+        return paths.evict_caches(
+            DATA, protected_paths=live['protected_paths'],
+            job_states=live['job_states'],
+            referenced_music=live['referenced_music'],
+            revalidate=_live_state)
+    except Exception:
+        return {}
+
+
 def worker():
     while True:
         jid = store.q.get()
@@ -1187,6 +1379,10 @@ def worker():
                 continue
             with _PROCESS_LOCK:
                 process(jid)
+            # Job end is a safe eviction point: this job is terminal
+            # (or paused/cancelled with checkpoints protected by
+            # status), queued jobs stay protected by status.
+            prune_caches('job-end')
         except Exception as e:  # không để luồng xử lý chết
             try:
                 store.update(jid, status='error', error=str(e)[:700])

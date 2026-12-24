@@ -167,10 +167,41 @@ def check(o: Options):
     return data
 
 
+def _prune_caches_bg(force=False):
+    """Cache eviction off the request path, protecting live work.
+
+    Running OCR scans and transcoding previews are passed as protected
+    paths; jobs.prune_caches adds running/queued/paused jobs and
+    background-OCR job dirs.  Fail-safe by construction (see
+    paths.evict_caches): a prune error never reaches the UI or a job.
+    """
+    def run():
+        try:
+            protected = []
+            with _OCR_SCANS_LOCK:
+                protected += [paths.DATA_DIR / 'ocr-scans' / e['id']
+                              for e in _OCR_SCANS.values()
+                              if e.get('status') == 'running']
+            with _preview_lock:
+                protected += [paths.DATA_DIR / 'previews' / pid
+                              for pid, st in _preview_state.items()
+                              if st.get('status') == 'transcoding']
+            jobs.prune_caches('main', force=force,
+                              protected_paths=protected)
+        except Exception:
+            pass
+    threading.Thread(target=run, daemon=True,
+                     name='vdt-cache-evict').start()
+
+
 @app.on_event('startup')
 def start():
     settings.load()
     threading.Thread(target=jobs.worker, daemon=True).start()
+    # Reclaim previews/scans/caches orphaned by previous runs (the
+    # in-memory scan registry starts empty, so old scan dirs were
+    # previously never deleted).  Background: never blocks startup.
+    _prune_caches_bg(force=True)
 
 
 @app.get('/api/fonts')
@@ -606,6 +637,7 @@ def create_ocr_scan(file: UploadFile = File(...),
             shutil.rmtree(paths.DATA_DIR / 'ocr-scans' / old['id'],
                           ignore_errors=True)
     _start_ocr_scan(entry)
+    _prune_caches_bg()  # bound ocr-scans/ incl. restart orphans
     return _ocr_scan_snapshot(entry)
 
 
@@ -628,6 +660,7 @@ def retry_ocr_scan(scan_id: str):
             raise HTTPException(409, 'Đang quét OCR, hãy chờ xong rồi quét lại.')
         entry['attempt'] = int(entry.get('attempt') or 1) + 1
     _start_ocr_scan(entry)
+    _prune_caches_bg()  # bound ocr-scans/ incl. restart orphans
     return _ocr_scan_snapshot(entry)
 
 
@@ -834,6 +867,7 @@ def local_preview(file: UploadFile = File(...)):
         pass
     if not playable:
         _start_preview_proxy(pid)
+    _prune_caches_bg()  # bound previews/ (was: never deleted)
     return _preview_info(pid)
 
 @app.get('/api/local-preview/{pid}')

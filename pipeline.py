@@ -621,12 +621,45 @@ def download(url, job_dir, progress=None):
                 raise RuntimeError(cookie_error_message(category, source) +
                                    ' Cách khác: tải file video về máy rồi thêm bằng mục file local.') from e
             raise
-    files = [f for f in Path(job_dir).glob('source.*') if f.suffix.lower() in ('.mp4', '.mkv', '.webm', '.mov')]
-    if not files:
-        if _rejected:
-            raise RuntimeError(_rejected[0])
-        raise RuntimeError('Tải xong nhưng không tìm thấy file video.')
-    return files[0].name, (info or {}).get('title') or url
+    # Pick the file yt-dlp says it produced, never glob order: a
+    # video-only fragment (source.f137.mp4 / source.webm) left by a
+    # failed first attempt sat beside the merged file and files[0]
+    # returned whichever the filesystem listed first -- the wrong
+    # (silent/truncated) video then ran the whole job.
+    chosen = None
+    for entry in (info or {}).get('requested_downloads') or []:
+        cand = Path(str(entry.get('filepath') or ''))
+        if cand.parent == Path(job_dir) and cand.is_file() \
+                and cand.suffix.lower() in ('.mp4', '.mkv', '.webm', '.mov'):
+            chosen = cand
+            break
+    if chosen is None:
+        files = [f for f in Path(job_dir).glob('source.*')
+                 if f.suffix.lower() in ('.mp4', '.mkv', '.webm', '.mov')
+                 and not re.fullmatch(r'source\.f\d+\.[^.]+', f.name)]
+        if not files:
+            if _rejected:
+                raise RuntimeError(_rejected[0])
+            raise RuntimeError('Tải xong nhưng không tìm thấy file video.')
+        _prio = {'.mp4': 0, '.mkv': 1, '.webm': 2, '.mov': 3}
+        chosen = sorted(files, key=lambda f: (_prio[f.suffix.lower()],
+                                              f.name))[0]
+    # A merged-but-truncated file is playable yet shorter than the
+    # video that was asked for; admission alone cannot know that.
+    try:
+        _want = float((info or {}).get('duration') or 0)
+    except (TypeError, ValueError):
+        _want = 0
+    if _want > 10:
+        try:
+            _got = duration(chosen)
+        except Exception:
+            _got = 0
+        if _got and _got < _want - max(2.0, 0.05 * _want):
+            raise RuntimeError(
+                f'File tải về bị cụt ({_got:.0f}s so với video '
+                f'{_want:.0f}s); bấm Thử lại để tải lại.')
+    return chosen.name, (info or {}).get('title') or url
 
 
 # ---------- 2. Nhận lời ----------
@@ -2209,6 +2242,27 @@ def _wrong_language_aggregate(texts, target_code):
     return None
 
 
+def _transcript_wrong_language(segs, target_code):
+    """True when a transcript plainly is not target_code.
+
+    jobs skips translation when ASR's detected language equals the
+    target; a mis-detected transcript (Spanish speech detected as
+    Portuguese) then shipped untranslated subtitle+voice in the
+    wrong language. Per-line positive evidence on a clear majority
+    (or the aggregate verdict) revokes the skip and the lines go
+    through translation instead. Legit target text does not flag:
+    _wrong_language needs another language to beat the target.
+    """
+    texts = [str(s.get('text') or '') for s in (segs or [])
+             if re.search(r'[^\W_]', str(s.get('text') or ''), re.UNICODE)]
+    if len(texts) < 3:
+        return False
+    if _wrong_language_aggregate(texts, target_code):
+        return True
+    flagged = sum(1 for t in texts if _wrong_language(t, target_code))
+    return flagged >= 3 and flagged >= 0.7 * len(texts)
+
+
 def _source_number_lang(text):
     """Language whose number words to count in a source line.
 
@@ -3602,8 +3656,13 @@ def synth(text, voice, out, tries=5, voices=None, log=None, label='Giọng đọ
     _concat_mp3(parts, out)
     return used_voices
 
-def decode(path, tempo=1.0, cwd=None):
+def decode(path, tempo=1.0, cwd=None, stream_index=None):
     cmd = ['ffmpeg', '-v', 'error', '-i', str(path)]
+    if stream_index is not None:
+        # Same audio stream the render/admission picked (first audio),
+        # not ffmpeg's default-best, which can differ on multi-track
+        # sources and put a different track under the dub.
+        cmd += ['-map', f'0:{int(stream_index)}']
     if abs(tempo - 1) > 0.01:
         cmd += ['-filter:a', f'atempo={tempo:.3f}']
     cmd += ['-f', 's16le', '-ar', str(SR), '-ac', '1', '-']
@@ -3630,9 +3689,34 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
     import numpy as np
     from concurrent.futures import ThreadPoolExecutor, as_completed
     mix = np.zeros(int(total * SR) + SR, dtype=np.float32)
-    # Decode background audio while network TTS is in flight.
+    try:
+        bg_volume = float(bg_volume)
+    except (TypeError, ValueError):
+        bg_volume = -1.0
+    if not 0.0 <= bg_volume <= 1.0:
+        raise QualityGateError(
+            f'Âm lượng nền gốc không hợp lệ ({bg_volume}); '
+            'không xuất video sai âm lượng đã chọn.')
+    # Decode background audio while network TTS is in flight. Only
+    # when background was actually requested: bg_volume=0 used to
+    # decode anyway, and a decode failure was logged as "no original
+    # audio" and the job completed without the requested background
+    # bed (corrupt audio track / decode timeout looked identical).
     bg_pool = ThreadPoolExecutor(max_workers=1)
-    bg_future = bg_pool.submit(decode, source)
+    _bg_probe = probe_media(source)
+    _bg_index = _bg_probe.get('aindex')
+    if bg_volume > 0 and _bg_probe.get('has_video') and _bg_index is None:
+        bg_pool.shutdown(wait=False)
+        raise QualityGateError(
+            'Đã chọn giữ âm thanh gốc làm nền nhưng video không có '
+            'luồng âm thanh; không xuất video thiếu nền. '
+            'Đặt âm lượng nền về 0 nếu video thật sự không có tiếng.')
+    if bg_volume > 0 and _bg_index is not None:
+        bg_future = bg_pool.submit(decode, source, stream_index=_bg_index)
+    elif bg_volume > 0:
+        bg_future = bg_pool.submit(decode, source)
+    else:
+        bg_future = None
     tuning = voice_tuning(voice_profile, voice_rate, voice_pitch, voice_volume)
     gender = 'male' if gender == 'male' else 'female'
     # Locked voice first, then the remaining same-gender candidates
@@ -3682,6 +3766,15 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
                 was_cached = False; saved_voices = set()
             if any(v.startswith('gtts-') for v in saved_voices):
                 tts_state['prefer_gtts'] = True
+        if was_cached:
+            # LRU touch: cache eviction (paths.evict_caches) orders by
+            # mtime, so a hit must refresh it or a clip reused by every
+            # batch looks ancient and is evicted first.
+            for _f in (clip, voice_file):
+                try:
+                    os.utime(_f)
+                except Exception:
+                    pass
         items.append((i, seg, text, clip, saved_voices, was_cached, plan))
 
     if tts_state.get('prefer_gtts'):
@@ -3696,6 +3789,12 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
                 gvoices = _read_voice_file(gfile) if gfile.is_file() else set()
                 gcached = _valid_audio(gclip) and \
                     gvoices == {_gtts_marker(lang, gender)}
+                if gcached:
+                    for _f in (gclip, gfile):
+                        try:
+                            os.utime(_f)
+                        except Exception:
+                            pass
                 unified.append((i, seg, text, gclip,
                                 gvoices if gcached else set(), gcached, plan))
             else:
@@ -3837,6 +3936,7 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
         _key = str(_it[3]) if _it[3] is not None else f'none-{_it[0]}'
         _by_clip.setdefault(_key, []).append(_it)
     _unique = [group[0] for group in _by_clip.values()]
+    _synth_exc = None
     try:
         with ThreadPoolExecutor(max_workers=min(workers, max(1, len(_unique)))) as pool:
             futures = {pool.submit(synth_item, item): item for item in _unique}
@@ -3858,13 +3958,34 @@ def build_dub(source, segs, lang, gender, bg_volume, work, out_wav, log, tick=la
                 log(f'Lồng tiếng {completed}/{len(segs)} câu'
                     + (' (dùng lại bản đã tạo trước đó)' if was_cached else ''))
                 tick(completed, len(segs))
-    finally:
+    except BaseException as _exc:  # re-raised after bg handling below
+        _synth_exc = _exc
+    if bg_future is not None:
         try:
-            bg = bg_future.result() * bg_volume
-            mix[:min(len(bg), len(mix))] += bg[:len(mix)]
-        except RuntimeError:
-            log('Video không có âm thanh gốc, chỉ dùng giọng đọc.')
-        bg_pool.shutdown(wait=False)
+            bg = bg_future.result()
+        except Exception as _bg_exc:
+            bg_pool.shutdown(wait=False)
+            if _synth_exc is None:
+                raise QualityGateError(
+                    'Không đọc được âm thanh gốc để làm nền '
+                    f'({type(_bg_exc).__name__}); không xuất video '
+                    'thiếu nền đã chọn. Bấm Thử lại, hoặc đặt âm '
+                    'lượng nền về 0.') from _bg_exc
+            bg = None
+        if bg is not None:
+            if not len(bg):
+                bg_pool.shutdown(wait=False)
+                if _synth_exc is None:
+                    raise QualityGateError(
+                        'Âm thanh gốc làm nền trống; không xuất video '
+                        'thiếu nền đã chọn. Đặt âm lượng nền về 0 nếu '
+                        'video thật sự không có tiếng.')
+            else:
+                bg = bg * bg_volume
+                mix[:min(len(bg), len(mix))] += bg[:len(mix)]
+    bg_pool.shutdown(wait=False)
+    if _synth_exc is not None:
+        raise _synth_exc
     # Voice-consistency gate on the UNION of per-line voice sets.
     # Each line reports every voice inside it (parts/clauses), so
     # mixing within one line is gated exactly like mixing across
@@ -5348,6 +5469,28 @@ def _cluster_ocr_detections(raw, interval, duration, max_boxes=None,
             tall_caption = _is_tall_caption_box(
                 geometry[0], geometry[1], geometry[2], geometry[3],
                 score=max_score)
+            if (geometry[3] > OCR_MAX_HEIGHT and not tall_caption
+                    and geometry[3] <= 0.15 and geometry[2] <= 0.86
+                    and (geometry[1] + geometry[3] / 2 <= 0.22
+                         or geometry[1] + geometry[3] / 2 >= 0.62)):
+                # Crop-only steady state (probe- or re-learned zone)
+                # returns taller detector boxes (h~0.10 at 640-wide
+                # crop vs ~0.09 full-frame) and per-frame y jitter
+                # inflates the min/max extent to h~0.117.  A short
+                # caption line (w~0.20, aspect <3) then fails the
+                # tall-caption exception and sanitize deleted the
+                # whole tracked line (Luis 383s: 103-109s, 268-279s,
+                # 310-313s lines lost, sweep-only cover).  Clamp the
+                # evidence height symmetrically around the median
+                # centre, like the width clamp above; detector boxes
+                # carry padding and the inpaint ROI pads back out, so
+                # glyphs stay inside.  Mid-frame tall boxes are not
+                # clamped and still fail sanitize (no blur band).
+                _cy = statistics.median(
+                    [d[3] + d[5] / 2 for d in sub_items])
+                geometry[1] = max(0.0, min(1.0 - OCR_MAX_HEIGHT,
+                                           _cy - OCR_MAX_HEIGHT / 2))
+                geometry[3] = OCR_MAX_HEIGHT
             # Short CJK lines (河南的: w0.14 h0.089, aspect <3 so not a
             # "tall caption") were dropped here: detector-only score is
             # a fixed 0.91, never >=0.92, and a 1-second line has <3
@@ -5493,9 +5636,12 @@ def ocr_cover_quality(boxes):
 def _scene_cut_times(job_dir, source_name, timeout=600):
     """Scene-cut timestamps via FFmpeg scene detection (best effort)."""
     try:
+        _src_path = Path(job_dir) / source_name
         proc = subprocess.run(
-            ['ffmpeg', '-v', 'info', '-i', source_name, '-vf',
-             "select='gt(scene,0.35)',showinfo",
+            ['ffmpeg', '-v', 'info', '-i', source_name,
+             '-map', _video_stream_map(
+                 _src_path if _src_path.is_file() else source_name),
+             '-vf', "select='gt(scene,0.35)',showinfo",
              '-an', '-f', 'null', '-'],
             cwd=job_dir, capture_output=True, timeout=max(5.0, float(timeout)),
             **hidden_subprocess_kwargs())
@@ -7206,13 +7352,42 @@ def _plan_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
     if not chunks:
         return None
     sampled = _stride_sample_chunks(chunks, 72)
+    _probe = probe_media(Path(job_dir) / source_name)
+    if (_probe.get('vindex') is not None
+            and _probe.get('first_vindex') is not None
+            and _probe['vindex'] != _probe['first_vindex']):
+        # cv2.VideoCapture cannot select a stream: it reads the FIRST
+        # video stream, so plates would composite pixels from a
+        # different picture into the cleaned largest-stream export.
+        # Skip LaMa plates (Telea still covers); never plate wrong.
+        if log:
+            log('Nguồn nhiều luồng hình: bỏ plate LaMa (cv2 chỉ đọc '
+                'luồng đầu), che text bằng Telea trên luồng chính.')
+        return None
     cap = cv2.VideoCapture(str(Path(job_dir) / source_name))
     started = time.monotonic()
     seek_seconds = 0.0
     candidates = []
+    # Scoring is synchronous before the frame loop and its seeks are
+    # not in the plate window/reserve arithmetic: 63 candidates took
+    # 25.2s (24.4s seeks) of a 99s budget on Luis's 90s slice under
+    # VM contention, delaying the loop into a partial cover.  Score
+    # in bit-reversal order (any prefix spans the whole timeline, as
+    # in OCR detection) and stop once scoring exceeds its cap;
+    # plates then go to the most complex chunks among those scored.
+    # Clean-machine scoring (~11s on the 383s video) is under the
+    # cap and unchanged.
+    _score_cap = min(20.0, max(6.0, budget * 0.12))
+    _bits = max(1, max(1, len(sampled) - 1).bit_length())
+    _score_order = sorted(
+        range(len(sampled)),
+        key=lambda i: int(format(i, f'0{_bits}b')[::-1], 2))
     try:
         # Score a bounded candidate set by background complexity.
-        for span, a, b, box in sampled:
+        for _scored, _si in enumerate(_score_order):
+            if _scored >= 12 and time.monotonic() - started > _score_cap:
+                break
+            span, a, b, box = sampled[_si]
             seek_started = time.monotonic()
             cap.set(cv2.CAP_PROP_POS_MSEC, (a + b) / 2 * 1000)
             ok, frame = cap.read()
@@ -7332,6 +7507,17 @@ def _run_lama_plate_batches(plan, store=None):
                     > plan['plate_window'] \
                     + plan['per_plate'] * plan['batch_size']:
                 stop = 'deadline'
+            if stop is None and plan['budget_end'] is not None:
+                # Do not start a batch that cannot finish inside the
+                # budget: it only contends with the frame loop (the
+                # cover) for plates that arrive after the deadline,
+                # when the loop no longer waits for them.  Rate is
+                # measured from batches already built, falling back
+                # to the plan estimate for the first batch.
+                _rate = ((now - batches_started) / built if built
+                         else plan['per_plate'])
+                if now + _rate * len(group) > plan['budget_end']:
+                    stop = 'deadline'
             if stop:
                 if store is not None:
                     for item in group_items + items[idx:]:
@@ -7498,18 +7684,40 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                                            'natural_checked': 0,
                                            'natural_failed': 0})
     plates = state.get('lama_plates') or {}
-    boxes = sorted(boxes, key=lambda b: bool(
-        _ocr_box_metadata(b).get('synthetic')))
-    if any(not _ocr_box_metadata(b).get('synthetic') for b in boxes):
+    # Per-box cache (intervals/plate key/synthetic flag/ROI rect):
+    # boxes are static for the whole pass, but metadata dict copies
+    # and _roi_rect were recomputed for every box on every frame.
+    _cache = state.setdefault('_box_cache', {})
+
+    def _box_info(b):
+        info = _cache.get(id(b))
+        if info is None:
+            if len(_cache) > 512:
+                _cache.clear()
+            info = {'intervals': _box_intervals(b),
+                    'pkey': _plate_key(b),
+                    'synthetic': bool(
+                        _ocr_box_metadata(b).get('synthetic')),
+                    'rect': {}}
+            _cache[id(b)] = info
+        return info
+
+    boxes = sorted(boxes, key=lambda b: _box_info(b)['synthetic'])
+    if any(not _box_info(b)['synthetic'] for b in boxes):
         # Real tracked line active: sweep would double inpaint cost for
         # the whole video and blow the budget (partial cover).  Sweep
         # exists for detector-blind lines in OCR gaps.
-        boxes = [b for b in boxes
-                 if not _ocr_box_metadata(b).get('synthetic')]
+        boxes = [b for b in boxes if not _box_info(b)['synthetic']]
     segments = state.setdefault('segments', {})
     gate = bool(state.get('gate_frame', True))
     for box in boxes:
-        x0, y0, x1, y1 = _roi_rect(box, size)
+        _info = _box_info(box)
+        _synthetic = _info['synthetic']
+        _rect = _info['rect'].get(size)
+        if _rect is None:
+            _rect = _roi_rect(box, size)
+            _info['rect'][size] = _rect
+        x0, y0, x1, y1 = _rect
         roi = frame[y0:y1, x0:x1]
         if roi.size == 0:
             continue
@@ -7527,17 +7735,10 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             used += 1
             continue
         # Segment key first: presence gate needs it before plates.
-        # Intervals/plate keys are cached per box object: recomputing
-        # (with interval coalescing) for every box every frame cost
-        # ~0.6s per 40s segment for no new information.
-        _cache = state.setdefault('_box_cache', {})
-        _cached = _cache.get(id(box))
-        if _cached is None:
-            _cached = (_box_intervals(box), _plate_key(box))
-            if len(_cache) > 512:
-                _cache.clear()
-            _cache[id(box)] = _cached
-        _intervals, _pkey = _cached
+        # Intervals/plate keys come from the per-box cache above:
+        # recomputing (with interval coalescing) for every box every
+        # frame cost ~0.6s per 40s segment for no new information.
+        _intervals, _pkey = _info['intervals'], _info['pkey']
         _interval = next(((a, b) for a, b in _intervals
                           if t is None or a - 0.3 <= t <= b + 0.3),
                          _intervals[0] if _intervals else (0, 0))
@@ -7637,7 +7838,7 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     cv2, np, roi,
                     confirm=(seg is None or _force_confirm
                              or _absent_calls % 4 == 0),
-                    ocr_evidence=not _ocr_box_metadata(box).get('synthetic')):
+                    ocr_evidence=not _synthetic):
                 if seg is None:
                     segments[key] = {'rect': (x0, y0, x1, y1),
                                      'mask': None, 'strategy': 'absent',
@@ -7839,12 +8040,12 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                 if len(segments) > 48:  # prune stale masks/copies (RAM)
                     for _old in list(segments)[:-32]:
                         segments.pop(_old, None)
-            if _ocr_box_metadata(box).get('synthetic') and (
+            if _synthetic and (
                     seg.get('mask') is None
                     or float(np.mean(seg['mask'] > 0)) < 0.015):
                 continue  # sweep: no glyph evidence, leave frame alone
             if seg['strategy'] == 'band' or seg['mask'] is None:
-                if _ocr_box_metadata(box).get('synthetic'):
+                if _synthetic:
                     continue  # sweep box: glyph inpaint only, no band
                 fixed = _blur_roi(cv2, np, roi, seg['mask'])
                 quality['blurred'] += 1
@@ -8072,7 +8273,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                # v41: stride-sampled candidates + overlapped plates
                # change which chunks are plated, so a v40 cached
                # clean must not be reused as if it had them.
-               'version': 'segment-plate-v40-replicate-reuse-mask-v41-stride-overlap'}
+               'version': 'segment-plate-v40-replicate-reuse-mask-v41-stride-overlap-v42-streamselect'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -8133,6 +8334,7 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
     if not out_path.is_file() and shared.is_file() and shared.stat().st_size > 0:
         try:
             import shutil as _sh; _sh.copy2(shared, out_path)
+            os.utime(shared)  # LRU touch for cache eviction ordering
         except Exception:
             pass
     if out_path.is_file() and out_path.stat().st_size > 0:
@@ -8180,8 +8382,11 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
              else ['-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency',
                    '-crf', '23', '-threads', '0', '-pix_fmt', 'yuv420p'])
     w, h = _even_at_least(size[0]), _even_at_least(size[1])
+    _src_probe = probe_media(job / source_name)
     decode = subprocess.Popen(
         ['ffmpeg', '-v', 'error', '-i', source_name,
+         '-map', (f"0:{_src_probe['vindex']}"
+                  if _src_probe.get('vindex') is not None else '0:v:0'),
          '-vf', (f'scale={w}:{h}:flags=bilinear,setsar=1'
                  if size != (w, h) else 'setsar=1'),
          '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-'],
@@ -8197,12 +8402,15 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
         ['ffmpeg', '-y', '-v', 'error',
          '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-s', f'{w}x{h}',
          '-r', f'{fps:.3f}', '-i', '-', '-i', source_name,
-         '-map', '0:v:0', '-map', '1:a?', '-shortest'] + codec +
+         '-map', '0:v:0', '-map', (f"1:{_src_probe['aindex']}"
+         if _src_probe.get('aindex') is not None else '1:a?'),
+         '-shortest'] + codec +
         _inpaint_acodec + [out_name + '.tmp.mp4'],
         cwd=job_dir, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL,
         **hidden_subprocess_kwargs())
     frame_bytes = w * h * 3
     _active_index = [(b, _box_intervals(b)) for b in boxes]
+    _dedupe_cache = {}
     total_frames = max(1, int(dur * fps))
     state = {'lama_plates': {} if force_blur_from_start else plates,
              'cheap_deadline': force_blur_from_start,
@@ -8271,7 +8479,19 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
             active = [b for b, _iv in _active_index
                       if any(a - 0.25 <= t <= z + 0.25 for a, z in _iv)]
             if len(active) > 1:
-                active = _dedupe_active_boxes(active)
+                # The active set changes only at interval boundaries;
+                # dedupe (sort + containment) on the identical set
+                # every frame was pure repeat work.  Cached lists are
+                # never mutated downstream (inpaint_frame_boxes
+                # re-sorts into a new list).
+                _akey = tuple(id(b) for b in active)
+                _deduped = _dedupe_cache.get(_akey)
+                if _deduped is None:
+                    if len(_dedupe_cache) > 512:
+                        _dedupe_cache.clear()
+                    _deduped = _dedupe_active_boxes(active)
+                    _dedupe_cache[_akey] = _deduped
+                active = _deduped
             state['cheap_deadline'] = force_blur_from_start or partial_until is not None
             if active:
                 buf = bytearray(raw)
@@ -8697,18 +8917,37 @@ def _shared_cache_dir():
     return path
 
 
+_FINGERPRINT_CACHE = {}
+
+
 def _content_fingerprint(path):
     # Full streaming hash: sampled head/mid/tail collided for two files
     # differing outside the samples, reusing another video's OCR/inpaint
-    # cache. Hashing is seconds vs minutes of OCR/render.
+    # cache. Hashing is seconds vs minutes of OCR/render.  The same
+    # source is hashed for the transcript, OCR and inpaint caches in
+    # one job (jobs._source_fingerprint delegates here), so memoize
+    # per (path, size, mtime): identical digest, one read of a file
+    # that can be hundreds of MB.
+    try:
+        stat = Path(path).stat()
+        key = (str(Path(path).resolve()), stat.st_size, stat.st_mtime_ns)
+    except Exception:
+        key = None
+    if key is not None and key in _FINGERPRINT_CACHE:
+        return _FINGERPRINT_CACHE[key]
     try:
         digest = hashlib.sha256()
         with open(path, 'rb') as fh:
             for chunk in iter(lambda: fh.read(1024 * 1024), b''):
                 digest.update(chunk)
-        return digest.hexdigest()
+        result = digest.hexdigest()
     except Exception:
         return str(path)
+    if key is not None:
+        if len(_FINGERPRINT_CACHE) > 16:
+            _FINGERPRINT_CACHE.clear()
+        _FINGERPRINT_CACHE[key] = result
+    return result
 
 
 def _ocr_cache_key(job_dir, source_name, o):
@@ -8719,7 +8958,7 @@ def _ocr_cache_key(job_dir, source_name, o):
         'cover_sensitivity', 'cover_padding',
         'ocr_include_regions', 'ocr_exclude_regions')}
     return hashlib.sha256(json.dumps(
-        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v16-fullhash'},
+        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v18-streamselect-zonerescan-crop-short-line'},
         sort_keys=True).encode('utf-8')).hexdigest()
 
 
@@ -8831,14 +9070,32 @@ def _ocr_segments(job_dir, source_name, o, log=None, deadline=None):
         # Scene-cut decoding overlaps frame extraction/OCR instead of adding
         # a second full sequential pass at the end.
         with ThreadPoolExecutor(max_workers=1) as pool:
-            cuts_future = pool.submit(_scene_cut_times, job_dir, source_name)
+            # Scene cuts are best-effort clustering help, but their
+            # ffmpeg decode had a 600s timeout and result() waited
+            # unbounded after detection: a slow cut scan could eat
+            # the whole inpaint reserve (or blow the background
+            # deadline) after OCR itself finished in budget.  Bound
+            # it by the detect deadline; on expiry _scene_cut_times
+            # returns () and clustering proceeds without cuts, the
+            # existing degraded path.  Unchanged when cuts finish
+            # inside the window (12s vs 161s detect, 90s slice).
+            _cuts_timeout = (max(5.0, deadline - time.monotonic())
+                             if deadline is not None else 600)
+            cuts_future = pool.submit(_scene_cut_times, job_dir,
+                                      source_name, timeout=_cuts_timeout)
             # Frame extraction previously ignored the OCR deadline (and
             # had no timeout): bound it by the remaining detect budget.
             _extract_timeout = (max(10.0, deadline - time.monotonic())
                                 if deadline is not None
                                 else max(180.0, dur * 2))
+            # Fit inside 960x960 (detector max side): scale=960:-2
+            # turned a 720x1280 vertical video into 960x1707 probe
+            # frames -- 3.2x the pixels for the detector to throw
+            # away, ~0.8s/frame OCR on a 24s synth.  Landscape dims
+            # are unchanged (1024x576 -> 960x540).
             run(['ffmpeg', '-y', '-v', 'error', '-i', source_name,
-                 '-vf', f'fps=1/{OCR_PROBE_INTERVAL:.3f},scale=960:-2,setsar=1',
+                 '-map', _video_stream_map(Path(job_dir) / source_name),
+                 '-vf', f'fps=1/{OCR_PROBE_INTERVAL:.3f},scale=960:960:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1',
                  '-q:v', '4', str(work / '%05d.jpg')], cwd=job_dir,
                 timeout=_extract_timeout)
             probe_frames = sorted(glob.glob(str(work / '*.jpg')))
@@ -8894,42 +9151,24 @@ def _scan_deadline_check(deadline):
 
 
 def probe_video_metadata(path):
-    """Video Ingestion metadata: size, fps, duration, aspect, rotation."""
-    out = run(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
-               '-show_entries', 'stream=width,height,avg_frame_rate,r_frame_rate,codec_name:stream_tags=rotate:stream_side_data=rotation:format=duration',
-               '-of', 'json', str(path)])
-    data = json.loads(out.decode('utf-8', 'replace'))
-    stream = (data.get('streams') or [{}])[0]
-    w, h = int(stream.get('width') or 0), int(stream.get('height') or 0)
-    rotation = 0
-    try:
-        rotation = int((stream.get('tags') or {}).get('rotate') or 0)
-    except Exception:
-        pass
-    for side in stream.get('side_data_list') or []:
-        try:
-            rotation = int(side.get('rotation') or rotation)
-        except Exception:
-            pass
-    if abs(rotation) % 180 == 90:
-        w, h = h, w
-    fps = 0.0
-    for key in ('avg_frame_rate', 'r_frame_rate'):
-        raw = str(stream.get(key) or '')
-        try:
-            num, _, den = raw.partition('/')
-            fps = float(num) / float(den or 1)
-        except Exception:
-            fps = 0.0
-        if fps > 0:
-            break
-    dur = float((data.get('format') or {}).get('duration') or 0)
+    """Video Ingestion metadata: size, fps, duration, aspect, rotation.
+
+    Measured on the largest real video stream (probe_media), not
+    v:0: a small first stream sized OCR/inpaint budgets and geometry
+    for the wrong picture while render exported the large stream.
+    Width/height are display-oriented (rotation already applied).
+    """
+    info = probe_media(path)
+    w = int(info.get('display_width') or info.get('width') or 0)
+    h = int(info.get('display_height') or info.get('height') or 0)
+    dur = float(info.get('duration') or 0)
     if dur <= 0:
         dur = duration(path)
-    return {'width': w, 'height': h, 'fps': round(fps, 3),
+    return {'width': w, 'height': h, 'fps': float(info.get('fps') or 0),
             'duration': round(dur, 3),
             'aspect_ratio': round(w / h, 4) if h else 0,
-            'rotation': rotation, 'codec': stream.get('codec_name') or ''}
+            'rotation': int(info.get('rotation') or 0),
+            'codec': info.get('vcodec') or ''}
 
 
 def _ocr_worker_count():
@@ -8976,9 +9215,13 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
             dets = _rapidocr_detect_frame(
                 engines[0], frames[i], sensitivity=o['cover_sensitivity'],
                 t0=t0, t1=min(dur, t0 + max(0.9, interval)),
-                # Zone passes cost 1.5-5s/frame; on long videos the
-                # probe alone ate ~30s of the detect deadline.
-                zones=() if total > 200 else ('top', 'bottom'))
+                # Zone passes on the probe cost ~2x the full-frame
+                # pass and bought nothing: zone learning reads the
+                # full-frame detections (identical probe hits with
+                # and without zone passes on Luis's video, 90s slice
+                # 2026-12-24), and the steady state below re-learns
+                # the zone from full scans when the probe is blind.
+                zones=())
         except OcrScanTimeout:
             raise
         except Exception:
@@ -8999,6 +9242,62 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
         zones = ('top',)
     if log and zones != ('top', 'bottom'):
         log(f'OCR: chữ gốc nằm ở vùng {zones[0]}, bỏ lượt quét vùng còn lại để tăng tốc.')
+    # The probe covers only the first ~6s: a video whose first lines
+    # start later (Luis's 90s slice: 0 probe detections, then 77
+    # bottom vs 2 top over the full scan) never learned its zone and
+    # paid full-frame + both zone passes (~1.14s/frame contended VM)
+    # instead of the caption crop (~0.18s/frame) for every frame --
+    # OCR alone blew the detect deadline and failed the job.  Keep
+    # counting zone hits as frames complete and switch the remaining
+    # frames to the same crop-only steady state the probe path uses
+    # (periodic full scans still catch a zone change / top title).
+    _zones_box = [zones]
+    _zone_lock = threading.Lock()
+    _learned_logged = [len(zones) == 1]
+    # Zone lock-in guard: once a single zone is learned, crop-only
+    # frames cannot see text that later appears in the other zone or
+    # mid-frame (top title cards after bottom captions, bilingual
+    # second line). Periodic full scans are the only evidence; when
+    # one finds text outside the learned zone, every crop-only frame
+    # is rescanned full-frame below instead of shipping that text
+    # uncovered. Track which frames were cropped and the evidence.
+    _crop_indices = []
+    _outside_evidence = [False]
+    def _outside_learned(dets, learned):
+        if len(learned) != 1:
+            return False
+        for d in dets or []:
+            cy = float(d[3]) + float(d[5]) / 2
+            if learned[0] == 'bottom' and cy < 0.58:
+                return True
+            if learned[0] == 'top' and cy >= 0.28:
+                return True
+        return False
+    if _outside_learned(
+            [d for dets in raw_by_index.values() for d in dets], zones):
+        _outside_evidence[0] = True
+
+    def _note_zone_hits(dets):
+        with _zone_lock:
+            for d in dets:
+                if d[3] < 0.28:
+                    zone_hits['top'] += 1
+                elif d[3] > 0.58:
+                    zone_hits['bottom'] += 1
+            if len(_zones_box[0]) != 1:
+                for zone, other in (('bottom', 'top'), ('top', 'bottom')):
+                    hits, others = zone_hits[zone], zone_hits[other]
+                    if hits >= 8 and others <= max(1, hits // 8):
+                        _zones_box[0] = (zone,)
+                        break
+            learned = _zones_box[0]
+            announce = (len(learned) == 1 and not _learned_logged[0])
+            if announce:
+                _learned_logged[0] = True
+        if announce and log:
+            log(f'OCR: chữ gốc nằm ở vùng {learned[0]} (học giữa chừng '
+                f'{zone_hits["bottom"]} dưới/{zone_hits["top"]} trên), '
+                'chuyển sang quét crop vùng chữ để tăng tốc.')
 
     def detect(i):
         if cancel_event is not None and cancel_event.is_set():
@@ -9007,6 +9306,7 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
             _incomplete[0] += 1
             return i, []  # counted below: partial scan must not complete
         t0 = float(times[i]) if times and i < len(times) else i * interval
+        zones = _zones_box[0]
         use_zones = zones
         if deadline is not None:
             remaining = deadline - time.monotonic()
@@ -9022,18 +9322,19 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
                                / max(1, workers)):
                 use_zones = ()
         # Single learned caption zone: crop-only per frame (exact
-        # boxes, ~3x faster, and mid-frame in-scene text/posters are
-        # not covered as false positives).  Every 24th frame still
-        # full-scans so a zone change or top title is not missed for
-        # the whole video.
-        crop_only = zones[0] if len(zones) == 1 and i % 24 else None
+        # boxes, ~3x faster).  Every 12th frame still full-scans so
+        # a zone change / top title / mid-frame line is detected and
+        # triggers the crop-frame rescan below; at 24 the evidence
+        # frame could be ~19s from the text it proved existed, and
+        # the crop frames in between were never revisited.
+        crop_only = zones[0] if len(zones) == 1 and i % 12 else None
         if crop_only is None and len(zones) == 1:
             # Periodic full scan exists to catch a zone change; also
             # running the learned-zone crop on the same frame only
             # duplicates detections neighbouring crop frames provide.
             use_zones = ()
         try:
-            return i, _rapidocr_detect_frame(
+            dets = _rapidocr_detect_frame(
                 engines[i % workers], frames[i],
                 sensitivity=o['cover_sensitivity'],
                 t0=t0, t1=min(dur, t0 + max(0.9, interval)),
@@ -9043,6 +9344,13 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
         except Exception:
             _frame_errors[0] += 1
             return i, []
+        _note_zone_hits(dets)
+        with _zone_lock:
+            if crop_only:
+                _crop_indices.append(i)
+            elif _outside_learned(dets, _zones_box[0]):
+                _outside_evidence[0] = True
+        return i, dets
 
     if probe < total:
         done = probe
@@ -9061,6 +9369,44 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
                 done += 1
                 if progress:
                     progress(done / total)
+    if len(_zones_box[0]) == 1:
+        _other = 'top' if _zones_box[0][0] == 'bottom' else 'bottom'
+        if zone_hits[_other] > 0:
+            _outside_evidence[0] = True
+    if _outside_evidence[0] and _crop_indices and not _incomplete[0]:
+        # Text exists outside the learned zone: crop-only frames may
+        # have missed whole lines there. Rescan exactly those frames
+        # full-frame + both zone passes and merge; deadline/error
+        # accounting is the same fail-closed path as the main scan.
+        if log:
+            log(f'OCR: phát hiện chữ ngoài vùng đã học '
+                f'({_zones_box[0][0]}); quét lại {len(_crop_indices)} '
+                'khung crop bằng quét toàn khung để không sót chữ.')
+        def _rescan(i):
+            if cancel_event is not None and cancel_event.is_set():
+                raise OcrScanTimeout('Quét OCR đã bị hủy.')
+            if deadline is not None and time.monotonic() > deadline:
+                _incomplete[0] += 1
+                return i, []
+            t0 = float(times[i]) if times and i < len(times) else i * interval
+            try:
+                dets = _rapidocr_detect_frame(
+                    engines[i % workers], frames[i],
+                    sensitivity=o['cover_sensitivity'],
+                    t0=t0, t1=min(dur, t0 + max(0.9, interval)),
+                    zones=('top', 'bottom'), crop_only=None)
+            except OcrScanTimeout:
+                raise
+            except Exception:
+                _frame_errors[0] += 1
+                return i, []
+            return i, dets
+        with ThreadPoolExecutor(max_workers=workers,
+                                thread_name_prefix='vdt-ocr-rescan') as pool:
+            for i, dets in pool.map(_rescan, sorted(set(_crop_indices))):
+                if dets:
+                    raw_by_index[i] = _dedupe_detections(
+                        list(raw_by_index.get(i) or []) + list(dets))
     # Fail closed on a partial scan: deadline-truncated detection used
     # to return early-only boxes, inpaint covered those, and the job
     # completed with original text still visible on unscanned frames.
@@ -9232,7 +9578,8 @@ def ocr_scan_video(source, work_dir, options=None, progress=None, timeout=None,
     try:
         proc = subprocess.run(
             ['ffmpeg', '-y', '-v', 'error', '-i', str(source),
-             '-vf', f'fps=1/{OCR_PROBE_INTERVAL:.3f},scale=960:-2,setsar=1',
+             '-map', _video_stream_map(source),
+             '-vf', f'fps=1/{OCR_PROBE_INTERVAL:.3f},scale=960:960:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1',
              '-q:v', '4', str(frames_dir / '%05d.jpg')],
             capture_output=True, timeout=remaining, **hidden_subprocess_kwargs())
     except subprocess.TimeoutExpired:
@@ -9380,10 +9727,10 @@ def _has_audio(path):
         return False
 
 
-def music_audio_filter(o, dur, main_idx, music_idx):
+def music_audio_filter(o, dur, main_idx, music_idx, main_stream=None):
     o=normalize_render_options(o); dur=max(0.5,float(dur))
     fi=min(o['music_fade_in'],dur/2); fo=min(o['music_fade_out'],dur/2)
-    main_src=f'{main_idx}:a:0' if main_idx is not None else '0:a:0'
+    main_src=main_stream or (f'{main_idx}:a:0' if main_idx is not None else '0:a:0')
     chain=f"[{main_src}]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[maina]"
     chain+=(f";[{music_idx}:a:0]atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,"
             f"aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={o['music_volume']:.3f}")
@@ -9656,7 +10003,9 @@ def probe_media(path):
     """ffprobe summary: duration/size/codecs; {} when unreadable."""
     try:
         out = run(['ffprobe', '-v', 'error', '-show_entries',
-                   'stream=codec_type,codec_name,width,height,duration:'
+                   'stream=index,codec_type,codec_name,width,height,'
+                   'duration,avg_frame_rate,r_frame_rate:'
+                   'stream_tags=rotate:stream_side_data=rotation:'
                    'stream_disposition=attached_pic:format=duration',
                    '-of', 'json', str(path)])
         data = json.loads(out.decode('utf-8', 'replace') if isinstance(out, bytes) else out)
@@ -9664,7 +10013,10 @@ def probe_media(path):
         return {}
     info = {'duration': 0.0, 'width': 0, 'height': 0, 'vcodec': '', 'acodec': '',
             'vduration': 0.0, 'aduration': 0.0,
-            'has_video': False, 'has_audio': False}
+            'has_video': False, 'has_audio': False,
+            'vindex': None, 'aindex': None, 'fps': 0.0, 'rotation': 0,
+            'first_vindex': None,
+            'display_width': 0, 'display_height': 0}
     try:
         info['duration'] = float((data.get('format') or {}).get('duration') or 0)
     except (TypeError, ValueError):
@@ -9676,6 +10028,8 @@ def probe_media(path):
             stream_dur = 0.0
         if st.get('codec_type') == 'video' and not \
                 (st.get('disposition') or {}).get('attached_pic'):
+            if info['first_vindex'] is None:
+                info['first_vindex'] = st.get('index')
             # Largest real video stream (ffmpeg's default choice); an
             # attached cover picture must not pose as the video.
             _w, _h = int(st.get('width') or 0), int(st.get('height') or 0)
@@ -9684,11 +10038,54 @@ def probe_media(path):
                 info['width'], info['height'] = _w, _h
                 info['vduration'] = stream_dur
                 info['has_video'] = bool(_w and _h and info['vcodec'])
+                info['vindex'] = st.get('index')
+                _fps = 0.0
+                for _key in ('avg_frame_rate', 'r_frame_rate'):
+                    _num, _, _den = str(st.get(_key) or '').partition('/')
+                    try:
+                        _fps = float(_num) / float(_den or 1)
+                    except (TypeError, ValueError):
+                        _fps = 0.0
+                    if _fps > 0:
+                        break
+                info['fps'] = round(_fps, 3)
+                _rotation = 0
+                try:
+                    _rotation = int((st.get('tags') or {}).get('rotate') or 0)
+                except Exception:
+                    pass
+                for _side in st.get('side_data_list') or []:
+                    try:
+                        _rotation = int(_side.get('rotation') or _rotation)
+                    except Exception:
+                        pass
+                info['rotation'] = _rotation
+                if abs(_rotation) % 180 == 90:
+                    info['display_width'], info['display_height'] = _h, _w
+                else:
+                    info['display_width'], info['display_height'] = _w, _h
         elif st.get('codec_type') == 'audio' and not info['acodec']:
             info['acodec'] = st.get('codec_name') or ''
             info['aduration'] = stream_dur
             info['has_audio'] = bool(info['acodec'])
+            info['aindex'] = st.get('index')
     return info
+
+
+def _video_stream_map(path):
+    """Explicit ffmpeg map for the largest real video stream.
+
+    Without -map, ffmpeg's default stream selection is a bitrate/
+    disposition heuristic: on a multi-stream source it picked the
+    small first stream for OCR frame extraction while admission and
+    render used the largest, so cover boxes/plates were computed on
+    a different picture than the one exported (original text then
+    shipped uncovered at full geometry). Every frame-reading path
+    must select the same stream probe_media measured.
+    """
+    info = probe_media(path)
+    idx = info.get('vindex')
+    return f'0:{idx}' if idx is not None else '0:v:0'
 
 
 # ---------- Quality gate (release gate) ----------
@@ -10053,7 +10450,8 @@ def validate_voice_wav(path, segs=None, duration_seconds=0):
 
 
 def validate_output_media(path, expected_duration=0, require_audio=False,
-                          segs=None):
+                          segs=None, expected_size=None, expected_fps=0,
+                          audible_audio=None):
     """Final-output gate: playable container, video stream, duration, audio.
 
     Audio loudness is measured with volumedetect (decodes the audio track)
@@ -10084,6 +10482,31 @@ def validate_output_media(path, expected_duration=0, require_audio=False,
             'tương thích MP4 phổ thông (cần aac/mp3); không hoàn thành.')
     if not info.get('duration'):
         raise QualityGateError('Video xuất ra không đọc được thời lượng.')
+    if expected_size:
+        # Geometry is part of the request even at "original" aspect:
+        # a multi-stream source rendered from its small first stream
+        # (320x180 for a 1280x720 video) passed every gate and
+        # completed downgraded. Display dims, so rotation metadata
+        # on a stream-copied output is not a false mismatch; +-2px
+        # absorbs the even-truncation of the encode graph.
+        _dw = info.get('display_width') or info.get('width')
+        _dh = info.get('display_height') or info.get('height')
+        if abs(_dw - int(expected_size[0])) > 2 \
+                or abs(_dh - int(expected_size[1])) > 2:
+            raise QualityGateError(
+                f'Video xuất {_dw}x{_dh} không đúng kích thước nguồn '
+                f'{int(expected_size[0])}x{int(expected_size[1])}; '
+                'không hoàn thành video bị hạ độ phân giải.')
+    if expected_fps and float(expected_fps) > 0:
+        _fps = float(info.get('fps') or 0)
+        if not _fps or _fps < 0.45 * float(expected_fps) \
+                or _fps > 2.2 * float(expected_fps):
+            raise QualityGateError(
+                f'Tốc độ khung hình video xuất ({_fps:g} fps) lệch '
+                f'nguồn ({float(expected_fps):g} fps); không hoàn '
+                'thành video sai nhịp hình.')
+    if audible_audio is None:
+        audible_audio = require_audio
     if expected_duration:
         # Capped tolerance: 3% of a 383s video is 11.5s of truncation.
         # Render cuts at exactly the source duration (-t), so 1.0-2.0s
@@ -10099,7 +10522,7 @@ def validate_output_media(path, expected_duration=0, require_audio=False,
         # (stream duration may be absent in some containers: then the
         # format check above is the only evidence available).
         _streams = [('hình', info.get('vduration'))]
-        if require_audio:  # original audio may legitimately end early
+        if audible_audio:  # original audio may legitimately end early
             _streams.append(('âm thanh', info.get('aduration')))
         for label, stream_dur in _streams:
             if stream_dur and abs(stream_dur - float(expected_duration)) > allowed:
@@ -10109,7 +10532,15 @@ def validate_output_media(path, expected_duration=0, require_audio=False,
                     f"({float(expected_duration):.1f}s); không hoàn thành "
                     'video cụt luồng.')
     report = dict(info)
-    if require_audio:
+    if require_audio and not info.get('acodec'):
+        # Presence is required whenever the job needed source audio
+        # (dub or subs): a subs-only export that dropped the original
+        # track completed silent. Loudness floors below stay scoped
+        # to dub/music, whose level is normalized; quiet/sparse
+        # original speech must not false-fail a subs-only job.
+        raise QualityGateError('Video xuất ra thiếu luồng âm thanh; '
+                               'không hoàn thành video mất tiếng gốc.')
+    if audible_audio:
         if not info.get('acodec'):
             raise QualityGateError('Video xuất ra thiếu luồng âm thanh '
                                    '(lồng tiếng/nhạc đã bật).')
@@ -10212,7 +10643,8 @@ def _subtitle_band_frame(path, t, width, position, filter_complex=None):
     geometry.
     """
     vf = (['-filter_complex', filter_complex, '-map', '[vout]']
-          if filter_complex else ['-vf', f'scale={width}:-2'])
+          if filter_complex else ['-map', _video_stream_map(path),
+                                   '-vf', f'scale={width}:-2'])
     try:
         proc = subprocess.run(
             ['ffmpeg', '-v', 'error', '-ss', f'{t:.3f}', '-i', str(path),
@@ -10403,7 +10835,9 @@ def validate_burned_subtitles(path, segs, options=None, reference_path=None):
         if not rw or not rh:
             ref = None
         else:
-            parts = ['[0:v]settb=AVTB,setpts=PTS-STARTPTS[vsrc]']
+            _rvsel = (f"0:{rinfo['vindex']}"
+                      if rinfo.get('vindex') is not None else '0:v')
+            parts = [f'[{_rvsel}]settb=AVTB,setpts=PTS-STARTPTS[vsrc]']
             if o['cover_mode'] == 'blur':
                 parts.append(_blurred_cover_chain(
                     'vsrc', 'v0',
@@ -10555,7 +10989,8 @@ def make_preview_thumbnail(src, dst, duration=0):
         tmp = dst.with_name(f'{dst.stem}-{i}{dst.suffix}')
         try:
             run(['ffmpeg', '-y', '-v', 'error', '-ss', f'{max(0.0, ts):.3f}',
-                 '-i', str(src), '-frames:v', '1',
+                 '-i', str(src), '-map', _video_stream_map(src),
+                 '-frames:v', '1',
                  '-vf', 'scale=480:-2', '-q:v', '4', str(tmp)])
         except Exception:
             tmp.unlink(missing_ok=True)
@@ -10576,7 +11011,12 @@ def make_preview_proxy(src, dst):
     """Transcode an unplayable source to a small H.264/AAC MP4 preview."""
     src, dst = Path(src), Path(dst)
     tmp = dst.with_name(dst.stem + '.part.mp4')
+    _probe = probe_media(src)
     run(['ffmpeg', '-y', '-v', 'error', '-i', str(src),
+         '-map', (f"0:{_probe['vindex']}"
+                  if _probe.get('vindex') is not None else '0:v:0'),
+         '-map', (f"0:{_probe['aindex']}"
+                  if _probe.get('aindex') is not None else '0:a?'),
          '-vf', "scale='min(854,iw)':-2", '-c:v', 'libx264', '-preset', 'veryfast',
          '-crf', '23', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k',
          '-movflags', '+faststart', str(tmp)], timeout=900)
@@ -11162,10 +11602,13 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
                                'không xuất video thiếu giọng.')
     threads = 4  # filter graph is CPU-bound; 4 threads still modest RAM
     cmd = ['ffmpeg', '-y', '-v', 'error', '-threads', '4', '-filter_complex_threads', str(threads), '-i', source_name]
+    _src_probe = probe_media(Path(job_dir) / source_name)
+    _vindex = _src_probe.get('vindex')
+    _aindex = _src_probe.get('aindex')
     main_idx = None
     if wav_name:
         cmd += ['-i', wav_name]; main_idx = 1
-    elif music and not _has_audio(Path(job_dir) / source_name):
+    elif music and _aindex is None:
         cmd += ['-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100']
         main_idx = 1
     music_idx = None
@@ -11179,7 +11622,7 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
     # file on common players. Non-allowlisted video forces the encode
     # graph even for dub-only jobs; non-allowlisted audio re-encodes to
     # AAC while an allowlisted video may still copy.
-    _src_info = probe_media(Path(job_dir) / source_name)
+    _src_info = _src_probe
     _vcopy = _video_copy_allowed(_src_info.get('vcodec'))
     _acopy = _audio_copy_allowed(_src_info.get('acodec'))
     chains = []
@@ -11187,7 +11630,11 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
         size = _video_size(Path(job_dir) / source_name)
         # Normalize timestamps before split/overlay enable so t=0 is the first
         # frame even when the source container starts at a nonzero PTS.
-        chain = '[0:v]settb=AVTB,setpts=PTS-STARTPTS[vsrc]'
+        # The largest real video stream, the same one admission and
+        # _video_size measured -- [0:v]/0:v:0 took the FIRST stream,
+        # so a multi-stream source rendered its small preview track.
+        _vsel = f'0:{_vindex}' if _vindex is not None else '0:v'
+        chain = f'[{_vsel}]settb=AVTB,setpts=PTS-STARTPTS[vsrc]'
         x, y = o['cover_x'] / 100, o['cover_y'] / 100
         w, h = o['cover_width'] / 100, o['cover_height'] / 100
         stage = o.get('_cover_stage') or 'detailed'
@@ -11215,12 +11662,26 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
         out_size = asize or size
         sub_file, sub_style = srt_name, subtitle_style(o, out_size)
         if srt_name:
+            # No silent style downgrade: the SRT force_style fallback
+            # drops the requested weight/line-spacing/paging (and its
+            # PlayRes style can push glyphs off-frame, failing pixel
+            # proof with a misleading "change colour" error). ASS
+            # generation is a pure text transform; its failure is a
+            # real error and must fail the job by name.
             try:
-                if ass_from_srt(Path(job_dir) / srt_name,
-                                Path(job_dir) / 'subtitles.ass', o, out_size):
-                    sub_file, sub_style = 'subtitles.ass', None
-            except Exception:
-                sub_file, sub_style = srt_name, subtitle_style(o, out_size)
+                _ass_ok = ass_from_srt(Path(job_dir) / srt_name,
+                                       Path(job_dir) / 'subtitles.ass',
+                                       o, out_size)
+            except Exception as exc:
+                raise QualityGateError(
+                    f'Không tạo được phụ đề ASS theo kiểu chữ đã chọn '
+                    f'({type(exc).__name__}: {exc}); không xuất video '
+                    'sai kiểu phụ đề. Bấm Thử lại.') from exc
+            if not _ass_ok:
+                raise QualityGateError(
+                    'Không tạo được phụ đề ASS từ file phụ đề; không '
+                    'xuất video sai kiểu phụ đề. Bấm Thử lại.')
+            sub_file, sub_style = 'subtitles.ass', None
         if sub_file and out_size:
             chain += f";[{base}]subtitles={sub_file}:original_size={out_size[0]}x{out_size[1]}"
             chain += f":force_style='{sub_style}'[vtmp]" if sub_style else '[vtmp]'
@@ -11235,14 +11696,20 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
         vmap, vcodec = '[vout]', video_codec_args(encoder, o['export_speed'])
     else:
         encoder = 'copy'
-        vmap, vcodec = '0:v:0', ['-c:v', 'copy']
+        vmap = f'0:{_vindex}' if _vindex is not None else '0:v:0'
+        vcodec = ['-c:v', 'copy']
     if music:
         dur = max(0.5, duration(Path(job_dir) / source_name))
-        achain = music_audio_filter(o, dur, main_idx, music_idx)
+        _main_stream = None
+        if main_idx is None and _aindex is not None:
+            _main_stream = f'0:{_aindex}'
+        achain = music_audio_filter(o, dur, main_idx, music_idx,
+                                    main_stream=_main_stream)
         chains.append(achain)
         amap, acodec = '[aout]', ['-c:a', 'aac', '-b:a', '160k']
     else:
-        amap = '1:a:0' if wav_name else '0:a?'
+        amap = ('1:a:0' if wav_name
+                else f'0:{_aindex}' if _aindex is not None else '0:a?')
         acodec = (['-c:a', 'aac', '-b:a', '160k']
                   if wav_name or not _acopy else ['-c:a', 'copy'])
     if chains:

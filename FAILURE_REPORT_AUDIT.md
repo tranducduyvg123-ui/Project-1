@@ -469,3 +469,47 @@ Evidence: qa-vdt-92-next-{pixel,voice,trans}/REPORT*.md. Still NOT
 final: single-word name rename repair-only, pixel proof on/off-only
 weakness without reference, HEVC/VP9 re-encode speed cost, cache
 eviction, and all Acer Nitro evidence. Do not send a non-final build.
+
+## 15. Post-309b29e follow-up (2026-12-24, not final)
+
+Three parallel slices + integration, evidence in
+qa-vdt-309-{cache,adv,speed}/REPORT.md:
+- Cache/preview eviction (P1-9 tail): paths.evict_caches cap+TTL+LRU
+  per area, active/queued/paused + resume sets never touched,
+  fail-safe, wired startup/job-end/preview/scan. Repro before: 10.40GiB
+  retained after 30 simulated days, unbounded.
+- Adversarial: 6 new fake-COMPLETED holes fixed fail-closed
+  (multi-stream geometry/fps/audio, settings substitution, bg-audio
+  drop, same-language wrong-language skip, download fragment pick,
+  ASS style fallback).
+- Speed: OCR zone re-learn mid-scan (probe-only learning missed
+  caption zone: real90 OCR 177.9s -> 37.3s), vertical probe fit
+  960x960 (synth OCR 32->18s), scene-cut/plate budget bounds,
+  identical-output caches (375/375 frames hash-identical). Cost:
+  non-sweep bottom coverage 61.7 vs 72.2s on real90 (sweep covers
+  gaps) -- cover re-verify needed. VM still partial cover at real90
+  t70, ~460-480s extrapolated for 300s input; laptop unproven.
+- CI flake: parallel translation/TTS wall-clock asserts (0.75/0.85s)
+  failed under VM contention on pristine tree too (1.62-2.50s);
+  replaced with peak-concurrency proof + loose sanity bound so the
+  Windows build gate cannot flake on a loaded runner.
+Integrated: regression 22/22 + ci_check OK (uncontended rerun).
+Still NOT final: internal Windows build from this commit, cover
+re-verify after zone re-learn, and all Acer Nitro evidence.
+
+## 16. Post-309 integration round 2 (2026-12-24, not final)
+
+Push of section-15 integration was NOT performed: GitHub approval card
+expired, remote main remains 309b29e; needs Luis to approve a fresh card.
+Local integration continued in video-dub-final-audit:
+- Cover re-verify (qa-vdt-post309-cover/REPORT.md): zone re-learn exposed
+  crop-only short lines deleted by OCR_MAX_HEIGHT sanitize (383.5s video:
+  77 vs 83 boxes, coverage 261.2 vs 298.0s). Caption-zone height clamp
+  restores 83 boxes / 296.7s coverage, natural 246/258 (95.3%), residual
+  234/260, independent OCR no readable original subtitle.
+- Adversarial (qa-vdt-post309-adv/REPORT.md): 4 new fake-COMPLETED holes
+  reproduced then fixed fail-closed -- cover reading wrong video stream,
+  zone re-learn lock-in for top/mid text, cache-eviction snapshot race,
+  stale cache across fixes. OCR cache v18, inpaint v42-streamselect.
+Still NOT final: VM speed/partial-cover tail, Windows build from new
+commit, and all Acer Nitro evidence. Do not send a non-final build.

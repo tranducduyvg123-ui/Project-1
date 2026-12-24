@@ -18,6 +18,7 @@ import pathlib
 import re
 import sys
 import tempfile
+import threading
 import time
 import types
 import urllib.error
@@ -738,8 +739,17 @@ def check_performance_pipeline_regressions():
     segs = [{'start': i * 2.0, 'end': i * 2.0 + 1.5, 'text': f'câu {i}'}
             for i in range(60)]
     old_generate = P.provider_generate
+    _conc = {'now': 0, 'peak': 0}
+    _conc_lock = threading.Lock()
     def slow_generate(system, payload, max_tokens=4096, **_kw):
-        time.sleep(0.20)
+        with _conc_lock:
+            _conc['now'] += 1
+            _conc['peak'] = max(_conc['peak'], _conc['now'])
+        try:
+            time.sleep(0.20)
+        finally:
+            with _conc_lock:
+                _conc['now'] -= 1
         batch = json.loads(payload)['lines']
         return json.dumps([{'i': x['i'], 't': 'propoziția ' + x['t'].split()[-1]} for x in batch],
                           ensure_ascii=False)
@@ -751,8 +761,12 @@ def check_performance_pipeline_regressions():
     finally:
         P.provider_generate = old_generate
     assert [x['text'] for x in translated] == [f'propoziția {i}' for i in range(60)]
-    # 6 batches x 0.20s on 3 workers = 2 waves (~0.4s); serial = 1.2s.
-    assert elapsed < 0.75, f'parallel translation regressed: {elapsed:.2f}s'
+    # Parallelism proof is peak concurrency, not wall time: a loaded
+    # CI/VM runner inflates elapsed (observed 1.62s under contention
+    # with correct parallelism) and must not flake the build gate.
+    # Serial execution would peak at 1; workers=3 must overlap.
+    assert _conc['peak'] >= 2, f"translation not parallel: peak={_conc['peak']}"
+    assert elapsed < 6.0, f'parallel translation pathologically slow: {elapsed:.2f}s'
 
     # TTS: 12 sentences mocked at 0.10s each; bounded workers=3.
     # ci_check runs before dependencies are installed, so NumPy (used by
@@ -765,8 +779,17 @@ def check_performance_pipeline_regressions():
         print('SKIP regression: parallel TTS benchmark (numpy not installed yet)')
     if np is not None:
         saved = {k: getattr(P, k) for k in ('duration', 'decode', 'synth')}
+        _tconc = {'now': 0, 'peak': 0}
+        _tconc_lock = threading.Lock()
         def slow_synth(text, voice, out, **kwargs):
-            time.sleep(0.10)
+            with _tconc_lock:
+                _tconc['now'] += 1
+                _tconc['peak'] = max(_tconc['peak'], _tconc['now'])
+            try:
+                time.sleep(0.10)
+            finally:
+                with _tconc_lock:
+                    _tconc['now'] -= 1
             pathlib.Path(out).write_bytes(b'x' * 2048)
             return {voice}
         try:
@@ -798,7 +821,8 @@ def check_performance_pipeline_regressions():
         finally:
             for key, value in saved.items():
                 setattr(P, key, value)
-        assert elapsed < 0.85, f'parallel TTS regressed: {elapsed:.2f}s'
+        assert _tconc['peak'] >= 2, f"TTS not parallel: peak={_tconc['peak']}"
+        assert elapsed < 6.0, f'parallel TTS pathologically slow: {elapsed:.2f}s'
 
     # OCR sampling/cache: short clips sample every second for accuracy,
     # and a second call reuses boxes without rescanning.
@@ -832,6 +856,25 @@ def check_performance_pipeline_regressions():
     short = P._cluster_ocr_detections(
         [_det(4.8, .43, .878, .139, .089)], interval=0.8, duration=20)
     assert short and P._active_ocr_boxes(short, 5.0), short
+    # Crop-only steady state (probe/re-learned zone): taller detector
+    # boxes (h.102) with y jitter inflate cluster extent to h~.117;
+    # a short bottom line (w.19, aspect <3) must not be dropped by
+    # the OCR_MAX_HEIGHT sanitize cap (Luis 383s 103-109s line).
+    crop_short = P._cluster_ocr_detections(
+        [_det(102.4 + 0.8 * i, .407, y, .19, .102)
+         for i, y in enumerate((.866, .872, .866, .877,
+                                .872, .866, .877, .872))],
+        interval=0.8, duration=383.5)
+    assert crop_short and P._active_ocr_boxes(crop_short, 105.0), crop_short
+    assert crop_short[0][5] <= P.OCR_MAX_HEIGHT + 1e-9, crop_short
+    # The height clamp is caption-zone only: a mid-frame tall box
+    # with the same jitter still fails sanitize (no blur band).
+    mid_tall = P._cluster_ocr_detections(
+        [_det(10.0 + 0.8 * i, .407, y, .19, .102)
+         for i, y in enumerate((.40, .406, .40, .411,
+                                .406, .40, .411, .406))],
+        interval=0.8, duration=60)
+    assert not P._active_ocr_boxes(mid_tall, 12.0), mid_tall
     spanning = P._cluster_ocr_detections(
         [_det(239.6, .39, .88, .22, .084), _det(240.0, .39, .88, .22, .084),
          _det(241.6, .39, .88, .22, .084)],
@@ -1700,7 +1743,7 @@ def check_late_segment_sync_regressions():
     assert 'Voice-consistency gate' in src
     assert 'force_exact_blur' in src
     assert 'không lưu cache vùng che' in src
-    assert 'ocr-cache-v16-fullhash' in src
+    assert 'ocr-cache-v18-streamselect-zonerescan-crop-short-line' in src
     # Detector must not upscale crops (RapidOCR default limit_type=min
     # turned a caption crop into ~2920x736 and ate the deadline), the
     # learned-zone crop-only path and uniform-prefix scan order stay.
@@ -1827,6 +1870,455 @@ def check_input_admission_regressions():
             P.input_max_seconds, P.input_max_bytes = _saved
 
 
+
+def check_adversarial_309_regressions():
+    """Slice-B fake-COMPLETED hunt: settings substitution, bg-audio
+    drop, same-language wrong-language skip, multi-stream geometry/
+    fps/audio-presence, ASS style fallback, download fragment pick."""
+    import jobs as J
+    # H1: invalid requested settings fail by name in the jobs layer
+    # instead of normalize_render_options substituting defaults
+    # (gender "Male" dubbed female, mistyped cover_region moved the
+    # manual blur band, export/font/colour silently downgraded).
+    base = {**P.RENDER_DEFAULTS, 'langs': ['ro'], 'dub': True,
+            'subs': True, 'gender': 'female', 'bg_volume': 0.12,
+            'voice_profile': 'natural', 'voice_rate': 0,
+            'voice_pitch': 0, 'voice_volume': 0}
+    assert J._validate_job_options(dict(base)) is None
+    for bad in ({'gender': 'Male'}, {'voice_profile': 'energetic!'},
+                {'cover_region': 'customm'}, {'sub_position': 'middle'},
+                {'export_speed': 'ultra'}, {'export_encoder': 'nvenc'},
+                {'bg_volume': -0.5}, {'bg_volume': 2},
+                {'sub_color': 'red'}, {'sub_font': 'Bad,FontSize=99'},
+                {'sub_size': 100}, {'dub': 'false'},
+                {'locked_voices': {'ro': 'ro-RO-EmilNeural'}},
+                {'env_snapshot': {'TRANSLATE_PROVIDER': 'deepsek'}},
+                {'env_snapshot': {'WHISPER_MODEL': 'large-v4'}},
+                {'ocr_exclude_regions': [[0.9, 0.9, 0.5, 0.5]]},
+                {'music_enabled': True, 'music_id': None}):
+        assert J._validate_job_options({**base, **bad}), bad
+    # H3: same-language skip revoked on wrong-language evidence.
+    es = [{'start': i * 2, 'end': i * 2 + 1.5, 'text': t} for i, t in
+          enumerate(['Gracias por venir a mi casa hoy',
+                     'Quiero que te quedes aquí conmigo',
+                     'Mañana vamos a salir muy temprano'])]
+    pt = [{'start': i * 2, 'end': i * 2 + 1.5, 'text': t} for i, t in
+          enumerate(['Obrigado por vir à minha casa hoje',
+                     'Quero que você fique aqui comigo',
+                     'Amanhã vamos sair muito cedo'])]
+    assert P._transcript_wrong_language(es, 'pt')
+    assert not P._transcript_wrong_language(pt, 'pt')
+    jobs_src = (ROOT / 'jobs.py').read_text('utf-8')
+    assert '_transcript_wrong_language(segs, lang)' in jobs_src
+    assert '_validate_job_options(o)' in jobs_src
+    # H6: download returns the requested_downloads file, never glob
+    # order (fragment created after the merged file lists first).
+    import shutil as _sh
+    import subprocess as _sp
+    import types as _types
+    if not (_sh.which('ffmpeg') and _sh.which('ffprobe')):
+        return
+    with tempfile.TemporaryDirectory() as td:
+        td = pathlib.Path(td)
+        def _make(name, args):
+            _sp.run(['ffmpeg', '-v', 'error', '-y', *args, str(td / name)],
+                    check=True, capture_output=True)
+            return td / name
+        merged = _make('source.mp4', ['-f', 'lavfi', '-i',
+                       'testsrc=s=640x360:d=3:r=10', '-f', 'lavfi', '-i',
+                       'sine=frequency=440:d=3', '-shortest', '-c:v',
+                       'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac'])
+        (td / 'source.f137.mp4').write_bytes(b'x' * 4096)
+        (td / 'source.webm').write_bytes(b'x' * 4096)
+        fake = _types.ModuleType('yt_dlp')
+        class _YDL:
+            def __init__(self, opts): pass
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def extract_info(self, url, download=True):
+                return {'title': 'Real', 'duration': 3,
+                        'requested_downloads': [{'filepath': str(merged)}]}
+        fake.YoutubeDL = _YDL
+        _old_yt = sys.modules.get('yt_dlp')
+        sys.modules['yt_dlp'] = fake
+        try:
+            # download() deletes stale source.* first; recreate inside.
+            class _YDL2(_YDL):
+                def extract_info(self, url, download=True):
+                    _sp.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi',
+                             '-i', 'testsrc=s=640x360:d=3:r=10', '-f',
+                             'lavfi', '-i', 'sine=frequency=440:d=3',
+                             '-shortest', '-c:v', 'libx264', '-pix_fmt',
+                             'yuv420p', '-c:a', 'aac', str(merged)],
+                            check=True, capture_output=True)
+                    (td / 'source.f137.mp4').write_bytes(b'x' * 4096)
+                    (td / 'source.webm').write_bytes(b'x' * 4096)
+                    return {'title': 'Real', 'duration': 3,
+                            'requested_downloads':
+                                [{'filepath': str(merged)}]}
+            fake.YoutubeDL = _YDL2
+            name, _title = P.download('https://example.com/v', td)
+            assert name == 'source.mp4', name
+        finally:
+            if _old_yt is None:
+                sys.modules.pop('yt_dlp', None)
+            else:
+                sys.modules['yt_dlp'] = _old_yt
+        # H4: multi-stream source renders the largest stream, and the
+        # output gate enforces geometry/fps/audio presence.
+        multi = _make('multi.mkv', ['-f', 'lavfi', '-i',
+                      'color=c=red:s=320x180:d=3:r=10', '-f', 'lavfi',
+                      '-i', 'testsrc=s=1280x720:d=3:r=10', '-f', 'lavfi',
+                      '-i', 'sine=frequency=440:d=3', '-map', '0:v',
+                      '-map', '1:v', '-map', '2:a', '-c:v', 'libx264',
+                      '-pix_fmt', 'yuv420p', '-c:a', 'aac'])
+        job = td / 'job'; job.mkdir()
+        _sh.copy(multi, job / 'source.mkv')
+        P.render(job, 'source.mkv', None, None, 'out.mp4',
+                 options={'cover_mode': 'none'}, log=lambda m: None)
+        info = P.probe_media(job / 'out.mp4')
+        assert (info['width'], info['height']) == (1280, 720), info
+        assert P.validate_output_media(
+            job / 'out.mp4', expected_duration=3, require_audio=True,
+            audible_audio=False, expected_size=(1280, 720),
+            expected_fps=10)
+        for kwargs in ({'expected_size': (640, 360)},
+                       {'expected_fps': 60}):
+            try:
+                P.validate_output_media(job / 'out.mp4',
+                                        expected_duration=3,
+                                        require_audio=True,
+                                        audible_audio=False, **kwargs)
+                raise AssertionError(f'output gate must reject {kwargs}')
+            except P.QualityGateError:
+                pass
+        noaud = _make('noaud.mp4', ['-f', 'lavfi', '-i',
+                      'testsrc=s=640x360:d=3:r=10', '-c:v', 'libx264',
+                      '-pix_fmt', 'yuv420p'])
+        try:
+            P.validate_output_media(noaud, expected_duration=3,
+                                    require_audio=True,
+                                    audible_audio=False)
+            raise AssertionError('subs-only no-audio output must fail')
+        except P.QualityGateError:
+            pass
+        # H5: ASS generation failure fails by name, no SRT downgrade.
+        job2 = td / 'job2'; job2.mkdir()
+        _sp.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i',
+                 'color=c=black:s=640x360:d=3:r=10', '-f', 'lavfi', '-i',
+                 'sine=frequency=440:d=3', '-shortest', '-c:v', 'libx264',
+                 '-pix_fmt', 'yuv420p', '-c:a', 'aac',
+                 str(job2 / 'source.mp4')], check=True, capture_output=True)
+        (job2 / 'subs.srt').write_text(
+            '1\n00:00:00,200 --> 00:00:02,800\nHello world test line\n',
+            encoding='utf-8')
+        _orig_ass = P.ass_from_srt
+        P.ass_from_srt = lambda *a, **k: (_ for _ in ()).throw(
+            OSError('disk full'))
+        try:
+            P.render(job2, 'source.mp4', None, 'subs.srt', 'out.mp4',
+                     options={'cover_mode': 'none'}, log=lambda m: None)
+            raise AssertionError('ASS failure must fail closed')
+        except P.QualityGateError as exc:
+            assert 'ASS' in str(exc), exc
+        finally:
+            P.ass_from_srt = _orig_ass
+        # H2: requested background audio decode failure fails closed.
+        try:
+            import numpy as np
+        except ImportError:
+            return
+        srcv = _make('src.mp4', ['-f', 'lavfi', '-i',
+                     'testsrc=s=320x180:d=4:r=10', '-f', 'lavfi', '-i',
+                     'sine=frequency=220:d=4', '-shortest', '-c:v',
+                     'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac'])
+        _orig_synth, _orig_decode = P.synth, P.decode
+        def _fake_synth(text, voice, out, **kw):
+            _sp.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i',
+                     'sine=frequency=660:d=1.5', '-codec:a',
+                     'libmp3lame', str(out)], check=True,
+                    capture_output=True)
+            return {kw.get('voices', [voice])[0]}
+        def _fake_decode(path, tempo=1.0, cwd=None, stream_index=None):
+            if pathlib.Path(path).name == 'src.mp4':
+                raise RuntimeError('corrupt audio stream')
+            t = np.arange(int(1.5 * P.SR)) / P.SR
+            env = 0.15 + 0.25 * (0.5 + 0.5 * np.sin(2 * np.pi * 4 * t)) ** 2
+            phase = 2 * np.pi * np.cumsum(
+                300 + 500 * (0.5 + 0.5 * np.sin(2 * np.pi * 1.7 * t))) / P.SR
+            return (env * np.sin(phase)).astype(np.float32)
+        P.synth, P.decode = _fake_synth, _fake_decode
+        _old_cache = os.environ.get('VDT_TTS_CACHE')
+        os.environ['VDT_TTS_CACHE'] = str(td / 'tts')
+        try:
+            P.build_dub(srcv, [{'start': 0.5, 'end': 2.0,
+                        'text': 'Hello world this is a test line'}],
+                        'en', 'female', 0.9, td, td / 'dub.wav',
+                        log=lambda m: None)
+            raise AssertionError('bg decode failure must fail closed')
+        except P.QualityGateError as exc:
+            assert 'nền' in str(exc), exc
+        finally:
+            P.synth, P.decode = _orig_synth, _orig_decode
+            if _old_cache is None:
+                os.environ.pop('VDT_TTS_CACHE', None)
+            else:
+                os.environ['VDT_TTS_CACHE'] = _old_cache
+
+
+def check_cache_eviction_regressions():
+    """P1-9 tail: previews/scans/TTS/OCR/inpaint caches and finished-job
+    intermediates are bounded (cap + TTL/LRU), active work and resume
+    checkpoints are never deleted, and eviction never raises."""
+    import paths as _paths
+    import jobs as _jobs
+    now, day = 1_800_000_000.0, 86400
+
+    def put(path, size, age_days=0):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'x' * size)
+        t = now - age_days * day
+        os.utime(path, (t, t))
+        return path
+
+    def total(root):
+        return sum(f.stat().st_size for f in pathlib.Path(root).rglob('*')
+                   if f.is_file() and not f.is_symlink())
+
+    with tempfile.TemporaryDirectory() as td, _Env(VDT_TTS_CACHE=None):
+        data = pathlib.Path(td) / 'data'
+        # TTS cap + LRU + .voice/clause grouping + in-flight grace.
+        tts = data / 'cache' / 'tts'
+        for i in range(6):
+            put(tts / f'tts_ro_{i:020x}.mp3', 1000, 10 - i)
+            put(tts / f'tts_ro_{i:020x}.mp3.voice', 10, 10 - i)
+            put(tts / f'tts_ro_{i:020x}.clause0.mp3', 100, 10 - i)
+        recent = put(tts / f'tts_ro_{99:020x}.mp3', 5000)
+        os.utime(recent, (now - 60, now - 60))
+        _paths.evict_caches(data, now=now, job_states={},
+                            referenced_music=set(),
+                            limits={'tts': {'cap': 2500, 'ttl': 30 * day,
+                                            'grace': 600}})
+        assert recent.is_file(), 'in-flight TTS clip evicted'
+        assert not (tts / f'tts_ro_{0:020x}.mp3').exists()
+        assert not (tts / f'tts_ro_{0:020x}.mp3.voice').exists()
+        assert (tts / f'tts_ro_{5:020x}.mp3').is_file(), 'LRU newest evicted'
+        # Previews cap; protected (transcoding) dir survives.
+        prev = data / 'previews'
+        for i in range(5):
+            put(prev / f'{i:016x}' / 'source.mp4', 2000, 5 - i)
+        _paths.evict_caches(
+            data, now=now, job_states={}, referenced_music=set(),
+            protected_paths=[prev / f'{0:016x}'],
+            limits={'previews': {'cap': 4000, 'ttl': 365 * day,
+                                 'grace': 600, 'keep': 3}})
+        assert (prev / f'{0:016x}').is_dir(), 'protected preview evicted'
+        assert not (prev / f'{1:016x}').exists(), 'preview cap not enforced'
+        assert (prev / f'{4:016x}').is_dir()
+        # OCR scans: restart orphans TTL-pruned, running protected.
+        scans = data / 'ocr-scans'
+        for i in range(6):
+            put(scans / f'{i:032x}' / 'source.mp4', 1000, 10 - i)
+        _paths.evict_caches(
+            data, now=now, job_states={}, referenced_music=set(),
+            protected_paths=[scans / f'{0:032x}'],
+            limits={'ocr_scans': {'cap': 10 ** 9, 'ttl': day,
+                                  'grace': 600, 'keep': 4}})
+        assert (scans / f'{0:032x}').is_dir(), 'running scan evicted'
+        assert not (scans / f'{1:032x}').exists(), 'orphan scan kept'
+        # Jobs: active untouched; done-old heavy pruned, small kept;
+        # error/cancelled keep the whole resume set.
+        jobs_dir, states = data / 'jobs', {}
+        for jid, status in [('run1', 'running'), ('que1', 'queued'),
+                            ('pau1', 'paused'), ('done1', 'done'),
+                            ('err1', 'error'), ('can1', 'cancelled')]:
+            for name in ('source.mp4', 'source-inpaint-abc.mp4',
+                         'out_ro.mp4', 'dub_ro.wav', 'checkpoint.json',
+                         'translation-partial-ro.json', 'subs_ro.srt',
+                         'music.mp3'):
+                put(jobs_dir / jid / name, 1000, 20)
+            put(jobs_dir / jid / 'ocr_frames' / '00001.jpg', 1000, 20)
+            states[jid] = {'status': status, 'finished_at': now - 20 * day}
+        put(jobs_dir / 'orphanold' / 'source.mp4', 1000, 40)
+        put(jobs_dir / 'orphanyoung' / 'source.mp4', 1000, 1)
+        before = {j: total(jobs_dir / j) for j in ('run1', 'que1', 'pau1')}
+        _paths.evict_caches(data, now=now, job_states=states,
+                            referenced_music=set())
+        for j in ('run1', 'que1', 'pau1'):
+            assert total(jobs_dir / j) == before[j], f'active job {j} touched'
+        for gone in ('source.mp4', 'source-inpaint-abc.mp4', 'out_ro.mp4',
+                     'dub_ro.wav', 'music.mp3', 'ocr_frames'):
+            assert not (jobs_dir / 'done1' / gone).exists(), gone
+        for kept in ('checkpoint.json', 'subs_ro.srt'):
+            assert (jobs_dir / 'done1' / kept).is_file(), kept
+        for j in ('err1', 'can1'):
+            for kept in ('source.mp4', 'dub_ro.wav', 'checkpoint.json',
+                         'translation-partial-ro.json', 'music.mp3'):
+                assert (jobs_dir / j / kept).is_file(), (j, kept)
+        assert not (jobs_dir / 'orphanold').exists()
+        assert (jobs_dir / 'orphanyoung').is_dir()
+        # Over-cap pressure still cannot touch active/resume files.
+        _paths.evict_caches(data, now=now, job_states=states,
+                            referenced_music=set(),
+                            limits={'jobs': {'cap': 1, 'ttl': 365 * day,
+                                             'grace': 60}})
+        assert not (jobs_dir / 'err1' / 'source-inpaint-abc.mp4').exists()
+        assert (jobs_dir / 'err1' / 'source.mp4').is_file()
+        assert total(jobs_dir / 'run1') == before['run1']
+        # Music referenced by a retained job is kept; unknown -> untouched.
+        put(data / 'music' / 'aaaaaaaaaaaaaaaa.mp3', 1000, 200)
+        put(data / 'music' / 'bbbbbbbbbbbbbbbb.mp3', 1000, 200)
+        _paths.evict_caches(data, now=now, job_states={},
+                            referenced_music={'aaaaaaaaaaaaaaaa'})
+        assert (data / 'music' / 'aaaaaaaaaaaaaaaa.mp3').is_file()
+        assert not (data / 'music' / 'bbbbbbbbbbbbbbbb.mp3').exists()
+        # Excluded areas (models/cuda/config/cookies/jobs.json/log).
+        for rel in ('models/whisper.bin', 'cuda12/x.dll', 'config.json',
+                    'cookies.txt', 'jobs.json', 'app.log'):
+            put(data / rel, 1000, 400)
+        _paths.evict_caches(data, now=now, job_states={},
+                            referenced_music={'aaaaaaaaaaaaaaaa'},
+                            limits={'jobs': {'cap': 0, 'ttl': 0, 'grace': 0}})
+        for rel in ('models/whisper.bin', 'cuda12/x.dll', 'config.json',
+                    'cookies.txt', 'jobs.json', 'app.log'):
+            assert (data / rel).is_file(), rel
+        # Corrupt/missing/symlink tolerance; never raises; kill switch.
+        assert _paths.evict_caches(
+            pathlib.Path(td) / 'missing', now=now, job_states={},
+            referenced_music=set())['deleted_files'] == 0
+        weird = pathlib.Path(td) / 'weird'
+        put(weird / 'previews', 10)        # file where a dir is expected
+        put(weird / 'jobs' / 'ancient' / 'source.mp4', 1000, 400)
+        outside = put(pathlib.Path(td) / 'outside.mp4', 1000, 400)
+        try:
+            os.symlink(outside, weird / 'ocr-scans')
+        except (OSError, NotImplementedError):
+            pass
+        _paths.evict_caches(weird, now=now, job_states=None,
+                            referenced_music=set())
+        assert outside.is_file(), 'symlink target deleted'
+        assert (weird / 'jobs' / 'ancient' / 'source.mp4').is_file(), \
+            'job_states=None must leave job dirs alone'
+        with _Env(VDT_CACHE_EVICT='0', VDT_TTS_CACHE_MAX_MB='bogus'):
+            put(tts / f'tts_ro_{7:020x}.mp3', 1000, 400)
+            _paths.evict_caches(data, now=now, job_states={},
+                                referenced_music=set())
+            assert (tts / f'tts_ro_{7:020x}.mp3').is_file()
+        # jobs.prune_caches wrapper: status/music/OCR-active protection
+        # and fail-safe return, against a throwaway data dir.
+        _old = (_jobs.DATA, _jobs.JOBS_DIR, dict(_jobs.store.jobs))
+        try:
+            _jobs.DATA, _jobs.JOBS_DIR = data, jobs_dir
+            _jobs.store.jobs = {
+                'run1': {'id': 'run1', 'status': 'running', 'created': 1,
+                         'options': {'music_id': 'aaaaaaaaaaaaaaaa'}},
+                'done1': {'id': 'done1', 'status': 'done', 'created': 0,
+                          'finished_at': now - 20 * day, 'options': {}}}
+            stats = _jobs.prune_caches('test', force=True)
+            assert isinstance(stats, dict)
+            assert total(jobs_dir / 'run1') == before['run1']
+            assert (data / 'music' / 'aaaaaaaaaaaaaaaa.mp3').is_file()
+        finally:
+            _jobs.DATA, _jobs.JOBS_DIR, _jobs.store.jobs = _old
+    # Evictor must prune the inpaint dir pipeline actually writes to.
+    assert _paths._norm(P._shared_cache_dir()) in {
+        _paths._norm(r) for r in _paths._inpaint_cache_roots(_paths.DATA_DIR)}
+    # Wiring: startup + job-end + preview/scan creation, all protected.
+    main_src = (ROOT / 'main.py').read_text(encoding='utf-8')
+    jobs_src = (ROOT / 'jobs.py').read_text(encoding='utf-8')
+    assert '_prune_caches_bg(force=True)' in main_src
+    assert main_src.count('_prune_caches_bg()') >= 2
+    assert "prune_caches('job-end')" in jobs_src
+    assert 'evict_caches' in jobs_src and 'referenced_music' in jobs_src
+
+
+
+def check_adversarial_post309_regressions():
+    """Post-309 hunt: multi-stream cover paths, OCR zone lock-in,
+    eviction snapshot race, stale OCR/inpaint cache versions."""
+    import paths as _paths
+    pipe_src = (ROOT / 'pipeline.py').read_text('utf-8')
+    # Cache versions bumped so pre-fix boxes/cleaned sources (wrong
+    # stream, zone-locked) are never reused after the fix.
+    assert 'ocr-cache-v18-streamselect-zonerescan-crop-short-line' in pipe_src
+    assert 'v42-streamselect' in pipe_src
+    assert pipe_src.count('_video_stream_map(') >= 6
+    assert 'bỏ plate LaMa' in pipe_src
+    # Zone lock-in: bottom learned early, top-only lines later must
+    # all be found via periodic full scan + crop-frame rescan.
+    frames = [f'f{i}.jpg' for i in range(60)]
+    def fake_detect(engine, frame, sensitivity=50, t0=0.0, t1=0.0,
+                    zones=('top', 'bottom'), crop_only=None):
+        i = int(frame[1:-4])
+        def det(y):
+            return [t0, t1, .2, y, .6, .05, ((t0, t1),), .91, '', [], 'x']
+        dets = []
+        if i < 30 and crop_only in (None, 'bottom'):
+            dets.append(det(.85))
+        if i >= 30 and crop_only in (None, 'top'):
+            dets.append(det(.05))
+        return dets
+    _orig_det, _orig_eng = P._rapidocr_detect_frame, P._make_ocr_engine
+    P._rapidocr_detect_frame = fake_detect
+    P._make_ocr_engine = lambda *a, **k: object()
+    try:
+        raw = P._detect_ocr_raw(frames, 0.8, 48,
+                                {'cover_sensitivity': 50},
+                                log=lambda m: None,
+                                times=[i * 0.8 for i in range(60)])
+    finally:
+        P._rapidocr_detect_frame = _orig_det
+        P._make_ocr_engine = _orig_eng
+    top = {round(d[0], 1) for d in raw if d[3] < .28}
+    assert len(top) == 30, sorted(top)
+    # Eviction snapshot race: done in snapshot, retrying live; music
+    # unreferenced in snapshot, referenced live. Neither may go.
+    now = time.time()
+    with tempfile.TemporaryDirectory() as td:
+        data = pathlib.Path(td) / 'data'
+        job = data / 'jobs' / 'job1'
+        job.mkdir(parents=True)
+        for name in ('source.mp4', 'dub_ro.wav', 'checkpoint.json'):
+            (job / name).write_bytes(b'x' * 1000)
+            old = now - 20 * 86400
+            os.utime(job / name, (old, old))
+        music = data / 'music' / 'aaaaaaaaaaaaaaaa.mp3'
+        music.parent.mkdir(parents=True)
+        music.write_bytes(b'x' * 1000)
+        old = now - 200 * 86400
+        os.utime(music, (old, old))
+        _paths.evict_caches(
+            data,
+            job_states={'job1': {'status': 'done',
+                                 'finished_at': now - 20 * 86400}},
+            referenced_music=set(),
+            revalidate=lambda: {
+                'job_states': {'job1': {'status': 'running',
+                                        'finished_at': None}},
+                'referenced_music': {'aaaaaaaaaaaaaaaa'}})
+        assert (job / 'source.mp4').is_file(), 'retrying job source evicted'
+        assert music.is_file(), 'live-referenced music evicted'
+    # Multi-stream: metadata + stream map select the largest stream.
+    import shutil as _sh
+    import subprocess as _sp
+    if not (_sh.which('ffmpeg') and _sh.which('ffprobe')):
+        return
+    with tempfile.TemporaryDirectory() as td:
+        td = pathlib.Path(td)
+        _sp.run(['ffmpeg', '-y', '-v', 'error', '-f', 'lavfi', '-i',
+                 'color=c=red:s=320x180:d=3:r=10', '-f', 'lavfi', '-i',
+                 'color=c=green:s=1280x720:d=3:r=10', '-f', 'lavfi',
+                 '-i', 'sine=frequency=440:d=3', '-map', '0:v', '-map',
+                 '1:v', '-map', '2:a', '-c:v', 'libx264', '-pix_fmt',
+                 'yuv420p', '-c:a', 'aac', str(td / 'multi.mkv')],
+                check=True, capture_output=True)
+        meta = P.probe_video_metadata(td / 'multi.mkv')
+        assert (meta['width'], meta['height']) == (1280, 720), meta
+        assert P._video_stream_map(td / 'multi.mkv') == '0:1'
+        info = P.probe_media(td / 'multi.mkv')
+        assert info['vindex'] == 1 and info['first_vindex'] == 0, info
+
+
 CHECKS = (
     ('provider test-key contract (6 providers)', check_provider_generate_and_test_key_contract),
     ('provider translation integration (6 providers)', check_provider_translation_all_providers),
@@ -1856,6 +2348,12 @@ CHECKS = (
      check_release_gate_f1_regressions),
     ('input admission: video stream/duration/resolution/size caps',
      check_input_admission_regressions),
+    ('adversarial 309: settings/bg/lang/geometry/ASS/download fail-closed',
+     check_adversarial_309_regressions),
+    ('cache eviction: caps/TTL/LRU, active+resume protection, fail-safe',
+     check_cache_eviction_regressions),
+    ('adversarial post-309: stream-select cover/zone rescan/evict race',
+     check_adversarial_post309_regressions),
 )
 
 
