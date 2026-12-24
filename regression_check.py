@@ -1743,7 +1743,7 @@ def check_late_segment_sync_regressions():
     assert 'Voice-consistency gate' in src
     assert 'force_exact_blur' in src
     assert 'không lưu cache vùng che' in src
-    assert 'ocr-cache-v19-targeted-zonerescan' in src
+    assert 'ocr-cache-v20-otherzone-rescan-senscap' in src
     # Detector must not upscale crops (RapidOCR default limit_type=min
     # turned a caption crop into ~2920x736 and ate the deadline), the
     # learned-zone crop-only path and uniform-prefix scan order stay.
@@ -2240,8 +2240,8 @@ def check_adversarial_post309_regressions():
     pipe_src = (ROOT / 'pipeline.py').read_text('utf-8')
     # Cache versions bumped so pre-fix boxes/cleaned sources (wrong
     # stream, zone-locked) are never reused after the fix.
-    assert 'ocr-cache-v19-targeted-zonerescan' in pipe_src
-    assert 'v43-vfr-cfr' in pipe_src
+    assert 'ocr-cache-v20-otherzone-rescan-senscap' in pipe_src
+    assert 'v44-randn-grain' in pipe_src
     assert pipe_src.count('_video_stream_map(') >= 6
     assert 'bỏ plate LaMa' in pipe_src
     # Zone lock-in: bottom learned early, top-only lines later must
@@ -2314,6 +2314,14 @@ def check_adversarial_post309_regressions():
     # Partial-cover tail gate: a good prefix must not dilute a bad
     # cheap tail (real90: 56/61 overall passed, readable line at
     # t61.2 in the tail). >5% tail failures fails closed.
+    # Low sensitivity must not silently drop detector lines: the
+    # threshold cap (0.92) sat above the detector-only score (0.91),
+    # so sensitivity <~3 rejected every mid-frame/tall line.
+    for _box in ([0, 4, .2, .45, .6, .05], [0, 4, .2, .80, .6, .10],
+                 [0, 4, .2, .85, .6, .05]):
+        assert P._sanitize_ocr_box(
+            _box, score=P.OCR_DET_ONLY_SCORE, sensitivity=0) is not None
+    assert "zones=(_other,)" in pipe_src  # rescan: other zone only
     assert P._partial_tail_failed({'tail_checked': 40, 'tail_failed': 3})
     assert not P._partial_tail_failed({'tail_checked': 40, 'tail_failed': 2})
     assert not P._partial_tail_failed({'tail_checked': 4, 'tail_failed': 4})

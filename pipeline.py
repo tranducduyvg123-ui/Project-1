@@ -4705,7 +4705,11 @@ def _ocr_confidence_threshold(sensitivity=50):
     except (TypeError, ValueError):
         sensitivity = 50
     sensitivity = max(0.0, min(100.0, sensitivity))
-    return max(0.58, min(0.92, 0.92 - sensitivity * 0.0034))
+    # Cap below the detector-only fake score (0.91): at sensitivity
+    # <~3 the old 0.92 cap rejected every mid-frame/tall detector
+    # line (bottom small lines survived via the -0.08 allowance), so
+    # a low slider silently shipped those lines uncovered.
+    return max(0.58, min(0.905, 0.92 - sensitivity * 0.0034))
 
 
 def _is_tall_caption_box(x, y, w, h, score=None):
@@ -6866,8 +6870,13 @@ def _detail_blend(cv2, np, roi, fixed, mask):
         amp = min(2.6, deficit * 0.18)
         if amp >= 0.7:
             seed = int(abs(float(roi.mean())) * 997) % 100000
-            noise = np.random.default_rng(seed).standard_normal(
-                out.shape[:2], dtype=np.float32) * amp
+            # cv2.randn: same Gaussian distribution/amp as
+            # default_rng().standard_normal at ~1/3 the cost
+            # (0.4-0.5ms vs 1.3-2.1ms per 70x700 ROI, VM 2026-12-24);
+            # grain is statistical texture, not pixel-identity.
+            cv2.setRNGSeed(seed)
+            noise = cv2.randn(np.empty(out.shape[:2], np.float32),
+                              0.0, 1.0) * amp
             gate = _gate_c
             out_f += noise[:, :, None] * gate[:, :, None]
     return np.clip(out_f, 0, 255).astype(np.uint8)
@@ -8287,7 +8296,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                # v41: stride-sampled candidates + overlapped plates
                # change which chunks are plated, so a v40 cached
                # clean must not be reused as if it had them.
-               'version': 'segment-plate-v40-replicate-reuse-mask-v41-stride-overlap-v42-streamselect-v43-vfr-cfr'}
+               'version': 'segment-plate-v40-replicate-reuse-mask-v41-stride-overlap-v42-streamselect-v43-vfr-cfr-v44-randn-grain'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -9010,7 +9019,7 @@ def _ocr_cache_key(job_dir, source_name, o):
         'cover_sensitivity', 'cover_padding',
         'ocr_include_regions', 'ocr_exclude_regions')}
     return hashlib.sha256(json.dumps(
-        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v19-targeted-zonerescan'},
+        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v20-otherzone-rescan-senscap'},
         sort_keys=True).encode('utf-8')).hexdigest()
 
 
@@ -9451,11 +9460,19 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
                 return i, []
             t0 = float(times[i]) if times and i < len(times) else i * interval
             try:
+                # Full frame + OTHER zone only: the learned zone was
+                # already crop-scanned on this frame, and re-running
+                # its 960px zone pass cost ~0.32s/frame (full+both
+                # 1.03s vs full+other 0.71s, identical detections on
+                # 40 real frames 2026-12-24) -- ~21s on Luis's 383s
+                # video's 65 rescans, straight out of the inpaint
+                # reserve. Mid-frame text is caught by the full pass.
+                _other = 'top' if _zones_box[0][0] == 'bottom' else 'bottom'
                 dets = _rapidocr_detect_frame(
                     engines[i % workers], frames[i],
                     sensitivity=o['cover_sensitivity'],
                     t0=t0, t1=min(dur, t0 + max(0.9, interval)),
-                    zones=('top', 'bottom'), crop_only=None)
+                    zones=(_other,), crop_only=None)
             except OcrScanTimeout:
                 raise
             except Exception:

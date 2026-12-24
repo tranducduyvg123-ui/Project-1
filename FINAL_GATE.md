@@ -42,8 +42,10 @@ alone never marks a build final or synced.
       residual gate 231/259, independent RapidOCR v41 clean 0/103 >=2 CJK (baseline 4/103);
       post-2ced targeted-rescan full run (contended, partial tail)
       natural 265/283, residual 251/285, independent clean 2/103
-      >=2 CJK both in-scene/false, no readable subtitle -- clean
-      rerun + laptop render + Luis scoring decide.
+      >=2 CJK both in-scene/false, no readable subtitle; clean
+      contention-free rerun post-3141f59 still could not complete
+      cover in VM budget (deadline 241/383.5s, tail 9/98 ->
+      fail-closed clean=None) -- laptop render + Luis scoring decide.
 - [ ] Batch of several videos with one setting, no per-video tuning,
       consistent voice/subtitles across the batch.
 - [ ] Luis confirms the installed build himself. Only then: final.

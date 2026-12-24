@@ -572,3 +572,39 @@ Regression 23/23 + ci_check OK. Still NOT final: Windows build
 from new commit, cover naturalness >=95 clean rerun, VM speed,
 and all Acer Nitro evidence (NVENC/API/TTS/UI/batch/Luis).
 Do not send a non-final build.
+
+## 18. Post-3141f59 round: clean rerun, rescan/grain speed, sensitivity (2026-12-24, not final)
+
+Clean contention-free rerun (no other agents; load 6-9 was the job's
+own OCR/LaMa/x264 oversubscription on the 1.5-CPU-quota VM) of Luis's
+383.5s original, fresh job/cache, production detect deadline
+235.2/345.2s: OCR 207.4s, 591 samples, 106 boxes, non-sweep union
+308.4s; inpaint hit its internal deadline at 241/383.5s timeline,
+wall 410.0s, cheap-tail residual 9/98 (>5%) -> clean=None
+fail-closed (the section-17 partial-tail gate working as designed;
+previously this shipped). Natural/residual full-cover numbers
+therefore remain unproven on VM: the cover cannot complete inside
+budget here. Evidence qa-vdt-314-next/{full.log,load.log}.
+
+Speed, quality-neutral, measured: zone rescan was full-frame+both
+zones (1.03s/frame) although the learned zone was already
+crop-scanned; full+other-zone is 0.71s/frame with identical
+detections on 40 real frames, saving ~21s on the full video's 65
+rescans. Detail-blend grain default_rng (1.3-2.1ms/ROI) ->
+cv2.randn (0.4-0.5ms), same Gaussian amp. OCR thread caps showed no
+win (intra 0/1/2/4 within noise, identical dets). After: full OCR
+218.3s under renewed external load (104 boxes, raw 352, non-sweep
+union identical 308.36s); real90 production budgets OCR 52.2s/25
+boxes, inpaint deadline 24/90s, tail 5/49 -> clean=None, bg wall
+141.5s vs 90s budget. Extrapolated 300s VM background ~440-480s vs
+240s budget + export: VM still misses; laptop 8c/16t+NVENC
+unmeasured. OCR cache v20, inpaint v44.
+
+Adversarial: cover_sensitivity <~3 set the confidence threshold to
+0.92, above the detector-only score 0.91, silently rejecting every
+mid-frame/tall line (bottom small lines survived via allowance) --
+cover requested, those lines shipped. Threshold capped at 0.905;
+regression asserts sensitivity=0 keeps mid/tall/bottom lines.
+Regression 23/23 + ci_check OK. Still NOT final: Windows build CI
+from new commit, complete-cover natural >=95 proof, VM speed, and
+all Acer Nitro evidence. Do not send a non-final build.
