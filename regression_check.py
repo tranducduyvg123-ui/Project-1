@@ -1743,7 +1743,7 @@ def check_late_segment_sync_regressions():
     assert 'Voice-consistency gate' in src
     assert 'force_exact_blur' in src
     assert 'không lưu cache vùng che' in src
-    assert 'ocr-cache-v18-streamselect-zonerescan-crop-short-line' in src
+    assert 'ocr-cache-v19-targeted-zonerescan' in src
     # Detector must not upscale crops (RapidOCR default limit_type=min
     # turned a caption crop into ~2920x736 and ate the deadline), the
     # learned-zone crop-only path and uniform-prefix scan order stay.
@@ -2240,8 +2240,8 @@ def check_adversarial_post309_regressions():
     pipe_src = (ROOT / 'pipeline.py').read_text('utf-8')
     # Cache versions bumped so pre-fix boxes/cleaned sources (wrong
     # stream, zone-locked) are never reused after the fix.
-    assert 'ocr-cache-v18-streamselect-zonerescan-crop-short-line' in pipe_src
-    assert 'v42-streamselect' in pipe_src
+    assert 'ocr-cache-v19-targeted-zonerescan' in pipe_src
+    assert 'v43-vfr-cfr' in pipe_src
     assert pipe_src.count('_video_stream_map(') >= 6
     assert 'bỏ plate LaMa' in pipe_src
     # Zone lock-in: bottom learned early, top-only lines later must
@@ -2271,6 +2271,54 @@ def check_adversarial_post309_regressions():
         P._make_ocr_engine = _orig_eng
     top = {round(d[0], 1) for d in raw if d[3] < .28}
     assert len(top) == 30, sorted(top)
+    # Targeted rescan: a mid-frame line first seen on a pre-learn
+    # frame (probe-blind video) must chain into the crop era -- the
+    # boolean-evidence guard lost it (zone_hits counts only y<0.28
+    # as top) and cached the boxes as complete; and one isolated
+    # outside hit must rescan only its neighbourhood, not every
+    # crop frame (deadline/inpaint-reserve blowup).
+    def _run_fake(bottom, outside_y, outside_idx):
+        calls = {'full': 0}
+        def _fake(engine, frame, sensitivity=50, t0=0.0, t1=0.0,
+                  zones=('top', 'bottom'), crop_only=None):
+            i = int(frame[1:-4])
+            def det(y):
+                return [t0, t1, .2, y, .6, .05, ((t0, t1),), .91, '', [], 'x']
+            if crop_only is None:
+                calls['full'] += 1
+            dets = []
+            if i in bottom and crop_only in (None, 'bottom'):
+                dets.append(det(.85))
+            if i in outside_idx and crop_only is None:
+                dets.append(det(outside_y))
+            return dets
+        P._rapidocr_detect_frame = _fake
+        P._make_ocr_engine = lambda *a, **k: object()
+        try:
+            raw2 = P._detect_ocr_raw(
+                frames, 0.8, 48, {'cover_sensitivity': 50},
+                log=lambda m: None,
+                times=[i * 0.8 for i in range(60)])
+        finally:
+            P._rapidocr_detect_frame = _orig_det
+            P._make_ocr_engine = _orig_eng
+        found = {round(d[0] / 0.8) for d in raw2
+                 if abs(d[3] - outside_y) < 1e-9}
+        return found, calls['full']
+    _mid, _ = _run_fake(set(range(8, 60)), .40, set(range(13, 24)))
+    assert _mid == set(range(13, 24)), sorted(_mid)
+    _iso, _full_calls = _run_fake(set(range(60)), .05, {36})
+    assert _iso == {36}, sorted(_iso)
+    # 8 probe + 4 periodic + <=8 neighbourhood rescans, never ~60.
+    assert _full_calls <= 24, _full_calls
+    # Partial-cover tail gate: a good prefix must not dilute a bad
+    # cheap tail (real90: 56/61 overall passed, readable line at
+    # t61.2 in the tail). >5% tail failures fails closed.
+    assert P._partial_tail_failed({'tail_checked': 40, 'tail_failed': 3})
+    assert not P._partial_tail_failed({'tail_checked': 40, 'tail_failed': 2})
+    assert not P._partial_tail_failed({'tail_checked': 4, 'tail_failed': 4})
+    assert not P._partial_tail_failed({})
+    assert 'tail_failed' in pipe_src and '_partial_tail_failed(quality)' in pipe_src
     # Eviction snapshot race: done in snapshot, retrying live; music
     # unreferenced in snapshot, referenced live. Neither may go.
     now = time.time()
@@ -2317,6 +2365,36 @@ def check_adversarial_post309_regressions():
         assert P._video_stream_map(td / 'multi.mkv') == '0:1'
         info = P.probe_media(td / 'multi.mkv')
         assert info['vindex'] == 1 and info['first_vindex'] == 0, info
+        # VFR source (phone/screen recording): frame-counted inpaint
+        # at avg fps overran the audio and died on a broken pipe,
+        # and cover boxes landed at wrong times. Decode must
+        # resample VFR to CFR by timestamps.
+        try:
+            import cv2 as _cv2  # noqa: F401
+        except Exception:
+            return
+        _sp.run(['ffmpeg', '-y', '-v', 'error', '-f', 'lavfi', '-i',
+                 'color=c=0x204060:s=640x360:d=12:r=25', '-f', 'lavfi',
+                 '-i', 'sine=frequency=440:d=12', '-vf',
+                 "drawtext=text='ORIGINALTEXT':fontsize=36:"
+                 'fontcolor=white:x=(w-text_w)/2:y=h-60:'
+                 "enable='between(t,8,11)'",
+                 '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac',
+                 '-shortest', str(td / 'cfr.mp4')],
+                check=True, capture_output=True)
+        _sp.run(['ffmpeg', '-y', '-v', 'error', '-i', str(td / 'cfr.mp4'),
+                 '-vf', "select='if(lt(t,6),eq(mod(n,12),0),1)'",
+                 '-fps_mode', 'vfr', '-c:v', 'libx264', '-pix_fmt',
+                 'yuv420p', '-c:a', 'copy', str(td / 'source.mp4')],
+                check=True, capture_output=True)
+        _vinfo = P.probe_media(td / 'source.mp4')
+        assert _vinfo['rfps'] > _vinfo['fps'] * 1.4, _vinfo
+        _clean = P.inpaint_ocr_source(
+            str(td), 'source.mp4',
+            [(8.0, 11.0, 0.25, 0.80, 0.5, 0.12, ((8.0, 11.0),))], {},
+            log=lambda m: None, deadline=time.monotonic() + 15)
+        assert _clean, 'VFR inpaint returned no cleaned source'
+        assert abs(P.probe_media(td / _clean)['duration'] - 12.0) <= 1.0
 
 
 CHECKS = (

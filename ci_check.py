@@ -148,7 +148,7 @@ def _cover95_guards():
     pipe = _pl.Path('pipeline.py').read_text('utf-8') if _pl.Path('pipeline.py').exists() else ''
     if pipe:
         assert '_inpaint_roi_ns' in pipe and 'INPAINT_NS' in pipe
-        assert 'v42-streamselect' in pipe and 'ocr-cache-v18' in pipe and "('detailed', 'ocr_bbox'" not in pipe
+        assert 'v42-streamselect' in pipe and 'ocr-cache-v19' in pipe and "('detailed', 'ocr_bbox'" not in pipe
 _cover95_guards()
 
 # translation-fidelity guards: no hallucinated/changed facts in subtitles
@@ -180,7 +180,7 @@ def _residual_class_guards():
     if pipe:
         assert 'cv2.BORDER_REPLICATE' in pipe and 'cv2.BORDER_REFLECT' not in pipe
         assert '_glyph_position_score' in pipe and '_last_mask' in pipe
-        assert 'v42-streamselect' in pipe and 'ocr-cache-v18' in pipe
+        assert 'v42-streamselect' in pipe and 'ocr-cache-v19' in pipe
 _residual_class_guards()
 
 # cache-eviction guards (P1-9 tail): bounded previews/scans/caches/jobs,

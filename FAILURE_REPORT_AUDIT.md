@@ -513,3 +513,62 @@ Local integration continued in video-dub-final-audit:
   stale cache across fixes. OCR cache v18, inpaint v42-streamselect.
 Still NOT final: VM speed/partial-cover tail, Windows build from new
 commit, and all Acer Nitro evidence. Do not send a non-final build.
+
+## 17. Post-2ced6a3 round: targeted zone rescan, tail gate, VFR (2026-12-24, not final)
+
+Cover re-verify on Luis's 383.5s original, fresh job/cache, real
+detect deadline (235.2s of 345.2s background), VM contended
+(load up to ~8): OCR 209.7s, 591 samples, 354 raw dets, 106 boxes,
+non-sweep union 308.4s (post-309: 83 boxes/296.7s -- targeted
+rescan now finds mid/top text the crop steady state missed);
+inpaint natural-completion attempt hit its internal budget at
+241s timeline, wall 411.8s, 16/18 plates, LaMa 442, residual
+251/285 (88.1%), natural 265/283 (93.6%, below 95 under
+contention + partial tail + extra non-bottom boxes), absent 194.
+Independent RapidOCR 103 points: original 52 frames >=2 CJK,
+clean 2/103 -- both known false/in-scene (131.5 carton print,
+175.9 palm pattern); no readable original subtitle. Evidence
+qa-vdt-2ced-next/{full.log,audit-full.log,full-orig-vs-clean.jpg}.
+
+Adversarial/speed holes reproduced then fixed fail-closed:
+- OCR zone rescan was boolean-evidence + blanket: one isolated
+  false top hit rescanned every crop frame full+both-zones
+  (48/48 synthetic; 534 crop frames on the full video would eat
+  the detect deadline/inpaint reserve), while a mid-frame line
+  first seen on a pre-learn frame (probe-blind) set no evidence
+  (zone_hits counts only y<0.28 as top) and 10/11 samples shipped
+  uncovered, cached complete. Fix: evidence indices recorded from
+  every full-frame scan; rescan only crop frames within 4 samples
+  of evidence, chaining while the rescanned edge still shows
+  outside text. Synthetic: isolated 48->8 rescans, mid line
+  11/11 found, top title 30/30. Real: full 65/534 rescanned,
+  real90 9/108. OCR cache v19-targeted-zonerescan.
+- Partial-cover tail diluted by good prefix: real90 production
+  budgets (background 90s) OCR 41.7s/24 boxes, inpaint deadline
+  at 31/90s, overall residual 56/61 and natural 58/61 passed --
+  but independent RapidOCR read a near-complete original line at
+  t61.2 in the cheap tail; the job would have COMPLETED with
+  readable text. Fix: tail-specific sampled counters; partial
+  cover with >5% tail residual failures (>=5 sampled) returns no
+  cleaned source (job fails closed, retry redoes cover). Rerun
+  real90: OCR 46.8s/25 boxes (rescan 9/108), deadline at 22/90s,
+  tail 5/51 failed -> clean=None as designed.
+- VFR source (r_frame_rate 25 vs avg 12.7): frame-counted inpaint
+  at avg fps overran the audio, died on broken pipe, boxes at
+  wrong times. Fix: probe_media exposes rfps; inpaint decode
+  resamples VFR (rfps>1.4x avg) to CFR by timestamps. Synthetic
+  VFR now completes, duration 12.0s, text covered. Inpaint cache
+  v43-vfr-cfr.
+
+Speed (VM, contended, indicative): real90 background 129-138s vs
+90s budget; full background 621.5s vs 345.2s budget. Cleanest
+prior full run (post-309) background ~375s/383.5s = 0.98x
+duration, so a 300s video extrapolates to ~294s background vs
+240s budget plus ~110-150s export -- VM misses the 300s target;
+the binding costs are inpaint loop + LaMa plate CPU contention
+(plate batch 308.5s CPU in the contended full run) and OCR
+sampling. Laptop (8c/16t, NVENC, 2 OCR workers) still unmeasured.
+Regression 23/23 + ci_check OK. Still NOT final: Windows build
+from new commit, cover naturalness >=95 clean rerun, VM speed,
+and all Acer Nitro evidence (NVENC/API/TTS/UI/batch/Luis).
+Do not send a non-final build.

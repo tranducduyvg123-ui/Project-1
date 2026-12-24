@@ -7682,7 +7682,9 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                                            'mask_coverage_total': 0.0,
                                            'mask_count': 0,
                                            'natural_checked': 0,
-                                           'natural_failed': 0})
+                                           'natural_failed': 0,
+                                           'tail_checked': 0,
+                                           'tail_failed': 0})
     plates = state.get('lama_plates') or {}
     # Per-box cache (intervals/plate key/synthetic flag/ROI rect):
     # boxes are static for the whole pass, but metadata dict copies
@@ -7940,6 +7942,9 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                     quality['lama'] += 1
                     break
         if fixed is not None and gate:
+            if state.get('cheap_deadline'):
+                quality['tail_checked'] = int(
+                    quality.get('tail_checked') or 0) + 1
             # Plate composites are quality-checked on sampled frames too;
             # a plate that leaves glyph residual falls through to Telea.
             quality['checked'] += 1
@@ -7954,6 +7959,9 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
             # (366s).
             if after > 0.012 and after > 0.25 * max(before, 1e-9):
                 quality['failed'] += 1
+                if state.get('cheap_deadline'):
+                    quality['tail_failed'] = int(
+                        quality.get('tail_failed') or 0) + 1
                 fixed = None
             else:
                 _nat = _cover_naturalness(cv2, np, fixed, frag_zone)
@@ -8087,6 +8095,9 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                         else 'telea_glyph'] += 1
             if gate:
                 quality['checked'] += 1
+                if state.get('cheap_deadline'):
+                    quality['tail_checked'] = int(
+                        quality.get('tail_checked') or 0) + 1
                 _gz = _band_zone(np, seg.get('mask'))
                 before = max(_glyph_residual(cv2, np, roi, zone=_gz),
                              _outline_residual(cv2, np, roi, zone=_gz))
@@ -8212,6 +8223,9 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
                         quality.get('natural_failed') or 0) + 1
                 if after > 0.012 and after > 0.25 * max(before, 1e-9):
                     quality['failed'] += 1
+                    if state.get('cheap_deadline'):
+                        quality['tail_failed'] = int(
+                            quality.get('tail_failed') or 0) + 1
             if t is not None and seg.get('mask') is not None \
                     and not seg.pop('_reused', False):
                 seg['last_fixed'], seg['last_ref'], seg['last_t'] = \
@@ -8273,10 +8287,29 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                # v41: stride-sampled candidates + overlapped plates
                # change which chunks are plated, so a v40 cached
                # clean must not be reused as if it had them.
-               'version': 'segment-plate-v40-replicate-reuse-mask-v41-stride-overlap-v42-streamselect'}
+               'version': 'segment-plate-v40-replicate-reuse-mask-v41-stride-overlap-v42-streamselect-v43-vfr-cfr'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
+
+
+def _partial_tail_failed(quality):
+    """Cheap-tail cover gate: True when the deadline tail must fail.
+
+    The overall residual gate (>15% of all sampled frames) dilutes
+    a bad tail with a good prefix: real90 production budgets on the
+    VM hit the deadline at 31/90s, sampled 56/61 passed overall,
+    and the job would have completed with a readable original line
+    at t61.2 (independent RapidOCR). The cheap tail reuses masks
+    with looser diff/window thresholds, so its sampled residual
+    failures are judged on their own denominator at a stricter bar:
+    >5% of tail samples (at least 5 sampled) fails the job closed
+    instead of shipping readable text; retrying with more budget /
+    a faster machine redoes the cover properly.
+    """
+    checked = int((quality or {}).get('tail_checked') or 0)
+    failed = int((quality or {}).get('tail_failed') or 0)
+    return checked >= 5 and failed > 0.05 * checked
 
 
 def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
@@ -8383,12 +8416,19 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
                    '-crf', '23', '-threads', '0', '-pix_fmt', 'yuv420p'])
     w, h = _even_at_least(size[0]), _even_at_least(size[1])
     _src_probe = probe_media(job / source_name)
+    # VFR source: resample by timestamps to CFR at avg fps so
+    # t=done/fps aligns with box intervals and the raw stream spans
+    # the audio duration (frame-counted VFR overran -shortest and
+    # died on a broken pipe; boxes also landed at wrong times).
+    _vfr = float(_src_probe.get('rfps') or 0) > fps * 1.4
+    _decode_vf = (f'fps={fps:.3f},' if _vfr else '') + (
+        f'scale={w}:{h}:flags=bilinear,setsar=1'
+        if size != (w, h) else 'setsar=1')
     decode = subprocess.Popen(
         ['ffmpeg', '-v', 'error', '-i', source_name,
          '-map', (f"0:{_src_probe['vindex']}"
                   if _src_probe.get('vindex') is not None else '0:v:0'),
-         '-vf', (f'scale={w}:{h}:flags=bilinear,setsar=1'
-                 if size != (w, h) else 'setsar=1'),
+         '-vf', _decode_vf,
          '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-'],
         cwd=job_dir, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         **hidden_subprocess_kwargs())
@@ -8597,6 +8637,16 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
             log(f'Che text chưa đạt: {failed}/{checked} khung mẫu còn sót '
                 'chữ gốc (>15%); không xuất bản che lỗi.')
         return None
+    if partial_until is not None and _partial_tail_failed(quality):
+        tmp.unlink(missing_ok=True)
+        if log:
+            log(f'Che text chạm hạn chót tại {partial_until:.0f} giây và '
+                f'phần đuôi còn sót chữ gốc '
+                f"({int(quality.get('tail_failed') or 0)}/"
+                f"{int(quality.get('tail_checked') or 0)} khung mẫu đuôi "
+                '>5%); không xuất video còn chữ gốc đọc được. '
+                'Bấm Thử lại để che lại.')
+        return None
     tmp.replace(out_path)
     if partial_until is not None:
         # Partial cover must never enter the shared/job cache as if it
@@ -8639,6 +8689,8 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
             f'tự nhiên {int(quality.get("natural_checked") or 0) - int(quality.get("natural_failed") or 0)}/'
             f'{int(quality.get("natural_checked") or 0)} khung mẫu có chữ '
             f'(kết cấu+viền, không tính khung vắng chữ), '
+            f'đuôi hạn chót {int(quality.get("tail_checked") or 0) - int(quality.get("tail_failed") or 0)}/'
+            f'{int(quality.get("tail_checked") or 0)} khung mẫu đạt, '
             f'{time.monotonic() - started:.1f} giây); không dùng dải mờ.')
     return out_name
 
@@ -8958,7 +9010,7 @@ def _ocr_cache_key(job_dir, source_name, o):
         'cover_sensitivity', 'cover_padding',
         'ocr_include_regions', 'ocr_exclude_regions')}
     return hashlib.sha256(json.dumps(
-        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v18-streamselect-zonerescan-crop-short-line'},
+        {'source': fingerprint, 'options': relevant, 'version': 'ocr-cache-v19-targeted-zonerescan'},
         sort_keys=True).encode('utf-8')).hexdigest()
 
 
@@ -9257,25 +9309,31 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
     # Zone lock-in guard: once a single zone is learned, crop-only
     # frames cannot see text that later appears in the other zone or
     # mid-frame (top title cards after bottom captions, bilingual
-    # second line). Periodic full scans are the only evidence; when
-    # one finds text outside the learned zone, every crop-only frame
-    # is rescanned full-frame below instead of shipping that text
-    # uncovered. Track which frames were cropped and the evidence.
+    # second line). Evidence comes from every full-frame scan --
+    # probe, pre-learn frames and periodic full scans. The previous
+    # guard kept only a boolean, set from probe/periodic frames or
+    # any opposite-zone hit, and rescanned EVERY crop frame: one
+    # isolated false top hit on a bottom-caption video rescanned
+    # ~all frames full+both-zones (blowing the detect deadline and
+    # eating the inpaint reserve), while a mid-frame line first seen
+    # on a pre-learn frame (probe-blind video) set no evidence at
+    # all -- zone_hits counts only y<0.28 as top -- so its crop-era
+    # samples shipped uncovered and were cached as complete.
+    # Record evidence indices per learned zone instead and rescan
+    # only crop frames near evidence, chaining outward while the
+    # rescanned edge still shows outside text (a continuous title
+    # card chains across its whole span; an isolated hit stops).
     _crop_indices = []
-    _outside_evidence = [False]
-    def _outside_learned(dets, learned):
-        if len(learned) != 1:
-            return False
+    _outside_idx = {'bottom': set(), 'top': set()}
+    def _note_evidence(i, dets):
         for d in dets or []:
             cy = float(d[3]) + float(d[5]) / 2
-            if learned[0] == 'bottom' and cy < 0.58:
-                return True
-            if learned[0] == 'top' and cy >= 0.28:
-                return True
-        return False
-    if _outside_learned(
-            [d for dets in raw_by_index.values() for d in dets], zones):
-        _outside_evidence[0] = True
+            if cy < 0.58:
+                _outside_idx['bottom'].add(i)
+            if cy >= 0.28:
+                _outside_idx['top'].add(i)
+    for _i, _dets in raw_by_index.items():
+        _note_evidence(_i, _dets)
 
     def _note_zone_hits(dets):
         with _zone_lock:
@@ -9348,8 +9406,8 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
         with _zone_lock:
             if crop_only:
                 _crop_indices.append(i)
-            elif _outside_learned(dets, _zones_box[0]):
-                _outside_evidence[0] = True
+            else:
+                _note_evidence(i, dets)
         return i, dets
 
     if probe < total:
@@ -9369,19 +9427,22 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
                 done += 1
                 if progress:
                     progress(done / total)
-    if len(_zones_box[0]) == 1:
-        _other = 'top' if _zones_box[0][0] == 'bottom' else 'bottom'
-        if zone_hits[_other] > 0:
-            _outside_evidence[0] = True
-    if _outside_evidence[0] and _crop_indices and not _incomplete[0]:
-        # Text exists outside the learned zone: crop-only frames may
-        # have missed whole lines there. Rescan exactly those frames
-        # full-frame + both zone passes and merge; deadline/error
-        # accounting is the same fail-closed path as the main scan.
-        if log:
-            log(f'OCR: phát hiện chữ ngoài vùng đã học '
-                f'({_zones_box[0][0]}); quét lại {len(_crop_indices)} '
-                'khung crop bằng quét toàn khung để không sót chữ.')
+    _evidence = (_outside_idx[_zones_box[0][0]]
+                 if len(_zones_box[0]) == 1 else set())
+    if _evidence and _crop_indices and not _incomplete[0]:
+        # Text exists outside the learned zone: crop-only frames near
+        # the evidence may have missed whole lines there. Rescan
+        # those frames full-frame + both zone passes and merge,
+        # chaining: outside text found on a rescanned frame extends
+        # the window around it, so a continuous outside line is
+        # followed to its end while an isolated hit rescans only
+        # its neighbourhood. Deadline/error accounting is the same
+        # fail-closed path as the main scan.
+        _crop_set = set(_crop_indices)
+        _rescanned = set()
+        def _targets(evidence):
+            return sorted(i for i in _crop_set - _rescanned
+                          if any(abs(i - e) <= 4 for e in evidence))
         def _rescan(i):
             if cancel_event is not None and cancel_event.is_set():
                 raise OcrScanTimeout('Quét OCR đã bị hủy.')
@@ -9401,12 +9462,31 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
                 _frame_errors[0] += 1
                 return i, []
             return i, dets
-        with ThreadPoolExecutor(max_workers=workers,
-                                thread_name_prefix='vdt-ocr-rescan') as pool:
-            for i, dets in pool.map(_rescan, sorted(set(_crop_indices))):
-                if dets:
-                    raw_by_index[i] = _dedupe_detections(
-                        list(raw_by_index.get(i) or []) + list(dets))
+        _frontier = set(_evidence)
+        while True:
+            _batch = _targets(_frontier)
+            if not _batch:
+                break
+            _rescanned.update(_batch)
+            _frontier = set()
+            with ThreadPoolExecutor(
+                    max_workers=workers,
+                    thread_name_prefix='vdt-ocr-rescan') as pool:
+                for i, dets in pool.map(_rescan, _batch):
+                    if dets:
+                        raw_by_index[i] = _dedupe_detections(
+                            list(raw_by_index.get(i) or []) + list(dets))
+                        _before = len(_outside_idx[_zones_box[0][0]])
+                        _note_evidence(i, dets)
+                        if len(_outside_idx[_zones_box[0][0]]) > _before:
+                            _frontier.add(i)
+            if _incomplete[0]:
+                break
+        if log and _rescanned:
+            log(f'OCR: phát hiện chữ ngoài vùng đã học '
+                f'({_zones_box[0][0]}); quét lại {len(_rescanned)}/'
+                f'{len(_crop_set)} khung crop quanh vị trí có chữ '
+                'ngoài vùng bằng quét toàn khung để không sót chữ.')
     # Fail closed on a partial scan: deadline-truncated detection used
     # to return early-only boxes, inpaint covered those, and the job
     # completed with original text still visible on unscanned frames.
@@ -10012,7 +10092,7 @@ def probe_media(path):
     except Exception:
         return {}
     info = {'duration': 0.0, 'width': 0, 'height': 0, 'vcodec': '', 'acodec': '',
-            'vduration': 0.0, 'aduration': 0.0,
+            'vduration': 0.0, 'aduration': 0.0, 'rfps': 0.0,
             'has_video': False, 'has_audio': False,
             'vindex': None, 'aindex': None, 'fps': 0.0, 'rotation': 0,
             'first_vindex': None,
@@ -10039,16 +10119,19 @@ def probe_media(path):
                 info['vduration'] = stream_dur
                 info['has_video'] = bool(_w and _h and info['vcodec'])
                 info['vindex'] = st.get('index')
-                _fps = 0.0
-                for _key in ('avg_frame_rate', 'r_frame_rate'):
+                def _rate(_key):
                     _num, _, _den = str(st.get(_key) or '').partition('/')
                     try:
-                        _fps = float(_num) / float(_den or 1)
+                        return float(_num) / float(_den or 1)
                     except (TypeError, ValueError):
-                        _fps = 0.0
-                    if _fps > 0:
-                        break
+                        return 0.0
+                _fps = _rate('avg_frame_rate') or _rate('r_frame_rate')
                 info['fps'] = round(_fps, 3)
+                # r_frame_rate >> avg means VFR (phone/screen
+                # recordings): frame counting at avg fps misaligns
+                # cover boxes and overruns the audio (-shortest
+                # broken pipe). Inpaint normalizes VFR to CFR.
+                info['rfps'] = round(_rate('r_frame_rate'), 3)
                 _rotation = 0
                 try:
                     _rotation = int((st.get('tags') or {}).get('rotate') or 0)

@@ -39,7 +39,11 @@ alone never marks a build final or synced.
       frames only (absent excluded), natural = blurred-texture ratio
       0.35-2.2x ring AND mask-edge seam <=3.0, plus residual pass;
       logged as natural X/Y every run. clean full rerun natural 255/263, v41 rerun 249/257,
-      residual gate 231/259, independent RapidOCR v41 clean 0/103 >=2 CJK (baseline 4/103) -- laptop render + Luis scoring decide.
+      residual gate 231/259, independent RapidOCR v41 clean 0/103 >=2 CJK (baseline 4/103);
+      post-2ced targeted-rescan full run (contended, partial tail)
+      natural 265/283, residual 251/285, independent clean 2/103
+      >=2 CJK both in-scene/false, no readable subtitle -- clean
+      rerun + laptop render + Luis scoring decide.
 - [ ] Batch of several videos with one setting, no per-video tuning,
       consistent voice/subtitles across the batch.
 - [ ] Luis confirms the installed build himself. Only then: final.
