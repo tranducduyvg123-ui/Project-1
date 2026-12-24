@@ -18,3 +18,6 @@ rapidocr-onnxruntime>=1.3
 opencv-python-headless>=4.8
 Pillow>=10
 gTTS>=2.5
+
+# Piper Mihai offline TTS fallback (ro male); model downloads on first use.
+sherpa-onnx==1.13.8  # 2.x dropped espeak frontend for Piper VITS

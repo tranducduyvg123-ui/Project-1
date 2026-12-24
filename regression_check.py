@@ -460,6 +460,12 @@ def check_voice_ocr_aspect_subtitle_regressions():
     assert P._voice_candidates('ro', 'male') == ['ro-RO-EmilNeural']
     assert P._voice_candidates('ro', 'female') == ['ro-RO-AlinaNeural']
     assert P._gtts_marker('ro', 'male') == 'gtts-ro-male-pitch'
+    # Piper Mihai offline: chỉ ro/nam, không bao giờ thay giọng nữ.
+    assert P.PIPER_MARKER == 'piper-ro-mihai'
+    assert P._piper_applicable('ro', 'male')
+    assert not P._piper_applicable('ro', 'female')
+    assert not P._piper_applicable('vi', 'male')
+    assert P._tts_job_state()['prefer_piper'] is False
     for lang in P.VOICES:
         for gender in ('female', 'male'):
             for profile in P.VOICE_PROFILES:

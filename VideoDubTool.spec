@@ -25,7 +25,7 @@ if not os.path.isfile(os.path.join(ROOT,'assets','icon.ico')):
     shutil.copyfile(os.path.join(ROOT,'icon.ico'),os.path.join(ROOT,'assets','icon.ico'))
 datas,binaries=[(STATIC,'static')],[]
 hidden=['multipart','python_multipart','vdt_app','vdt_app.paths','vdt_app.settings','vdt_app.pipeline','vdt_app.jobs','vdt_app.main']
-for pkg in ['faster_whisper','ctranslate2','av','onnxruntime','tokenizers','huggingface_hub','yt_dlp','edge_tts','gtts','anthropic','certifi','webview','uvicorn','numpy','pythonnet','clr_loader','rapidocr_onnxruntime','cv2','PIL']:
+for pkg in ['faster_whisper','ctranslate2','av','onnxruntime','tokenizers','huggingface_hub','yt_dlp','edge_tts','gtts','anthropic','certifi','webview','uvicorn','numpy','pythonnet','clr_loader','rapidocr_onnxruntime','cv2','PIL','sherpa_onnx']:
     d,b,h=collect_all(pkg); datas+=d; binaries+=b; hidden+=h
 def _pkg_data(src,dest):
     s=str(src).replace('\\','/').lower(); d=str(dest).replace('\\','/').strip('/').lower()
