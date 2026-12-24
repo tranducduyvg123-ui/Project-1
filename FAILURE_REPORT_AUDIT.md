@@ -608,3 +608,66 @@ regression asserts sensitivity=0 keeps mid/tall/bottom lines.
 Regression 23/23 + ci_check OK. Still NOT final: Windows build CI
 from new commit, complete-cover natural >=95 proof, VM speed, and
 all Acer Nitro evidence. Do not send a non-final build.
+
+## 19. Post-4794ee5 round: CPU-budget scheduling (2026-12-24, not final)
+
+Root cause of the section-18 partial tail was self-oversubscription,
+not external load: os.cpu_count() shows 4 on a 1.5-CPU-quota VM, so
+OCR ran onnxruntime's default intra-op pool, LaMa intra 2, cv2 2,
+x264 -threads 0, decode/scene-cut/extract uncapped, ASR up to 8 --
+load 6-9 runnable on 1.5 CPUs, inpaint deadline at 241/383.5s.
+Budget allocation compounded it: detect reserve used a 0.6x0.05
+typical box (~40% under real active area) and the plate window
+filled 40-75% of the inpaint budget at a per-plate rate 2x too
+optimistic (5.7s planned vs 11.1s measured wall/plate; real90
+inpaint 95.2s with 6 plates vs 40.4s Telea-only, same residual
+57/61, natural 58 vs 59/61).
+
+Fix: one _cpu_budget() (VDT_CPU_BUDGET override > cgroup v2 cpu.max /
+v1 cfs quota > affinity, clamped, env may not exceed affinity) and
+_thread_alloc() caps for OCR workers/intra, LaMa intra (session
+rebuilt if the cap changes), cv2, x264 intermediate, decode,
+scene-cut/extract, export filter+x264 and ASR (half budget, it
+overlaps OCR). Measured caps at 1.5 CPU: OCR intra1 26.8s/39 CPU-s
+vs default 28.2/40.7, intra2 29.6/42.8, identical boxes; cv2 1 vs 2
+inpaint self CPU 30.7->22.3, wall 39.9->32.9; x264 1 vs 2 a wash.
+Many-core (>=8) keeps 2 OCR workers, LaMa intra 4, cv2 2, x264/
+export 4, ASR 8. Predicted loop cost now scales with budget
+(factor 1.9/budget, floor 0.95; predicted ran 8-17% over measured
+wall), detect reserve uses a measured 0.65x0.11 typical box.
+Plates are bought only with true slack: reserve predicted loop
+x1.05 + scoring, overlapped plate count = wall slack x CPU budget
+x0.65 / 9 CPU-s per plate (sequential: slack/per-plate wall), cap
+20; no slack -> no session creation, no scoring seeks, Telea
+completes. Scoring candidates capped at 6x planned plates (55
+candidates cost 11.9s of seeks to pick 6). Inpaint cache v45.
+
+Detect reserve margin x1.35 also double-counted: a 300s slice hit
+its 106s detect cap during zone rescan (13/469 frames unscanned,
+fail-closed); margin x1.1 (plate slack absorbs overrun first, tail
+gate guards) gives detect caps 57.2/130.8/205.6s at 90/300/383.5s.
+
+Evidence (VDT_CPU_BUDGET=1.5, fresh job/cache, production budgets,
+qa-vdt-479-next/): real90 bg 73.9/90s complete (OCR 28.5s/25 boxes,
+1 plate, natural 58/61, residual 57/61; Telea-only variant 64.5s,
+natural 59/61). Slice300 (60-360s) bg 231.6/240s complete (OCR
+118.6s/90 boxes, Telea-only, natural 198/212, residual 190/212). Full 383.5s bg 283.2/345.2s complete, no partial
+tail (OCR 108.9s/104 boxes/union 308.4s, detect cap 173.8; inpaint
+174.1s, 4/4 plates, natural 266/284=93.7%, residual 251/284;
+Telea-only 261.0s, same natural/residual; 8-plate variant natural
+267/285 -- plates do not move natural on this denominator, so the
+conservative allocation costs no measured quality). Independent
+RapidOCR 103 points: original 52 frames >=2 CJK, clean 2/103
+(131.5 carton print, 205.5 texture), no readable original
+subtitle. Process CPU during inpaint ~146% (quota), not load 6-9.
+Adversarial: hostile VDT_CPU_BUDGET (0/-5/abc/1e9) clamped, forced
+VDT_OCR_WORKERS=4 capped to 1 at 1.5 CPU, plate plan with
+budget 0/negative/predicted>>budget/past deadline returns None in
+0.0s without scoring, threads never 0. Regression 23/23 +
+ci_check OK.
+
+Still NOT final: natural 93.7% < 95 on the full video (quality, not
+scheduling -- plates 0/4/8 all ~93.7), Windows CI build from new
+commit, and all Acer Nitro evidence (NVENC total time, real
+API/TTS, UI, batch, Luis confirmation). Do not send a non-final
+build.

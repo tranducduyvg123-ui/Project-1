@@ -6,6 +6,102 @@ from pathlib import Path
 
 SR = 44100  # tần số lấy mẫu khi trộn âm thanh
 
+# --- CPU budget / thread allocation -------------------------------------
+# os.cpu_count() lies under a cgroup/cell quota (VM: 4 visible, 1.5 CPU
+# quota): every stage sized itself for 4-16 threads and the job
+# oversubscribed itself to load 6-9 (OCR intra-op default + LaMa intra 2
+# + cv2 2 + x264 -threads 0 + decode), so the frame loop missed its
+# deadline at 241/383.5s and the tail failed closed.  One allocation
+# table, derived from the real budget, caps every heavy stage; the sum
+# of concurrent CPU threads stays near the budget instead of near the
+# sum of each library's default.  VDT_CPU_BUDGET overrides detection
+# (cell quotas that are not exposed through cgroup, e.g. this VM).
+_CPU_BUDGET_CACHE = None
+
+
+def _cgroup_cpu_quota():
+    """Quota in CPUs from cgroup v2 cpu.max / v1 cfs, or None."""
+    try:
+        rel = ''
+        for line in open('/proc/self/cgroup'):
+            parts = line.strip().split(':', 2)
+            if len(parts) == 3 and parts[1] == '':
+                rel = parts[2].strip('/')
+        bases = ['/sys/fs/cgroup']
+        if rel:
+            bases.insert(0, '/sys/fs/cgroup/' + rel)
+        for base in bases:
+            try:
+                fields = open(base + '/cpu.max').read().split()
+                if len(fields) == 2 and fields[0] != 'max':
+                    quota, period = float(fields[0]), float(fields[1])
+                    if quota > 0 and period > 0:
+                        return quota / period
+            except Exception:
+                pass
+            try:
+                quota = float(open(base + '/cpu/cpu.cfs_quota_us').read())
+                period = float(open(base + '/cpu/cpu.cfs_period_us').read())
+                if quota > 0 and period > 0:
+                    return quota / period
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return None
+
+
+def _cpu_budget():
+    """Effective CPUs this process may actually burn (>=0.5)."""
+    global _CPU_BUDGET_CACHE
+    if _CPU_BUDGET_CACHE is not None:
+        return _CPU_BUDGET_CACHE
+    budget = None
+    raw = os.environ.get('VDT_CPU_BUDGET')
+    if raw:
+        try:
+            value = float(raw)
+            if value > 0:
+                budget = max(0.5, min(64.0, value))
+        except (TypeError, ValueError):
+            budget = None
+    if budget is None:
+        budget = _cgroup_cpu_quota()
+    try:
+        affinity = len(os.sched_getaffinity(0))
+    except Exception:
+        affinity = os.cpu_count() or 4
+    if budget is None:
+        budget = float(affinity)
+    else:
+        budget = min(budget, float(affinity))
+    _CPU_BUDGET_CACHE = max(0.5, float(budget))
+    return _CPU_BUDGET_CACHE
+
+
+def _thread_alloc():
+    """Per-stage thread caps for the current CPU budget.
+
+    Measured on the 1.5-CPU VM (real90 slice): OCR intra 1 beat the
+    onnxruntime default and intra 2 (26.8s/39 CPU-s vs 28.2/40.7 and
+    29.6/42.8, identical boxes); cv2 1 thread beat 2 on small ROIs
+    (inpaint self CPU 30.7->22.3, wall 39.9->32.9); x264 1 vs 2 was a
+    wash.  Many-core laptops (>=8) keep the previous headroom: 2 OCR
+    workers, LaMa intra 4, cv2 2, x264/export 4, ASR 8.
+    """
+    budget = _cpu_budget()
+    if budget >= 8:
+        return {'budget': budget, 'ocr_workers': 2, 'ocr_intra': 2,
+                'lama_intra': 4, 'cv2': 2, 'x264': 4, 'decode': 2,
+                'export': 4, 'asr': 8}
+    half = max(1, int(budget // 2)) if budget >= 2 else 1
+    return {'budget': budget, 'ocr_workers': 1, 'ocr_intra': 1,
+            'lama_intra': 1, 'cv2': 1,
+            'x264': max(1, min(2, round(budget / 2))),
+            'decode': max(1, min(2, round(budget / 2))),
+            'export': max(1, min(4, round(budget / 2))),
+            'asr': half}
+
 # (giọng nữ, giọng nam) của Microsoft Edge TTS. Xem thêm: edge-tts --list-voices
 VOICES = {
     'vi': ('vi-VN-HoaiMyNeural', 'vi-VN-NamMinhNeural'),
@@ -854,7 +950,8 @@ def _load_whisper_model(name, device, compute_type):
     kwargs = {'device': device, 'compute_type': compute_type, 'num_workers': 1}
     if device == 'cpu':
         # i7-11800H has 8 physical cores; cap threads to limit RAM/heat.
-        kwargs['cpu_threads'] = max(1, min(8, os.cpu_count() or 4))
+        # ASR overlaps the OCR background thread: half the budget.
+        kwargs['cpu_threads'] = _thread_alloc()['asr']
     _model = WhisperModel(name, **kwargs)
     _model_key = key
     return _model
@@ -5134,7 +5231,9 @@ def _ocr_engine_call(engine, image):
         return engine(image)  # older RapidOCR without det-only switches
 
 
-def _make_ocr_engine(intra_threads=0):
+def _make_ocr_engine(intra_threads=None):
+    if intra_threads is None:
+        intra_threads = _thread_alloc()['ocr_intra']
     from rapidocr_onnxruntime import RapidOCR
     # RapidOCR defaults det_limit_type='min', limit 736: a 960x540 frame
     # is upscaled to 1308x736 and a 960x242 caption crop to ~2920x736,
@@ -5642,7 +5741,8 @@ def _scene_cut_times(job_dir, source_name, timeout=600):
     try:
         _src_path = Path(job_dir) / source_name
         proc = subprocess.run(
-            ['ffmpeg', '-v', 'info', '-i', source_name,
+            ['ffmpeg', '-v', 'info', '-threads',
+             str(_thread_alloc()['decode']), '-i', source_name,
              '-map', _video_stream_map(
                  _src_path if _src_path.is_file() else source_name),
              '-vf', "select='gt(scene,0.35)',showinfo",
@@ -5872,6 +5972,7 @@ LAMA_MODEL_SHA256 = '1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4e
 # for only 6 segments.  Plate share is capped below as well.
 LAMA_SECONDS_PER_PLATE = 3.5
 _LAMA_SESSION = None
+_LAMA_SESSION_THREADS = None
 _LAMA_SESSION_TRIED = False
 _LAMA_DOWNLOAD_THREAD = None
 
@@ -6630,8 +6731,11 @@ def _ensure_lama_model(log=None, allow_download=True):
 
 def _lama_session(log=None, allow_download=True):
     global _LAMA_SESSION, _LAMA_SESSION_TRIED, _LAMA_DOWNLOAD_THREAD
+    global _LAMA_SESSION_THREADS
     if _LAMA_SESSION is not None:
-        return _LAMA_SESSION
+        if _LAMA_SESSION_THREADS == _thread_alloc()['lama_intra']:
+            return _LAMA_SESSION
+        _LAMA_SESSION = None  # budget changed: rebuild with new cap
     # Never block a job on the 208 MB first download: it once pushed OCR
     # background to 5m17 and the whole job to 9m01. Download in a daemon
     # thread; this job uses Telea+quality-gate blur, the next gets LaMa.
@@ -6654,11 +6758,12 @@ def _lama_session(log=None, allow_download=True):
     try:
         import onnxruntime as ort
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = max(2, min(4, (os.cpu_count() or 4) // 2))  # 8 oversubscribed: plate 8.0s vs 5.3s at 2 on VM
+        opts.intra_op_num_threads = _thread_alloc()['lama_intra']  # plates overlap the frame loop; intra>alloc starves it
         opts.inter_op_num_threads = 1
         _LAMA_SESSION = ort.InferenceSession(
             str(model), sess_options=opts,
             providers=['CPUExecutionProvider'])
+        _LAMA_SESSION_THREADS = opts.intra_op_num_threads
         return _LAMA_SESSION
     except Exception:
         if log:
@@ -7306,6 +7411,54 @@ def _plan_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
     boxes = [b for b in boxes
              if not (len(b) > 7 and isinstance(b[7], dict)
                      and b[7].get('synthetic'))]
+    # Plates are a luxury bought only with true slack.  The old
+    # allocation filled 40-75% of the inpaint budget with plates at a
+    # per-plate rate 2x too optimistic (5.7s planned vs 11.1s measured
+    # wall/plate on the 1.5-CPU VM, batch 66.8s for 6 plates while the
+    # loop starved): real90 inpaint wall 95.2s with plates vs 40.4s
+    # Telea-only at the same residual (57/61) and natural (58-59/61).
+    # Reserve the predicted frame loop (the cover itself) plus plate
+    # scoring first; whatever wall remains is the plate window, in
+    # both overlap and sequential modes.  No slack -> no plates, no
+    # scoring seeks, Telea completes inside budget instead of a
+    # partial tail failing closed.
+    # Predicted already runs 8-17% over measured loop wall (real90
+    # 38.7 vs 35.7s, full 171 vs 146.5s), so reserve it at 1.05, not
+    # 1.25 -- the double margin starved plates entirely and Telea-only
+    # natural fell to 266/284 (93.7%) on the full video while 84s of
+    # budget went unused.  Overlapped plates are bought with CPU
+    # slack: (wall slack x CPU budget x 0.65 safety) / ~9 CPU-s per
+    # plate.  Sequential plates add wall directly, no CPU multiplier.
+    reserve = predicted * 1.05 if predicted else budget * 0.55
+    scoring_reserve = min(10.0, max(4.0, budget * 0.04))
+    _alloc = _thread_alloc()
+    per_plate_cpu = 9.0
+    # Wall rate from the CPU share plates may take beside the loop
+    # (lama_intra caps their threads).
+    per_plate = per_plate_cpu / max(
+        0.6, min(_alloc['budget'] * 0.55, _alloc['lama_intra'] * 0.8))
+    slack = budget - reserve - scoring_reserve
+    if deadline is not None:
+        slack = min(slack, deadline - time.monotonic() - reserve
+                    - scoring_reserve)
+    if overlap:
+        plate_count = int(max(0.0, slack) * _alloc['budget'] * 0.65
+                          / per_plate_cpu)
+    else:
+        plate_count = int(max(0.0, slack) / per_plate)
+    plate_count = max(0, min(20, plate_count))
+    plate_window = min(90.0, plate_count * per_plate)
+    if predicted:
+        plate_window = min(plate_window, predicted)
+    if plate_count < 1 or plate_window < per_plate:
+        if log:
+            log(f'Không đủ slack cho plate LaMa (slack '
+                f'{max(0.0, slack):.0f} giây, cần '
+                f'{per_plate_cpu:.0f} CPU-giây/plate); che bằng '
+                f'Telea để hoàn thành trong ngân sách.')
+        return None
+    # Allocation first: no slack must not pay session creation or
+    # scoring seeks before falling back to Telea.
     session = _lama_session(log=log, allow_download=True)
     if session is None:
         return None
@@ -7313,42 +7466,6 @@ def _plan_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
         import cv2
         import numpy as np
     except Exception:
-        return None
-    # Plates replace Telea for covered frames (composite is ~free), so
-    # the plate window is most of the background budget, not slack after
-    # a Telea estimate.  The old slack formula gave plate_window=0 on
-    # Luis's video (LaMa 0 frames, Telea smudge everywhere) while the
-    # glyph-residual gate still reported 30/30.  But a fixed 62% share
-    # starved the frame loop whenever it needed more than the remaining
-    # 38%: on the real 320-370s segment (budget 60s) 3 plates ate 32s,
-    # the loop needed ~32s, total 63.8s went partial at 44s with the
-    # gate disabled for the tail -- `predicted` was passed in and never
-    # used.  Reserve the predicted frame-loop cost (plus margin) first;
-    # plates are the luxury, the loop is the cover.  No predicted
-    # estimate -> keep the old 62/38 split.
-    reserve = predicted * 1.35 if predicted else budget * 0.38
-    # Cap the plate window by quality need, not by filling the budget:
-    # filling 55% of a 330s budget spent 175s on 20 plates (8.75s each
-    # on the VM) for diminishing returns past the most complex chunks.
-    plate_window = max(0.0, min(120.0, budget * 0.40, budget - reserve))  # 75s cap left smudge chunks unplated with budget headroom
-    if deadline is not None:
-        plate_window = min(plate_window, max(
-            0.0, deadline - time.monotonic() - reserve))
-    if overlap and predicted and budget > predicted * 1.15:
-        # Overlapped plates run beside the frame loop, so the window
-        # is bounded by the loop's duration (plates finishing after
-        # the loop are useless) instead of budget-minus-reserve,
-        # which assumed sequential execution and cut a real 300s job
-        # to ~6 plates.  The budget>predicted guard keeps tight jobs
-        # sequential-windowed: when the loop alone nearly fills the
-        # budget, plate CPU contention would push the tail partial.
-        plate_window = max(plate_window, min(
-            120.0, budget * 0.75, predicted * 1.2))
-        if deadline is not None:
-            plate_window = min(plate_window, max(
-                0.0, deadline - time.monotonic() - predicted * 0.25))
-        plate_window = min(plate_window, max(0.0, budget - 10.0))
-    if plate_window < LAMA_SECONDS_PER_PLATE:
         return None
     chunks = []
     for box in boxes:
@@ -7360,7 +7477,10 @@ def _plan_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
                 start = end
     if not chunks:
         return None
-    sampled = _stride_sample_chunks(chunks, 72)
+    # Score only enough candidates to choose the planned plates:
+    # scoring 55 candidates cost 11.9s of seeks to pick 6 plates.
+    _score_limit = min(72, max(16, int(plate_window / per_plate) * 6))
+    sampled = _stride_sample_chunks(chunks, _score_limit)
     _probe = probe_media(Path(job_dir) / source_name)
     if (_probe.get('vindex') is not None
             and _probe.get('first_vindex') is not None
@@ -7386,7 +7506,7 @@ def _plan_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
     # plates then go to the most complex chunks among those scored.
     # Clean-machine scoring (~11s on the 383s video) is under the
     # cap and unchanged.
-    _score_cap = min(20.0, max(6.0, budget * 0.12))
+    _score_cap = scoring_reserve
     _bits = max(1, max(1, len(sampled) - 1).bit_length())
     _score_order = sorted(
         range(len(sampled)),
@@ -7424,11 +7544,6 @@ def _plan_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
     if not candidates:
         return None
     candidates.sort(key=lambda item: (-item[0], item[1]))
-    # Measured 5.75s/plate batched on the 4-CPU VM (20 plates, 115s,
-    # clean rerun); the old 7.0*0.65=4.55 estimate overshot the count
-    # and let the adaptive check truncate by wall time instead.
-    per_plate = (8.8 if (os.cpu_count() or 4) <= 4
-                 else LAMA_SECONDS_PER_PLATE) * 0.65  # batched rate
     _avail_gb = 16.0
     try:
         for _line in open('/proc/meminfo'):
@@ -7442,10 +7557,13 @@ def _plan_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
         except Exception:
             pass
     # Batch4 peaked ~1.8GB process total; only when headroom exists
-    # (Luis 8GB with ASR resident may fall back to batch2).
-    batch_size = 4 if _avail_gb >= 2.5 else 2
-    if batch_size == 2:
-        per_plate *= 1.15  # less batch amortisation at batch2
+    # (Luis 8GB with ASR resident may fall back to batch2).  Small CPU
+    # budgets stay at batch2: batch4's activation memory and thread
+    # burst contend with the frame loop for no wall gain there.
+    batch_size = 4 if (_avail_gb >= 2.5
+                       and _alloc['budget'] >= 8) else 2
+    if batch_size == 4:
+        per_plate *= 0.85  # batch amortisation at batch4
     count = max(1, min(len(candidates),
                        int(plate_window // max(0.1, per_plate))))
     # Build earliest-needed first; score order would leave the loop
@@ -7641,7 +7759,7 @@ def _start_lama_plates(job_dir, source_name, boxes, size, budget, log=None,
     # resized while the worker is inside cv2 calls.  Scoring above
     # already ran at the default thread count, as before.
     try:
-        plan['cv2'].setNumThreads(2)
+        plan['cv2'].setNumThreads(_thread_alloc()['cv2'])
     except Exception:
         pass
     store.thread = threading.Thread(
@@ -7677,11 +7795,10 @@ def inpaint_frame_boxes(frame, boxes, size, o, state=None, t=None):
     state = state if state is not None else {}
     if not state.get('_cv2_threads_set'):
         # Small-ROI Telea/components: OpenCV's default thread pool
-        # (4 on the VM) made the loop 37% slower than 2 threads and
-        # contends with the ffmpeg decode/encode pipes.  FFmpeg and
-        # ONNX keep their own threading.
+        # made the loop slower and contends with the ffmpeg pipes;
+        # 1 thread beat 2 on the 1.5-CPU VM (self CPU 30.7->22.3).
         try:
-            cv2.setNumThreads(2)
+            cv2.setNumThreads(_thread_alloc()['cv2'])
         except Exception:
             pass
         state['_cv2_threads_set'] = True
@@ -8266,7 +8383,10 @@ def _inpaint_predicted_seconds(dur, fps, size, boxes):
         span = sum(max(0.0, b - a) for a, b in _box_intervals(box))
         active_area += min(1.0, span / max(1.0, float(dur or 1))) * \
             float(box[4]) * size[0] * float(box[5]) * size[1] / 1e6
-    cpu_factor = max(0.35, min(1.5, 4.0 / max(1, os.cpu_count() or 4)))
+    # Calibrated at the 1.5-CPU quota: real90 loop wall 32.9s vs the
+    # raw model's 26.4s.  Floor 0.95 keeps many-core estimates honest
+    # (the loop is mostly single-thread Python; caps bound the rest).
+    cpu_factor = max(0.95, min(1.6, 1.9 / _cpu_budget()))
     frame_mp = size[0] * size[1] / 1e6
     # Recalibrated 2026-12-23 after the cluster-mask/segment-persistence
     # rework: the x2.4 coefficients predicted 388s for Luis's 383s
@@ -8296,7 +8416,7 @@ def _inpaint_cache_name(job_dir, source_name, boxes, o):
                # v41: stride-sampled candidates + overlapped plates
                # change which chunks are plated, so a v40 cached
                # clean must not be reused as if it had them.
-               'version': 'segment-plate-v40-replicate-reuse-mask-v41-stride-overlap-v42-streamselect-v43-vfr-cfr-v44-randn-grain'}
+               'version': 'segment-plate-v40-replicate-reuse-mask-v41-stride-overlap-v42-streamselect-v43-vfr-cfr-v44-randn-grain-v45-cpu-alloc'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True)
                             .encode('utf-8')).hexdigest()[:16]
     return f'source-inpaint-{digest}.mp4'
@@ -8415,14 +8535,21 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
         plates = {}
         plate_store = None
     encoder = choose_video_encoder(o)
-    # NOTE: capping x264 to -threads 2 while plates run was measured
-    # on the 60s slice: no wall gain and every encoded frame changed
-    # (mean abs diff ~2.0 vs -threads 0), so the encoder settings
-    # stay identical in both modes.
+    # -threads 0 let x264 spawn ~1.5x visible cores against a 1.5-CPU
+    # quota; capped threads measured equal wall/CPU on real90 (x1/x2)
+    # and keep the loop's CPU share.  Intermediate encode only: the
+    # final render re-encodes, so thread-count frame diffs do not ship.
+    _alloc = _thread_alloc()
+    if log:
+        log(f"Ngân sách CPU {_alloc['budget']:.1f}: OCR "
+            f"{_alloc['ocr_workers']}x{_alloc['ocr_intra']} luồng, LaMa "
+            f"{_alloc['lama_intra']}, cv2 {_alloc['cv2']}, x264 "
+            f"{_alloc['x264']}, decode {_alloc['decode']}.")
     codec = (['-c:v', 'h264_nvenc', '-preset', 'p1', '-rc', 'vbr', '-cq', '23',
               '-b:v', '0', '-pix_fmt', 'nv12'] if encoder == 'h264_nvenc'
              else ['-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency',
-                   '-crf', '23', '-threads', '0', '-pix_fmt', 'yuv420p'])
+                   '-crf', '23', '-threads', str(_alloc['x264']),
+                   '-pix_fmt', 'yuv420p'])
     w, h = _even_at_least(size[0]), _even_at_least(size[1])
     _src_probe = probe_media(job / source_name)
     # VFR source: resample by timestamps to CFR at avg fps so
@@ -8434,7 +8561,8 @@ def inpaint_ocr_source(job_dir, source_name, boxes, options=None,
         f'scale={w}:{h}:flags=bilinear,setsar=1'
         if size != (w, h) else 'setsar=1')
     decode = subprocess.Popen(
-        ['ffmpeg', '-v', 'error', '-i', source_name,
+        ['ffmpeg', '-v', 'error', '-threads', str(_alloc['decode']),
+         '-i', source_name,
          '-map', (f"0:{_src_probe['vindex']}"
                   if _src_probe.get('vindex') is not None else '0:v:0'),
          '-vf', _decode_vf,
@@ -8708,6 +8836,62 @@ def _inpaint_unit_check():
     """Glyph mask guards + budget model, without needing cv2 in CI."""
     assert _inpaint_budget_seconds(60) == 66.0
     assert _inpaint_budget_seconds(300) == 330.0
+    # CPU allocation: every stage capped by the real budget, never 0
+    # threads, hostile env values clamped/fall back instead of
+    # crashing or oversubscribing.
+    global _CPU_BUDGET_CACHE
+    _saved_budget, _saved_env = _CPU_BUDGET_CACHE, os.environ.get(
+        'VDT_CPU_BUDGET')
+    try:
+        for raw, lo, hi in [('1.5', 1.5, 1.5), ('0', 0.5, 64.0),
+                            ('-5', 0.5, 64.0), ('abc', 0.5, 64.0),
+                            ('1e9', 0.5, 64.0), ('', 0.5, 64.0)]:
+            os.environ['VDT_CPU_BUDGET'] = raw
+            _CPU_BUDGET_CACHE = None
+            assert lo <= _cpu_budget() <= hi, (raw, _cpu_budget())
+            alloc = _thread_alloc()
+            assert all(alloc[k] >= 1 for k in
+                       ('ocr_workers', 'ocr_intra', 'lama_intra', 'cv2',
+                        'x264', 'decode', 'export', 'asr')), alloc
+        os.environ['VDT_CPU_BUDGET'] = '1.5'
+        _CPU_BUDGET_CACHE = None
+        alloc = _thread_alloc()
+        assert alloc == {'budget': 1.5, 'ocr_workers': 1, 'ocr_intra': 1,
+                         'lama_intra': 1, 'cv2': 1, 'x264': 1,
+                         'decode': 1, 'export': 1, 'asr': 1}, alloc
+        assert _ocr_worker_count() == 1
+        os.environ['VDT_OCR_WORKERS'] = '4'  # forced oversubscribe
+        assert _ocr_worker_count() == 1
+        del os.environ['VDT_OCR_WORKERS']
+        assert video_codec_args('libx264', 'balanced')[
+            video_codec_args('libx264', 'balanced').index('-threads')
+            + 1] == '1'
+        # Predicted loop cost grows as budget shrinks (reserve honesty).
+        _b = [(0, 90, .2, .82, .6, .05, ((0, 90),))]
+        _pred_small = _inpaint_predicted_seconds(90, 25, (1024, 576), _b)
+        os.environ['VDT_CPU_BUDGET'] = '16'
+        _CPU_BUDGET_CACHE = None
+        # Env may not exceed the affinity mask (VM shows 4): simulate
+        # the 16-thread laptop mask to check the many-core table.
+        _saved_affinity = getattr(os, 'sched_getaffinity', None)
+        try:
+            os.sched_getaffinity = lambda pid: set(range(16))
+            _CPU_BUDGET_CACHE = None
+            assert _cpu_budget() == 16.0
+            assert _thread_alloc()['ocr_workers'] == 2
+            assert _thread_alloc()['lama_intra'] == 4
+            assert _inpaint_predicted_seconds(
+                90, 25, (1024, 576), _b) < _pred_small
+        finally:
+            if _saved_affinity is not None:
+                os.sched_getaffinity = _saved_affinity
+    finally:
+        if _saved_env is None:
+            os.environ.pop('VDT_CPU_BUDGET', None)
+        else:
+            os.environ['VDT_CPU_BUDGET'] = _saved_env
+        os.environ.pop('VDT_OCR_WORKERS', None)
+        _CPU_BUDGET_CACHE = _saved_budget
     boxes = [(0, 90, .2, .82, .6, .05, ((0, 90),))]
     pred = _inpaint_predicted_seconds(90, 30, (1920, 1080), boxes)
     assert 0 < pred < _inpaint_budget_seconds(90) * 3, pred
@@ -9154,7 +9338,8 @@ def _ocr_segments(job_dir, source_name, o, log=None, deadline=None):
             # frames -- 3.2x the pixels for the detector to throw
             # away, ~0.8s/frame OCR on a 24s synth.  Landscape dims
             # are unchanged (1024x576 -> 960x540).
-            run(['ffmpeg', '-y', '-v', 'error', '-i', source_name,
+            run(['ffmpeg', '-y', '-v', 'error', '-threads',
+                 str(_thread_alloc()['decode']), '-i', source_name,
                  '-map', _video_stream_map(Path(job_dir) / source_name),
                  '-vf', f'fps=1/{OCR_PROBE_INTERVAL:.3f},scale=960:960:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1',
                  '-q:v', '4', str(work / '%05d.jpg')], cwd=job_dir,
@@ -9237,11 +9422,15 @@ def _ocr_worker_count():
         forced = int(os.environ.get('VDT_OCR_WORKERS') or 0)
     except ValueError:
         forced = 0
+    budget = _cpu_budget()
     if forced:
-        return max(1, min(4, forced))
+        # An explicit override still may not oversubscribe a small
+        # quota: 4 engines on 1.5 CPUs starve ASR and each other.
+        cap = 4 if budget >= 8 else max(1, int(budget // 2))
+        return max(1, min(cap, forced))
     # Two detector engines on many-core laptops (i7-11800H: 16 threads);
     # one elsewhere so ASR/TTS keep CPU headroom on small machines.
-    return 2 if (os.cpu_count() or 1) >= 8 else 1
+    return _thread_alloc()['ocr_workers']
 
 
 def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=None,
@@ -9256,7 +9445,7 @@ def _detect_ocr_raw(frames, interval, dur, o, log=None, progress=None, deadline=
     from concurrent.futures import ThreadPoolExecutor
     total = max(1, len(frames))
     workers = min(_ocr_worker_count(), total)
-    engines = [_make_ocr_engine(4 if workers > 1 else 0)
+    engines = [_make_ocr_engine(_thread_alloc()['ocr_intra'])
                for _ in range(workers)]
     # Learn caption zone from the first frames sequentially (cheap: zone
     # passes only run when full-frame found nothing confident anyway).
@@ -9945,7 +10134,7 @@ def video_codec_args(encoder, speed='balanced'):
         quality,qp = {'fast':('speed','26'),'balanced':('balanced','23'),'quality':('quality','20')}[speed]
         return ['-c:v',encoder,'-usage','transcoding','-quality',quality,'-rc','cqp','-qp_i',qp,'-qp_p',qp,'-pix_fmt','nv12']
     preset,crf = {'fast':('ultrafast','23'),'balanced':('veryfast','20'),'quality':('medium','18')}[speed]
-    return ['-c:v','libx264','-preset',preset,'-crf',crf,'-threads','4','-x264opts','rc-lookahead=10:sync-lookahead=0','-pix_fmt','yuv420p']
+    return ['-c:v','libx264','-preset',preset,'-crf',crf,'-threads',str(_thread_alloc()['export']),'-x264opts','rc-lookahead=10:sync-lookahead=0','-pix_fmt','yuv420p']
 
 def _video_size(path):
     """Display-oriented coded size (swap for 90/270-degree rotation)."""
@@ -11700,8 +11889,8 @@ def _render_once(job_dir, source_name, wav_name, srt_name, out_name, options=Non
     if wav_name and not (Path(job_dir) / wav_name).is_file():
         raise QualityGateError('Lồng tiếng đã bật nhưng thiếu file giọng đọc; '
                                'không xuất video thiếu giọng.')
-    threads = 4  # filter graph is CPU-bound; 4 threads still modest RAM
-    cmd = ['ffmpeg', '-y', '-v', 'error', '-threads', '4', '-filter_complex_threads', str(threads), '-i', source_name]
+    threads = _thread_alloc()['export']  # filter+x264 share the budget
+    cmd = ['ffmpeg', '-y', '-v', 'error', '-threads', str(threads), '-filter_complex_threads', str(threads), '-i', source_name]
     _src_probe = probe_media(Path(job_dir) / source_name)
     _vindex = _src_probe.get('vindex')
     _aindex = _src_probe.get('aindex')

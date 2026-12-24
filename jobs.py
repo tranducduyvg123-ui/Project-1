@@ -212,11 +212,16 @@ def _detect_budget_seconds(ocr_budget, duration_seconds, source_size=None,
 
     The old fixed 0.72 split left only 28% for inpaint when detection
     ran long (67s of a 240s window at 300s), guaranteeing a cheap-tail
-    cover. Reserve the predicted inpaint cost (x1.35, same margin the
-    plate window uses) first and cap detection at what remains, so a
-    slow detect cannot silently eat cover quality. Normal detection
-    (~77s at 300s) is far below the cap, so the normal case is
-    unchanged. The floor keeps detection meaningful when the predicted
+    cover. Reserve the predicted inpaint cost first and cap
+    detection at what remains, so a slow detect cannot silently eat
+    cover quality. The margin is x1.1, not x1.35: predicted already
+    runs 8-17% over measured loop wall and the typical box was
+    recalibrated to real active area, so x1.35 double-counted and
+    starved detection itself -- a 300s slice hit the 106s detect cap
+    during zone rescan (13/469 frames unscanned, fail-closed) while
+    OCR+loop would have fit the 240s window. Plate slack absorbs
+    detect overrun first; the partial-tail gate still guards cover.
+    The floor keeps detection meaningful when the predicted
     inpaint alone exceeds the window (inpaint then runs partial to
     its deadline instead of detection being starved to nothing).
     """
@@ -234,13 +239,13 @@ def _detect_budget_seconds(ocr_budget, duration_seconds, source_size=None,
             # One typical full-duration subtitle line; real boxes are
             # unknown until detection finishes, which is exactly the
             # point of reserving before it starts.
-            typical = [(0.0, dur, 0.2, 0.82, 0.6, 0.05, ((0.0, dur),))]
+            typical = [(0.0, dur, 0.18, 0.80, 0.65, 0.11, ((0.0, dur),))]
             predicted = float(estimator(dur, fps or 30.0, size, typical) or 0)
         except Exception:
             predicted = 0.0
     if predicted <= 0:
         return min(budget, old_cap)
-    reserve = predicted * 1.35
+    reserve = predicted * 1.1
     floor = min(old_cap, max(30.0, budget * 0.40))
     return min(budget, old_cap, max(floor, budget - reserve))
 

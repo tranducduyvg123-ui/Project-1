@@ -16,6 +16,10 @@ alone never marks a build final or synced.
 - [x] Subtitle/voice sync simulation: cues follow real placed voice_end,
       drift 0.15-0.8s (was up to 2.6s).
 - [x] Export speed (VM CPU, libx264, 90s segment): fast 13.9s, balanced 30.4s.
+- [x] CPU-budget scheduling: thread caps from real quota (cgroup/
+      affinity/env), plates only from true slack; full 383.5s OCR+
+      inpaint background 283.2/345.2s and real90 73.9/90s on the
+      1.5-CPU VM (was partial tail fail-closed).
 - [x] Batch: one settings snapshot + locked voice per language/gender/style;
       deterministic prosody; energetic preset keeps clause rhythm even on
       gTTS redo.
@@ -40,12 +44,12 @@ alone never marks a build final or synced.
       0.35-2.2x ring AND mask-edge seam <=3.0, plus residual pass;
       logged as natural X/Y every run. clean full rerun natural 255/263, v41 rerun 249/257,
       residual gate 231/259, independent RapidOCR v41 clean 0/103 >=2 CJK (baseline 4/103);
-      post-2ced targeted-rescan full run (contended, partial tail)
-      natural 265/283, residual 251/285, independent clean 2/103
-      >=2 CJK both in-scene/false, no readable subtitle; clean
-      contention-free rerun post-3141f59 still could not complete
-      cover in VM budget (deadline 241/383.5s, tail 9/98 ->
-      fail-closed clean=None) -- laptop render + Luis scoring decide.
+      post-4794ee5 CPU-budget scheduling round: full cover now
+      completes inside VM budget (bg 283.2/345.2s, no partial tail;
+      real90 bg 73.9/90s) but natural 266/284=93.7% < 95 and
+      residual 251/284, independent clean 2/103 >=2 CJK both
+      in-scene/texture, no readable subtitle; plates 0/4/8 all
+      ~93.7 natural -- laptop render + Luis scoring decide.
 - [ ] Batch of several videos with one setting, no per-video tuning,
       consistent voice/subtitles across the batch.
 - [ ] Luis confirms the installed build himself. Only then: final.
