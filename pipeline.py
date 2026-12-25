@@ -1342,7 +1342,7 @@ def transcribe(path, progress=None, log=None):
 
 
 # ---------- 3. Dịch ----------
-def _gemini_generate(system, payload, max_tokens=4096, timeout=45):
+def _gemini_generate(system, payload, max_tokens=4096, timeout=45, temperature=0.1):
     """Gọi Gemini REST generateContent; khóa gửi qua header, không ghi log."""
     import urllib.error, urllib.parse, urllib.request
     key = os.environ.get('GEMINI_API_KEY', '')
@@ -1355,7 +1355,7 @@ def _gemini_generate(system, payload, max_tokens=4096, timeout=45):
            + urllib.parse.quote(model, safe='') + ':generateContent')
     body = json.dumps({'systemInstruction': {'parts': [{'text': system}]},
                        'contents': [{'role': 'user', 'parts': [{'text': payload}]}],
-                       'generationConfig': {'maxOutputTokens': max_tokens, 'temperature': 0.1,
+                       'generationConfig': {'maxOutputTokens': max_tokens, 'temperature': temperature,
                                             'responseMimeType': 'application/json'}}).encode('utf-8')
     req = urllib.request.Request(url, data=body, method='POST',
                                  headers={'Content-Type': 'application/json', 'x-goog-api-key': key})
@@ -1423,7 +1423,7 @@ def _provider_http_error(label, code, model=''):
     return f'{label} trả lỗi HTTP {code}. Thử lại sau.'
 
 
-def _compat_generate(provider, system, payload, max_tokens=4096, timeout=45):
+def _compat_generate(provider, system, payload, max_tokens=4096, timeout=45, temperature=0.1):
     import urllib.error, urllib.request
     base, key_env, model_env, default_model, label = _COMPAT[provider]
     if provider == 'custom':
@@ -1437,7 +1437,7 @@ def _compat_generate(provider, system, payload, max_tokens=4096, timeout=45):
     model = _RETIRED_MODELS.get(provider, {}).get(model, model)
     if not model or len(model) > 120 or any(ch.isspace() for ch in model):
         raise RuntimeError(f'Tên mô hình {label} chưa đúng.')
-    request_body = {'model': model, 'temperature': 0.1, 'max_tokens': max_tokens,
+    request_body = {'model': model, 'temperature': temperature, 'max_tokens': max_tokens,
                     'messages': [{'role': 'system', 'content': system},
                                  {'role': 'user', 'content': payload}]}
     if provider == 'deepseek':
@@ -1461,19 +1461,23 @@ def _compat_generate(provider, system, payload, max_tokens=4096, timeout=45):
         raise RuntimeError(f'{label} không trả về nội dung dịch. Thử lại hoặc đổi mô hình.')
 
 
-def _provider_generate_once(system, payload, max_tokens=4096, timeout=45):
-    provider = os.environ.get('TRANSLATE_PROVIDER', 'anthropic')
+def _provider_generate_once(system, payload, max_tokens=4096, timeout=45,
+                            temperature=0.1, provider=None):
+    # provider override lets the final per-line repair try a saved
+    # fallback provider without mutating the shared env while other
+    # batches are still running in parallel.
+    provider = provider or os.environ.get('TRANSLATE_PROVIDER', 'anthropic')
     if provider == 'gemini':
-        return _gemini_generate(system, payload, max_tokens, timeout)
+        return _gemini_generate(system, payload, max_tokens, timeout, temperature)
     if provider in _COMPAT:
-        return _compat_generate(provider, system, payload, max_tokens, timeout)
+        return _compat_generate(provider, system, payload, max_tokens, timeout, temperature)
     import anthropic
     if not os.environ.get('ANTHROPIC_API_KEY'):
         raise RuntimeError('Chưa nhập khóa API Anthropic. Mở Cài đặt để nhập khóa.')
     model = os.environ.get('CLAUDE_MODEL', 'claude-sonnet-5-5')
     try:
         msg = anthropic.Anthropic(timeout=max(0.5,min(120,timeout))).messages.create(
-            model=model, temperature=0.1, max_tokens=max_tokens,
+            model=model, temperature=temperature, max_tokens=max_tokens,
             system=system, messages=[{'role': 'user', 'content': payload}])
     except Exception as e:
         code = getattr(e, 'status_code', None) or getattr(getattr(e, 'response', None), 'status_code', None)
@@ -1623,7 +1627,8 @@ def _reset_provider_circuit():
     _provider_circuit.reset()
 
 
-def provider_generate(system, payload, max_tokens=4096, timeout=45):
+def provider_generate(system, payload, max_tokens=4096, timeout=45,
+                      temperature=0.1, provider=None):
     """Retry only transient provider failures; never retry auth/balance/model.
 
     DeepSeek under load returns empty content / HTTP 503 for tens of
@@ -1648,8 +1653,14 @@ def provider_generate(system, payload, max_tokens=4096, timeout=45):
                 f'{float(timeout):.0f} giây (HTTP 503).')
         _circuit_key = _provider_circuit.acquire(deadline)
         try:
+            _extra = {}
+            if temperature != 0.1:
+                _extra['temperature'] = temperature
+            if provider is not None:
+                _extra['provider'] = provider
             out = _provider_generate_once(system, payload, max_tokens,
-                                          max(0.1, deadline - time.monotonic()))
+                                          max(0.1, deadline - time.monotonic()),
+                                          **_extra)
             if not str(out or '').strip():
                 raise RuntimeError('Nhà cung cấp trả nội dung rỗng (HTTP 503).')
         except RuntimeError as exc:
@@ -1817,6 +1828,10 @@ _WORD_NUMBERS_BY_LANG = {
     'saptezeci': 70, 'optzeci': 80, 'nouăzeci': 90, 'nouazeci': 90,
     'sută': 100, 'suta': 100, 'sute': 100, 'întâi': 1, 'intai': 1, 'mie': 1000, 'mii': 1000,
     'milion': 1000000, 'milioane': 1000000,
+    'primul': 1, 'prima': 1, 'întâiul': 1, 'doilea': 2, 'treilea': 3,
+    'treia': 3, 'patrulea': 4, 'patra': 4, 'cincilea': 5, 'cincea': 5,
+    'șaselea': 6, 'șasea': 6, 'șaptelea': 7, 'șaptea': 7, 'optulea': 8,
+    'opta': 8, 'nouălea': 9, 'zecelea': 10, 'zecea': 10,
  },
  'vi': {
     'không': 0, 'một': 1, 'mốt': 1, 'hai': 2, 'ba': 3, 'bốn': 4,
@@ -1832,6 +1847,8 @@ _WORD_NUMBERS_BY_LANG = {
     'twenty': 20, 'thirty': 30, 'forty': 40, 'fifty': 50, 'sixty': 60,
     'seventy': 70, 'eighty': 80, 'ninety': 90, 'hundred': 100,
     'thousand': 1000, 'million': 1000000, 'billion': 1000000000,
+    'first': 1, 'second': 2, 'third': 3, 'fourth': 4, 'fifth': 5,
+    'sixth': 6, 'seventh': 7, 'eighth': 8, 'ninth': 9, 'tenth': 10,
  },
 }
 _WORD_NUMBERS_BY_LANG.update({
@@ -2007,6 +2024,31 @@ def _number_values(text, lang=None):
     if _months:
         src = re.sub(r'(?i)\b(' + '|'.join(map(re.escape, _months)) + r')\b',
                      lambda m: str(_months[m.group(1).casefold()]), src)
+    # Percent phrases: the hundred in la sută / phần trăm / per cent is
+    # the percent marker, not a second number fact (cincizeci la sută
+    # = 50, not 50+100; một trăm phần trăm = 100, not 100+100).
+    if lang in (None, 'ro'):
+        src = re.sub(r'(?i)\bla\s+(sută|suta)\b', ' la sută', src)
+        src = src.replace(' la sută', ' %')
+    if lang in (None, 'vi'):
+        src = re.sub(r'(?i)\bphần\s+trăm\b', '%', src)
+    if lang in (None, 'en'):
+        src = re.sub(r'(?i)\bper\s+cent\b', '%', src)
+    # "o oră și jumătate" / "một giờ rưỡi" = 1.5: the article/one plus
+    # a unit noun plus half is one quantity, not a bare 0.5.
+    if lang in (None, 'ro'):
+        src = re.sub(r'(?i)\b(?:o|un)\s+([^\W\d_]+)\s+și\s+jumătate\b',
+                     r'1,5 \1', src)
+    if lang in (None, 'vi'):
+        src = re.sub(r'(?i)\bmột\s+([^\W\d_]+)\s+rưỡi\b', r'1,5 \1', src)
+    if lang in (None, 'en'):
+        src = re.sub(r'(?i)\bone\s+([^\W\d_]+)\s+and\s+a\s+half\b',
+                     r'1.5 \1', src)
+    # Space/apostrophe thousand separators (10 000, 1 500, 10'000) are
+    # one number in ro/vi/en locale formatting, not 10 and 0.
+    src = re.sub(r"(?<!\d)(\d{1,3}(?:[ \u00a0\u202f']\d{3})+)([.,]\d+)?(?!\d)",
+                 lambda m: re.sub(r"[ \u00a0\u202f']", '', m.group(1))
+                 + (m.group(2) or ''), src)
     if lang in (None, 'vi'):
         src = re.sub(r'(?i)\bmột\s+nửa\b', '0,5', src)
     if lang in (None, 'ro'):
@@ -2057,6 +2099,15 @@ def _number_values(text, lang=None):
         if after == '半' or src[m.end() + 1:m.end() + 2] == '半':
             value += 0.5  # 六岁半 / 三个半小时: 半 belongs to the value
         values.append(round(_sign(m.start()) * value, 4))
+    # 一个半小时 = 1.5h: numeral + 个 + 半 is one quantity; the generic
+    # scan skips 一 before 个 and the standalone-半 rule excludes 个.
+    for m in re.finditer(r'(一)[个個]半', src):
+        if any(a <= m.start() < b for a, b in consumed):
+            continue
+        _v = _cn_number_value(m.group(1))
+        if _v is not None:
+            values.append(round(_sign(m.start()) * (_v + 0.5), 4))
+            consumed.append(m.span())
     # Standalone 半 before a time unit is a fact (半小时 = 0.5h); 半夜 is not.
     for _m in re.finditer(r'(?<![零〇一二两兩三四五六七八九十百千万萬亿億0-9个個])半(?=小时|小時|天|年|个月|個月)', src):
         values.append(_sign(_m.start()) * 0.5)
@@ -2134,7 +2185,7 @@ def _number_values(text, lang=None):
             _collapsed.extend(flat[_i:_j])
         _i = _j
     flat = _collapsed
-    _connectors = {'ro': {'și', 'si'}, 'vi': {'và', 'lẻ', 'linh'},
+    _connectors = {'ro': {'și', 'si', 'de'}, 'vi': {'và', 'lẻ', 'linh'},
                    'en': {'and'}, 'es': {'y'}, 'pt': {'e'}, 'de': {'und'},
                    'fr': {'et'}, 'id': {'dan'}}
     _connectors = (set().union(*_connectors.values()) if lang is None
@@ -2152,15 +2203,19 @@ def _number_values(text, lang=None):
             values.append(round(-_v if pending_negative else _v, 4))
         total = current = 0.0; in_number = False; last_digit = None
         pending_negative = False
-    for tok in flat:
+    for _pos, tok in enumerate(flat):
         if tok == 'zznegsignzz':
             flush(); pending_negative = True; continue
         if tok in _half_words or (tok == 'rưỡi' and lang in (None, 'vi')):
             if pending_negative and not in_number:
                 half_negative = True
             half = True; flush(); continue
-        if tok in _connectors and in_number:
-            continue  # một nghìn không trăm lẻ năm = 1005, one number
+        if tok in _connectors and in_number and _pos + 1 < len(flat) \
+                and flat[_pos + 1] in _words:
+            # một nghìn không trăm lẻ năm = 1005; două sute de mii =
+            # 200000.  The lookahead keeps a plain preposition ("trei
+            # de oameni" is not a compound) from gluing two facts.
+            continue
         if tok not in _words:
             flush(); continue
         value = _words[tok]
@@ -2440,7 +2495,23 @@ def _wrong_language(text, target_code):
                  if not re.match(r'[A-Za-zÀ-ɏḀ-ỿ]', ch)]
     if len(non_latin) >= 2 and len(non_latin) > 0.2 * len(letters):
         return True
-    scores, words = _language_scores(text)
+    # Proper names and quoted titles carry foreign diacritics/stopwords
+    # without making the line foreign: "Đức Anh a venit." is Romanian
+    # with a Vietnamese name, not a Vietnamese line.  Drop quoted spans
+    # and capitalised non-initial tokens before scoring; a genuinely
+    # wrong-language line keeps its lowercase stopwords and still flags.
+    _scored = re.sub(r'["“”«»][^"“”«»]*["“”«»]', ' ', text)
+    _tokens = list(re.finditer(r"[^\W\d_]+(?:'[^\W\d_]+)?", _scored,
+                               flags=re.UNICODE))
+    _kept = []
+    for _idx, _m in enumerate(_tokens):
+        _tok = _m.group(0)
+        _before = _scored[:_m.start()].rstrip()
+        _initial = _idx == 0 or _before[-1:] in '.!?…:;'
+        if not _initial and (_tok[:1].isupper() or _tok.isupper()):
+            continue
+        _kept.append(_tok)
+    scores, words = _language_scores(' '.join(_kept))
     if len(words) < 3 or target_code not in scores:
         return False
     target = scores.get(target_code, 0.0)
@@ -2563,7 +2634,7 @@ def _translation_issues(source, translated, target_code='ro'):
                 or (not have and sum(missing.values()) == 1 and list(missing) == [1.0])):
             hard.append('number_changed')
     if re.search(r'百分|%|％', src) and not re.search(
-            r'(?i)%|\b(procent|percent|phần trăm)\b', text):
+            r'(?i)%|\b(procent|percent|phần trăm|la sută|la suta)\b', text):
         hard.append('percent_dropped')
     _missing_terms = [t for t in _must_keep_terms(src)
                       if t.casefold() not in text.casefold()]
@@ -2918,8 +2989,9 @@ def _translate_impl(segs, target_code, log, progress=None, partial_cache=None):
         best = {}
         best_score = {}
         stats={'calls':0,'empty_raw':0,'guard_rejected':0}
+        _deadline=[batch_deadline]  # per-batch; final repair may extend
         def call_timeout():
-            return max(3.0,min(45.0,batch_deadline-(time.monotonic()-started)))
+            return max(3.0,min(45.0,_deadline[0]-(time.monotonic()-started)))
 
         def line_constraints(i):
             hard, soft = ([], [])
@@ -3058,7 +3130,7 @@ def _translate_impl(segs, target_code, log, progress=None, partial_cache=None):
             return [i for i in range(len(batch)) if issues_for(i)[0]]
 
         def within_deadline():
-            return time.monotonic() - started < batch_deadline
+            return time.monotonic() - started < _deadline[0]
 
         for i,seg in enumerate(batch):
             cached=_partial_get(seg['text'])
@@ -3164,6 +3236,101 @@ def _translate_impl(segs, target_code, log, progress=None, partial_cache=None):
                             & _TRANSLATION_GATE_ISSUES):
                         best[i]=cand; best_score[i]=min(best_score.get(i,4.0),4.0)
                     elif exc: last_err=exc
+
+        # Final targeted repair: one stubborn line must not fail a
+        # 169-line job after 47s (Luis build #90, 1/169 left).  Each
+        # remaining hard line gets explicit per-issue instructions
+        # (not just a fix label), temperature variants, and finally a
+        # saved fallback provider if one exists.  The gate is NOT
+        # lowered: a candidate still has to pass every guard to merge,
+        # and a line that stays wrong still fails closed below.
+        _unresolved = [] if provider_down else [i for i in range(len(batch))
+                      if issues_for(i)[0]]
+        # Only for a stubborn line or two in an otherwise clean batch:
+        # a garbage provider failing most lines must stay bounded.
+        _still = _unresolved if 0 < len(_unresolved) <= 2 else []
+        if _still:
+            _deadline[0] = max(_deadline[0],
+                               (time.monotonic() - started) + 60)
+            _issue_hint = {
+                'number_changed': 'số trong bản dịch không khớp số bắt buộc',
+                'wrong_language': 'bản dịch không phải ngôn ngữ đích',
+                'negation_changed': 'phủ định bị mất hoặc bị thêm',
+                'name_or_brand_changed': 'tên riêng/thương hiệu bị đổi hoặc mất',
+                'question_changed': 'câu hỏi bị mất dấu hỏi',
+                'percent_dropped': 'phần trăm bị mất',
+                'source_text_left': 'còn chữ gốc trong bản dịch',
+                'duplicate_of_other_line': 'bản dịch trùng với câu khác',
+                'possible_dropped_content': 'bản dịch thiếu nội dung câu gốc',
+                'empty': 'bản dịch trống',
+                'provider_artifact': 'bản dịch chứa chữ thừa của nhà cung cấp',
+                'repetition': 'bản dịch lặp từ bất thường',
+            }
+            _current = os.environ.get('TRANSLATE_PROVIDER', 'anthropic')
+            _fallbacks = [name for name in
+                          ('gemini', 'openai', 'openrouter', 'anthropic',
+                           'custom', 'deepseek')
+                          if name != _current
+                          and os.environ.get(_PROVIDER_KEY_ENVS[name], '').strip()
+                          and (name != 'custom' or (
+                              os.environ.get('CUSTOM_BASE_URL', '').strip()
+                              and os.environ.get('CUSTOM_MODEL', '').strip()))]
+            _variants = [(0.3, None), (0.6, None)] + \
+                        [(0.1, _fallbacks[0])] if _fallbacks else \
+                        [(0.3, None), (0.6, None), (0.0, None)]
+            for _temp, _prov in _variants:
+                _todo = [i for i in _still if issues_for(i)[0]]
+                if not _todo or not within_deadline():
+                    break
+                for i in _todo:
+                    if not within_deadline():
+                        break
+                    _hard, _soft = issues_for(i)
+                    _cons = line_constraints(i)
+                    _ctx = [segs[k]['text'] for k in
+                            range(max(0, first + i - 2),
+                                  min(len(segs), first + i + 3))
+                            if k != first + i]
+                    _prompt = (
+                        f"Dịch câu sau sang {LANG_NAMES[target_code]}. "
+                        f"Bản dịch trước bị loại vì: "
+                        + '; '.join(_issue_hint.get(x, x)
+                                    for x in _hard + _soft)
+                        + f". Số bắt buộc giữ đúng: {_cons['numbers']}. "
+                        f"Tên/thương hiệu giữ nguyên: {_cons['must_keep']}. "
+                        f"Ngữ cảnh (chỉ để hiểu, không dịch, không lấy "
+                        f"số/tên từ ngữ cảnh): {' | '.join(_ctx)}. "
+                        f"Bản dịch trước (không chép lại): "
+                        f"{best.get(i, '')!r}. "
+                        "Chỉ trả bản dịch của câu này, đúng ngôn ngữ đích, "
+                        "không giải thích:\n" + batch[i]['text'])
+                    try:
+                        stats['calls'] += 1
+                        _raw = provider_generate(
+                            'Bạn là biên dịch phụ đề. Chỉ trả bản dịch.',
+                            _prompt, max_tokens=300,
+                            timeout=call_timeout(), temperature=_temp,
+                            provider=_prov)
+                    except CancelledError:
+                        raise
+                    except Exception as exc:
+                        last_err = exc
+                        continue
+                    if not str(_raw or '').strip():
+                        stats['empty_raw'] += 1
+                        continue
+                    _cand = _clean_translation_text(
+                        str(_raw).strip().splitlines()[0])
+                    if _cand:
+                        merge({i: _cand})
+            for i in _still:
+                _hard, _soft = issues_for(i)
+                if _hard and log:
+                    # Index + issue labels only: enough to diagnose the
+                    # stubborn line without logging source dialogue.
+                    log(f'Dịch lô {batch_index + 1} câu #{first + i + 1} '
+                        f'vẫn còn lỗi {_hard} sau repair cuối; giữ '
+                        'checkpoint, không xuất câu sai.')
 
         fallback = 0
         translated = []

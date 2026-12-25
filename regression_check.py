@@ -1647,6 +1647,68 @@ def check_translation_fidelity_regressions():
         assert not P._translation_issues(seg(src), good)[0], (src, good)
     assert 'negation_changed' in P._translation_issues(
         seg('他来了，不过我没来。'), 'El a venit, dar eu am venit.')[0]
+    # Build #90 (1/169 left): locale number formats, percent phrases,
+    # ordinals, half quantities and proper names must not false-flag;
+    # genuinely wrong number/language still rejects.
+    for src, good in (('他有10000块', 'Are 10 000 de yuani.'),
+                      ('1500', '1 500'),
+                      ('百分之五十', 'Cincizeci la sută.'),
+                      ('百分之百', 'O sută la sută.'),
+                      ('百分之五十的人', 'Cincizeci la sută dintre oameni.'),
+                      ('他第二名', 'A ieșit al doilea.'),
+                      ('他第三名', 'A ieșit al treilea.'),
+                      ('他等了一个半小时', 'A așteptat o oră și jumătate.'),
+                      ('他等了三个半小时', 'A așteptat trei ore și jumătate.'),
+                      ('Anh chờ một giờ rưỡi', 'A așteptat o oră și jumătate.'),
+                      ('他有二十万', 'Are două sute de mii.'),
+                      ('Đức Anh đến', 'Đức Anh a venit.'),
+                      ('Nguyễn Văn Đức đến nhà',
+                       'Nguyễn Văn Đức a venit acasă.')):
+        assert not P._translation_issues(seg(src), good)[0], (src, good)
+    for src, bad in (('他回家了', 'Anh ấy đã về nhà rồi.'),
+                     ('他回家了', 'He went home now.'),
+                     ('百分之五十', 'Șaizeci la sută.'),
+                     ('他第二名', 'A ieșit al treilea.'),
+                     ('他有10000块', 'Are 10 500 de yuani.')):
+        _hard = P._translation_issues(seg(src), bad)[0]
+        assert 'number_changed' in _hard or 'wrong_language' in _hard, \
+            (src, bad, _hard)
+    # Final targeted repair: a stubborn line gets per-issue prompts at
+    # temperature variants, then a saved fallback provider; the gate
+    # itself is unchanged (bad candidates never merge).
+    import os as _os
+    _saved_env = {k: _os.environ.get(k) for k in
+                  ('TRANSLATE_PROVIDER', 'GEMINI_API_KEY')}
+    _os.environ['TRANSLATE_PROVIDER'] = 'deepseek'
+    _os.environ['GEMINI_API_KEY'] = 'test-key-not-real'
+    _final_calls = []
+    def _stubborn(system, payload, max_tokens=4096, **kw):
+        _final_calls.append((payload, kw))
+        if kw.get('provider') == 'gemini':
+            assert 'số trong bản dịch không khớp' in payload, payload
+            return 'Are șase ani.'
+        if 'Bản dịch trước bị loại vì' in payload:
+            assert 'số bắt buộc giữ đúng: [6.0]' in payload, payload
+            return 'Are opt ani.'
+        return '[{"i":0,"t":"Are 8 ani."}]'
+    _orig_gen = P.provider_generate
+    P.provider_generate = _stubborn
+    try:
+        out = P.translate([{'start': 0, 'end': 2, 'text': '她六岁'}],
+                          'ro', lambda _m: None)
+    finally:
+        P.provider_generate = _orig_gen
+        for k, v in _saved_env.items():
+            if v is None:
+                _os.environ.pop(k, None)
+            else:
+                _os.environ[k] = v
+    assert out[0]['text'] == 'Are șase ani.', out
+    _temps = [kw.get('temperature') for _pl, kw in _final_calls
+              if 'Bản dịch trước bị loại vì' in _pl]
+    assert _temps[:2] == [0.3, 0.6], _final_calls
+    assert any(kw.get('provider') == 'gemini'
+               for _pl, kw in _final_calls), _final_calls
     # Glossary: one spelling per name across the whole video/batches.
     glossary = P._translation_glossary([
         {'text': 'Qiu Shui vine. Xiaohong pleacă.'},
