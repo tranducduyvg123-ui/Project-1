@@ -186,7 +186,7 @@ def check_provider_generate_and_test_key_contract():
             else:
                 expected_base = {
                     'openai': 'https://api.openai.com/v1',
-                    'deepseek': 'https://api.deepseek.com/v1',
+                    'deepseek': 'https://api.deepseek.com',
                     'openrouter': 'https://openrouter.ai/api/v1',
                     'custom': 'https://custom.example.test/v1',
                 }[provider]
@@ -195,6 +195,8 @@ def check_provider_generate_and_test_key_contract():
                 assert call['body']['model'] == DEFAULT_MODELS[provider], call
                 assert call['body']['max_tokens'] == 8
                 assert call['body']['messages'][-1] == {'role': 'user', 'content': 'ok'}
+                if provider == 'deepseek':
+                    assert call['body']['thinking'] == {'type': 'disabled'}, call
     finally:
         urllib.request.urlopen = old_urlopen
 
@@ -308,7 +310,7 @@ def check_provider_errors_are_vietnamese_and_secret_free():
     logs = []
     try:
         def flaky_batch(system, payload, max_tokens=4096, timeout=45):
-            if chr(0x5000) in payload and '"lines"' in payload and payload.index(chr(0x5000)) < payload.index('context_after'):
+            if chr(0x5000) in payload and '"probe"' not in payload and '"context_after"' in payload and payload.index(chr(0x5000)) < payload.index('context_after'):
                 raise RuntimeError('Nhà cung cấp trả nội dung rỗng (HTTP 503).')
             import json as _json
             try:
@@ -366,6 +368,49 @@ def check_provider_errors_are_vietnamese_and_secret_free():
             else:
                 raise AssertionError('provider-wide outage must stop')
         assert any('thử lại sau' in m for m in logs), logs
+        # Build #89: DeepSeek 503 from sentence zero.  A one-line
+        # probe must fail over to another saved-key provider before
+        # batches start, and with no fallback it must stop after the
+        # bounded probe instead of launching every batch.
+        probe_calls = []
+        def probe_fallback(system, payload, max_tokens=4096, timeout=45):
+            provider = os.environ.get('TRANSLATE_PROVIDER')
+            probe_calls.append(provider)
+            if provider == 'deepseek':
+                raise RuntimeError('Nhà cung cấp trả nội dung rỗng (HTTP 503).')
+            try:
+                lines = json.loads(payload)['lines']
+            except Exception:
+                return 'Ne întoarcem acasă acum.'
+            words = ('deal vale lac izvor stâncă peșteră insulă țărm plajă port '
+                     'soare lună stea râu munte mare pădure câmp sat oraș '
+                     'casă drum pod floare copac').split()
+            return json.dumps([{'i': ln['i'],
+                                't': 'Ne întoarcem acasă lângă ' + words[(ord(ln['t'][-1]) - 0x5000) % len(words)] + '.'}
+                               for ln in lines], ensure_ascii=False)
+        P.provider_generate = probe_fallback
+        with _Env(TRANSLATE_PROVIDER='deepseek', DEEPSEEK_API_KEY=FAKE_KEY,
+                  GEMINI_API_KEY=FAKE_KEY, OPENAI_API_KEY='',
+                  ANTHROPIC_API_KEY='', OPENROUTER_API_KEY='',
+                  CUSTOM_API_KEY='', VDT_TRANSLATE_RETRY_DELAY='0'):
+            out_fb = P.translate(segs[:24], 'ro', logs.append)
+            assert all(x['text'].strip() for x in out_fb), out_fb
+            assert probe_calls[:2] == ['deepseek', 'gemini'], probe_calls
+            assert os.environ['TRANSLATE_PROVIDER'] == 'deepseek'
+        probe_calls.clear()
+        P.provider_generate = lambda *a, **k: (
+            probe_calls.append(os.environ.get('TRANSLATE_PROVIDER')),
+            (_ for _ in ()).throw(RuntimeError(
+                'Nhà cung cấp trả nội dung rỗng (HTTP 503).')))[1]
+        with _Env(TRANSLATE_PROVIDER='deepseek', DEEPSEEK_API_KEY=FAKE_KEY,
+                  GEMINI_API_KEY='', OPENAI_API_KEY='', ANTHROPIC_API_KEY='',
+                  OPENROUTER_API_KEY='', CUSTOM_API_KEY='', VDT_TRANSLATE_RETRY_DELAY='0'):
+            try:
+                P.translate(segs[:24], 'ro', logs.append)
+                raise AssertionError('probe outage must fail early')
+            except RuntimeError as exc:
+                assert 'dừng sớm' in str(exc) and 'checkpoint' in str(exc), exc
+        assert probe_calls == ['deepseek'] * 4, probe_calls
         # Build #88 screenshot: 6 batches x provider retry 4 x batch
         # retry 4 hammered an overloaded DeepSeek with synchronised
         # waits.  Mass-503 then recovery must trip the shared circuit
@@ -1252,7 +1297,7 @@ def check_final_acceptance_regressions():
             pass
     finally:
         P.provider_generate = orig
-    assert calls['n'] <= 8, calls
+    assert calls['n'] <= 9, calls  # 1 probe + bounded batch/repair
     # CJK source + dead provider: fail, never burn Chinese into sub/voice.
     P.provider_generate = lambda *a, **k: ''
     try:

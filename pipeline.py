@@ -1385,7 +1385,7 @@ def _gemini_generate(system, payload, max_tokens=4096, timeout=45):
 # OpenAI-compatible: OpenAI / DeepSeek / OpenRouter / Custom (base URL + model + key)
 _COMPAT = {
     'openai': ('https://api.openai.com/v1', 'OPENAI_API_KEY', 'OPENAI_MODEL', 'gpt-4o-mini', 'OpenAI'),
-    'deepseek': ('https://api.deepseek.com/v1', 'DEEPSEEK_API_KEY', 'DEEPSEEK_MODEL', 'deepseek-flash', 'DeepSeek'),
+    'deepseek': ('https://api.deepseek.com', 'DEEPSEEK_API_KEY', 'DEEPSEEK_MODEL', 'deepseek-flash', 'DeepSeek'),
     'openrouter': ('https://openrouter.ai/api/v1', 'OPENROUTER_API_KEY', 'OPENROUTER_MODEL', 'openai/gpt-4o-mini', 'OpenRouter'),
     'custom': ('', 'CUSTOM_API_KEY', 'CUSTOM_MODEL', '', 'Custom'),
 }
@@ -1437,9 +1437,15 @@ def _compat_generate(provider, system, payload, max_tokens=4096, timeout=45):
     model = _RETIRED_MODELS.get(provider, {}).get(model, model)
     if not model or len(model) > 120 or any(ch.isspace() for ch in model):
         raise RuntimeError(f'Tên mô hình {label} chưa đúng.')
-    body = json.dumps({'model': model, 'temperature': 0.1, 'max_tokens': max_tokens,
-                       'messages': [{'role': 'system', 'content': system},
-                                    {'role': 'user', 'content': payload}]}).encode('utf-8')
+    request_body = {'model': model, 'temperature': 0.1, 'max_tokens': max_tokens,
+                    'messages': [{'role': 'system', 'content': system},
+                                 {'role': 'user', 'content': payload}]}
+    if provider == 'deepseek':
+        # deepseek-flash enables thinking by default; subtitle batches
+        # need direct JSON, not a long reasoning trace consuming the
+        # small max_tokens budget and queue capacity.
+        request_body['thinking'] = {'type': 'disabled'}
+    body = json.dumps(request_body).encode('utf-8')
     req = urllib.request.Request(base + '/chat/completions', data=body, method='POST',
         headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key})
     try:
@@ -1584,7 +1590,7 @@ class _ProviderCircuit:
                     scale = _env_float(
                         'VDT_PROVIDER_CIRCUIT_DELAY', 1.0, 0.0, 4.0)
                     cooldown = min(
-                        8.0, 1.0 * (2 ** min(self._failures - 2, 3)))
+                        20.0, 2.0 * (2 ** min(self._failures - 2, 4)))
                     cooldown *= scale * random.uniform(0.8, 1.2)
                     self._cooldown_until = max(
                         self._cooldown_until, time.monotonic() + cooldown)
@@ -2670,7 +2676,138 @@ def _translation_issue_score(source, translated, target_code='ro'):
     return score
 
 
+_PROVIDER_KEY_ENVS = {
+    'anthropic': 'ANTHROPIC_API_KEY', 'gemini': 'GEMINI_API_KEY',
+    'openai': 'OPENAI_API_KEY', 'deepseek': 'DEEPSEEK_API_KEY',
+    'openrouter': 'OPENROUTER_API_KEY', 'custom': 'CUSTOM_API_KEY',
+}
+_PROVIDER_LABELS = {
+    'anthropic': 'Anthropic', 'gemini': 'Google Gemini',
+    'openai': 'OpenAI', 'deepseek': 'DeepSeek',
+    'openrouter': 'OpenRouter', 'custom': 'Custom',
+}
+
+
+def _partial_cache_covers(segs, target_code, partial_cache, provider):
+    if not partial_cache:
+        return False
+    env = {k: os.environ.get(k, '') for k in (
+        'TRANSLATE_PROVIDER', 'CLAUDE_MODEL', 'GEMINI_MODEL',
+        'OPENAI_MODEL', 'DEEPSEEK_MODEL', 'OPENROUTER_MODEL',
+        'CUSTOM_MODEL', 'CUSTOM_BASE_URL')}
+    env['TRANSLATE_PROVIDER'] = provider
+    key = hashlib.sha256(json.dumps(
+        {'lang': target_code, 'v': 'langid-v1',
+         'env': [env[k] for k in (
+             'TRANSLATE_PROVIDER', 'CLAUDE_MODEL', 'GEMINI_MODEL',
+             'OPENAI_MODEL', 'DEEPSEEK_MODEL', 'OPENROUTER_MODEL',
+             'CUSTOM_MODEL', 'CUSTOM_BASE_URL')]},
+        sort_keys=True).encode('utf-8')).hexdigest()
+    try:
+        data = json.loads(open(partial_cache, encoding='utf-8').read()) or {}
+    except Exception:
+        return False
+    lines = data.get('lines') if isinstance(data, dict) else None
+    return bool(isinstance(lines, dict) and data.get('_key') == key
+                and all(str(lines.get(seg['text']) or '').strip()
+                        for seg in segs))
+
+
+def _probe_translation_provider(segs, target_code, log, partial_cache=None):
+    primary = os.environ.get('TRANSLATE_PROVIDER', 'anthropic')
+    if primary not in _PROVIDER_KEY_ENVS:
+        primary = 'anthropic'
+    candidates = [primary] + [
+        name for name in ('gemini', 'openai', 'openrouter', 'anthropic',
+                          'custom', 'deepseek')
+        if name != primary and os.environ.get(_PROVIDER_KEY_ENVS[name], '').strip()
+        and (name != 'custom' or (
+            os.environ.get('CUSTOM_BASE_URL', '').strip()
+            and os.environ.get('CUSTOM_MODEL', '').strip()))]
+    for candidate in candidates:
+        if _partial_cache_covers(segs, target_code, partial_cache, candidate):
+            return candidate
+    if len(segs) <= 12 or os.environ.get('VDT_TRANSLATE_PROBE', '1') == '0':
+        return primary
+    timeout = _env_float('VDT_TRANSLATE_PROBE_TIMEOUT', 20, 5, 60)
+    old_attempts = os.environ.get('PROVIDER_RETRY_ATTEMPTS')
+    errors = []
+    try:
+        _last_candidate = None
+        for round_index in range(4):
+            errors = []
+            for index, candidate in enumerate(candidates):
+                os.environ['TRANSLATE_PROVIDER'] = candidate
+                if candidate != _last_candidate:
+                    _reset_provider_circuit()
+                    _last_candidate = candidate
+                os.environ['PROVIDER_RETRY_ATTEMPTS'] = (
+                    '3' if index == 0 else '1')
+                try:
+                    out = provider_generate(
+                        f'Bạn là biên dịch phụ đề. Dịch lines sang '
+                        f'{LANG_NAMES[target_code]} và chỉ trả mảng JSON '
+                        '[{"i":0,"t":"bản dịch"}].',
+                        json.dumps({'probe': True, 'glossary': [], 'context_before': [],
+                                'lines': [{'i': 0, 'sec': 1.0,
+                                           'max_chars': 60,
+                                           't': str(segs[0]['text'])[:160],
+                                           'numbers': [], 'must_keep': []}],
+                                'context_after': []}, ensure_ascii=False),
+                        max_tokens=160, timeout=timeout)
+                    if not str(out or '').strip():
+                        raise RuntimeError(
+                            'Nhà cung cấp trả nội dung rỗng (HTTP 503).')
+                except Exception as exc:
+                    if isinstance(exc, CancelledError):
+                        raise
+                    errors.append(f"{_PROVIDER_LABELS[candidate]}: {exc}")
+                    continue
+                if candidate != primary and log:
+                    log(f'{_PROVIDER_LABELS[primary]} không dùng được lúc này; '
+                        f'tự chuyển sang {_PROVIDER_LABELS[candidate]} bằng khóa '
+                        'đã lưu trong Cài đặt cho job này.')
+                return candidate
+            if round_index < 3:
+                wait = (10, 20, 35)[round_index] * _env_float(
+                    'VDT_TRANSLATE_RETRY_DELAY', 1.0, 0.0, 4.0)
+                if log:
+                    log('Kiểm tra nhà cung cấp dịch chưa thành công; '
+                        f'chờ {wait:.0f}s rồi thăm dò lại một câu nhỏ, '
+                        'chưa chạy hàng loạt lô.')
+                time.sleep(wait)
+    finally:
+        if old_attempts is None:
+            os.environ.pop('PROVIDER_RETRY_ATTEMPTS', None)
+        else:
+            os.environ['PROVIDER_RETRY_ATTEMPTS'] = old_attempts
+    raise RuntimeError(
+        'Không nhà cung cấp dịch nào trả lời được khi kiểm tra trước '
+        '(HTTP 503/quá tải hoặc khóa/model lỗi): ' + ' | '.join(errors)
+        + '. Phần đã dịch đã lưu checkpoint; chờ ít phút rồi bấm Thử lại, '
+        'hoặc đổi nhà cung cấp trong Cài đặt. Job dừng sớm thay vì chạy '
+        'hàng loạt lô vào nhà cung cấp đang lỗi.')
+
+
 def translate(segs, target_code, log, progress=None, partial_cache=None):
+    segs = normalize_segments(segs)
+    if not segs:
+        return []
+    original_provider = os.environ.get('TRANSLATE_PROVIDER')
+    selected = _probe_translation_provider(
+        segs, target_code, log, partial_cache)
+    os.environ['TRANSLATE_PROVIDER'] = selected
+    try:
+        return _translate_impl(segs, target_code, log, progress,
+                               partial_cache)
+    finally:
+        if original_provider is None:
+            os.environ.pop('TRANSLATE_PROVIDER', None)
+        else:
+            os.environ['TRANSLATE_PROVIDER'] = original_provider
+
+
+def _translate_impl(segs, target_code, log, progress=None, partial_cache=None):
     segs = normalize_segments(segs)
     if not segs:
         return []
@@ -2707,7 +2844,7 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
     if target_code == 'ro':
         system += ' Dùng dấu Romania ș/ț (comma-below), xưng hô tu/dumneavoastră đúng quan hệ người nói.'
 
-    batch_size = int(_env_float('VDT_TRANSLATE_BATCH', 12, 4, 24)) if '_env_float' in globals() else 6
+    batch_size = int(_env_float('VDT_TRANSLATE_BATCH', 8 if os.environ.get('TRANSLATE_PROVIDER') == 'deepseek' else 12, 4, 24)) if '_env_float' in globals() else 6
     batches = [segs[k:k + batch_size] for k in range(0, len(segs), batch_size)]
     batch_deadline = _env_float('VDT_TRANSLATE_BATCH_DEADLINE', 60, 20, 240) if '_env_float' in globals() else 75
 
@@ -2949,7 +3086,7 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
                 if attempt == 3:
                     provider_down = True
                     break
-                wait = (3, 10, 25)[attempt] * retry_scale * random.uniform(0.7, 1.3)
+                wait = (5, 15, 35)[attempt] * retry_scale * random.uniform(0.7, 1.3)
                 if log:
                     log(f'Dịch lô {batch_index + 1}: nhà cung cấp lỗi tạm thời ({exc}); '
                         f'thử lại sau {wait:.0f}s (lần {attempt + 2}/4), phần đã dịch được giữ nguyên.')
@@ -3117,7 +3254,7 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
     if len(batches) <= 1:
         return _finish(work(0, batches[0])[1])
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    workers = int(_env_float('VDT_TRANSLATE_WORKERS', 6, 1, 6)) if '_env_float' in globals() else 4
+    workers = int(_env_float('VDT_TRANSLATE_WORKERS', 4, 1, 6)) if '_env_float' in globals() else 4
     results = [None] * len(batches)
     with ThreadPoolExecutor(max_workers=min(workers, len(batches))) as pool:
         futures = [pool.submit(work, i, batch) for i, batch in enumerate(batches)]
@@ -11187,7 +11324,7 @@ def _compat_api_unit_check():
         urllib.request.urlopen = fake_ok
         assert provider_generate('Trả lời ngắn gọn.', 'ok', max_tokens=64) == 'ok'
         req = seen[-1]
-        assert req.full_url == 'https://api.deepseek.com/v1/chat/completions', req.full_url
+        assert req.full_url == 'https://api.deepseek.com/chat/completions', req.full_url
         assert req.get_header('Authorization') == 'Bearer sk-test-not-real'
         assert req.get_header('Content-type') == 'application/json'
         body = json.loads(req.data.decode('utf-8'))
