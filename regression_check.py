@@ -1267,12 +1267,15 @@ def check_core_reset_acceptance():
                 'TE SIMȚI ÎMPINS DE LA SPATE DE GRIJI?\n', encoding='utf-8')
             assert P.ass_from_srt(td / 't.srt', td / 't.ass',
                                   {'sub_size': 15}, (720, 720))
+            # Relative name + cwd, like production render: an absolute
+            # Windows path (C:\...) inside the subtitles filter breaks
+            # ffmpeg option parsing at the drive colon (build #86 CI).
             subprocess.run(
                 ['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi',
                  '-i', 'color=c=0x404040:size=720x720:duration=1:rate=1',
-                 '-vf', f"subtitles={td / 't.ass'}:original_size=720x720",
-                 '-frames:v', '1', str(td / 'out.png')],
-                check=True, capture_output=True, timeout=60)
+                 '-vf', 'subtitles=t.ass:original_size=720x720',
+                 '-frames:v', '1', 'out.png'],
+                check=True, capture_output=True, timeout=60, cwd=td)
             try:
                 import cv2
                 import numpy as np

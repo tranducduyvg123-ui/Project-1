@@ -120,6 +120,10 @@ for needle in ('def hidden_subprocess_kwargs','CREATE_NO_WINDOW','STARTF_USESHOW
     assert needle in _pipe, f'hidden-console pipeline guard lost: {needle}'
 assert 'console=False' in spec, 'packaged GUI console=False lost'
 assert 'check_hidden_console_subprocesses' in _reg, 'hidden-console regression audit lost'
+# Build #86: absolute Windows path in subtitles filter breaks ffmpeg
+# option parsing at the drive colon; regression must use relative+cwd.
+assert "subtitles=t.ass:original_size=720x720" in _reg, 'Windows subtitles-filter path guard lost (build #86)'
+assert "subtitles={td" not in _reg, 'absolute path back in subtitles filter (build #86)'
 assert _main.count('**P.hidden_subprocess_kwargs()') >= 2, 'main ffmpeg/ffprobe hidden-console kwargs lost'
 print('ci_check OK')
 
