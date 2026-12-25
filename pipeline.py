@@ -2864,7 +2864,9 @@ def _translate_impl(segs, target_code, log, progress=None, partial_cache=None):
                 _partial.pop(batch_index, None)
             elif batch_index is not None:
                 _partial[batch_index] = max(_partial.get(batch_index, 0), usable)
-            estimate = _finished[0] + sum(v * 0.85 for v in _partial.values())
+            # Only clean, usable lines count: failed/empty fallback
+            # lines must never make the UI claim 93/93 translated.
+            estimate = _finished[0] + sum(_partial.values())
             frac = min(1.0, estimate / max(1, len(segs)))
             if _finished[0] < len(segs):
                 frac = min(frac, 0.99)
@@ -3039,7 +3041,8 @@ def _translate_impl(segs, target_code, log, progress=None, partial_cache=None):
                             score == best_score[i]
                             and (len(new_hard), len(new_soft)) < (len(old_hard), len(old_soft))):
                         best[i] = cleaned; best_score[i] = score
-            usable = sum(1 for i in best if best_score.get(i, 99) < 5)
+            usable = sum(1 for i in best if best_score.get(i, 99) < 5
+                         and not issues_for(i)[0])
             report_progress(batch_index, usable)
             # Checkpoint clean lines immediately, not only at batch end:
             # a later 503 in this batch (or a crash) must not throw away
@@ -3209,7 +3212,7 @@ def _translate_impl(segs, target_code, log, progress=None, partial_cache=None):
                    f'({sorted({x for i in unresolved for x in issues_for(i)[0]})}); '
                    'không lưu cache dịch cho bản này' if unresolved else '')
                 + (f' ({last_err})' if fallback and last_err else ''))
-        report_progress(batch_index, len(batch), final=True)
+        report_progress(batch_index, len(batch) - fallback, final=True)
         return batch_index, translated
 
     def _finish(flat):

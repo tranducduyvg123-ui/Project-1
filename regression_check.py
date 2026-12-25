@@ -325,17 +325,24 @@ def check_provider_errors_are_vietnamese_and_secret_free():
                                  't': 'Ne întoarcem acasă lângă ' + words[(ord(ln['t'][-1]) - 0x5000) % len(words)] + '.'}
                                 for ln in lines], ensure_ascii=False)
         P.provider_generate = flaky_batch
+        progress_events = []
         with _tf.TemporaryDirectory() as td, _Env(VDT_TRANSLATE_RETRY_DELAY='0',
                                                   VDT_TRANSLATE_WORKERS='3'):
             cache = str(pathlib.Path(td) / 'partial.json')
             try:
-                P.translate(segs, 'ro', logs.append, partial_cache=cache)
+                P.translate(segs, 'ro', logs.append, partial_cache=cache,
+                            progress=lambda f, c, t, label:
+                            progress_events.append((f, c, t)))
                 raise AssertionError('degraded translation must fail the gate')
             except RuntimeError as exc:
                 assert 'checkpoint' in str(exc), exc
             saved = json.loads(pathlib.Path(cache).read_text('utf-8'))
             # Identity-bound checkpoint format: {'_key': ..., 'lines': {...}}
             assert len(saved.get('lines') or {}) >= 20, saved
+            # Progress counts only real translated lines: one failed
+            # 12-line batch must leave the UI at 24/36, never 36/36.
+            assert progress_events and max(c for _f, c, _t in progress_events) == 24, progress_events
+            assert max(f for f, _c, _t in progress_events) < 0.67, progress_events
             # Retry with a healthy provider fills only the missing batch.
             asked = []
             def healthy(system, payload, max_tokens=4096, timeout=45):
