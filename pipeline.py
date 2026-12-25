@@ -1494,6 +1494,129 @@ def _is_transient_provider_error(text):
                    for code in (408, 409, 425, 429, 500, 502, 503, 504, 529)))
 
 
+class _ProviderCircuit:
+    """Shared adaptive gate for every provider request in this process.
+
+    Build #88 screenshot (2026-12-25): 6 translation batches ran in
+    parallel, each provider_generate retried 4x and each batch retried
+    4x again with synchronised 3/10/25s waits -- up to 16 requests per
+    batch hammering an already-overloaded DeepSeek (HTTP 503 empty).
+    This gate is shared across batches/jobs/repair/rescue calls: a
+    transient failure halves the concurrency limit (floor 1 = strictly
+    sequential probing) and opens a jittered cooldown during which no
+    new request starts; successes close the circuit and raise the
+    limit gradually (AIMD).  Checkpointed lines are untouched -- the
+    gate only paces requests, it never discards translated work.
+    """
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._in_flight = 0
+        self._limit = None
+        self._failures = 0
+        self._successes = 0
+        self._cooldown_until = 0.0
+        self.peak_in_flight = 0
+        self.trips = 0
+        self._key = None
+
+    def _max_limit(self):
+        return int(_env_float('VDT_PROVIDER_CONCURRENCY', 4, 1, 6))
+
+    def _provider_key(self):
+        return tuple(os.environ.get(k, '') for k in (
+            'TRANSLATE_PROVIDER', 'CLAUDE_MODEL', 'GEMINI_MODEL',
+            'OPENAI_MODEL', 'DEEPSEEK_MODEL', 'OPENROUTER_MODEL',
+            'CUSTOM_MODEL', 'CUSTOM_BASE_URL'))
+
+    def acquire(self, deadline):
+        wait_cb = getattr(_provider_wait_local, 'callback', None)
+        key = self._provider_key()
+        with self._cond:
+            if key != self._key and self._in_flight == 0:
+                # Provider/model switched in Settings: the old
+                # provider's outage must not block the new one.
+                self._key = key
+                self._limit = self._max_limit()
+                self._failures = 0
+                self._successes = 0
+                self._cooldown_until = 0.0
+            if self._limit is None:
+                self._limit = self._max_limit()
+            while True:
+                now = time.monotonic()
+                if now >= self._cooldown_until and self._in_flight < self._limit:
+                    self._in_flight += 1
+                    self.peak_in_flight = max(self.peak_in_flight, self._in_flight)
+                    return key
+                wait = max(0.05, min(0.5, self._cooldown_until - now))
+                if now + wait >= deadline:
+                    # Cooldown outlasts this call's budget: fail transient
+                    # now (batch layer backs off and retries from its
+                    # checkpoint) instead of queueing a request storm.
+                    raise RuntimeError(
+                        'Nhà cung cấp đang quá tải (HTTP 503); đang chờ '
+                        'giãn cách chống dồn yêu cầu, phần đã dịch được giữ nguyên.')
+                self._cond.wait(wait)
+                if wait_cb:
+                    # Pause/cancel checkpoint while queued, without
+                    # holding the gate lock during the callback.
+                    self._cond.release()
+                    try:
+                        wait_cb()
+                    finally:
+                        self._cond.acquire()
+
+    def release(self, key=None, transient_failure=False, success=False):
+        with self._cond:
+            self._in_flight = max(0, self._in_flight - 1)
+            if self._limit is None:
+                self._limit = self._max_limit()
+            if key is not None and key != self._key:
+                self._cond.notify_all()
+                return
+            if transient_failure:
+                self._failures += 1
+                self._successes = 0
+                self.trips += 1
+                self._limit = max(1, self._limit // 2)
+                if self._failures >= 2:
+                    scale = _env_float(
+                        'VDT_PROVIDER_CIRCUIT_DELAY', 1.0, 0.0, 4.0)
+                    cooldown = min(
+                        8.0, 1.0 * (2 ** min(self._failures - 2, 3)))
+                    cooldown *= scale * random.uniform(0.8, 1.2)
+                    self._cooldown_until = max(
+                        self._cooldown_until, time.monotonic() + cooldown)
+            elif success:
+                self._failures = 0
+                self._successes += 1
+                if self._successes >= max(4, self._limit * 2):
+                    self._successes = 0
+                    self._limit = min(self._max_limit(), self._limit + 1)
+            self._cond.notify_all()
+
+    def reset(self):
+        with self._cond:
+            self._in_flight = 0
+            self._limit = None
+            self._failures = 0
+            self._successes = 0
+            self._cooldown_until = 0.0
+            self.peak_in_flight = 0
+            self.trips = 0
+            self._key = None
+            self._cond.notify_all()
+
+
+_provider_circuit = _ProviderCircuit()
+_provider_wait_local = threading.local()
+
+
+def _reset_provider_circuit():
+    _provider_circuit.reset()
+
+
 def provider_generate(system, payload, max_tokens=4096, timeout=45):
     """Retry only transient provider failures; never retry auth/balance/model.
 
@@ -1517,20 +1640,27 @@ def provider_generate(system, payload, max_tokens=4096, timeout=45):
             raise RuntimeError(
                 'Không kết nối được nhà cung cấp dịch trong thời gian chờ '
                 f'{float(timeout):.0f} giây (HTTP 503).')
+        _circuit_key = _provider_circuit.acquire(deadline)
         try:
             out = _provider_generate_once(system, payload, max_tokens,
-                                          remaining)
-            if str(out or '').strip():
-                return out
-            raise RuntimeError('Nhà cung cấp trả nội dung rỗng (HTTP 503).')
+                                          max(0.1, deadline - time.monotonic()))
+            if not str(out or '').strip():
+                raise RuntimeError('Nhà cung cấp trả nội dung rỗng (HTTP 503).')
         except RuntimeError as exc:
+            _provider_circuit.release(
+                _circuit_key,
+                transient_failure=_is_transient_provider_error(exc))
             if not _is_transient_provider_error(exc) or attempt == attempts - 1:
                 raise
-            wait = min(20.0, delay * (2 ** attempt)) + attempt * 0.37 if delay else 0
+            wait = (min(20.0, delay * (2 ** attempt)) * random.uniform(0.7, 1.3)
+                    if delay else 0)
             # Never sleep past the shared deadline; leave >=1s to retry.
             wait = min(wait, max(0.0, (deadline - time.monotonic()) * 0.5))
             if wait:
                 time.sleep(wait)
+            continue
+        _provider_circuit.release(_circuit_key, success=True)
+        return out
 
 
 def _clean_translation_text(value):
@@ -2643,6 +2773,7 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
             except Exception: pass
 
     def work(batch_index, batch):
+        _provider_wait_local.callback = report_progress
         first = batch_index * batch_size
         started = time.monotonic()
         best = {}
@@ -2818,7 +2949,7 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
                 if attempt == 3:
                     provider_down = True
                     break
-                wait = (3, 10, 25)[attempt] * retry_scale
+                wait = (3, 10, 25)[attempt] * retry_scale * random.uniform(0.7, 1.3)
                 if log:
                     log(f'Dịch lô {batch_index + 1}: nhà cung cấp lỗi tạm thời ({exc}); '
                         f'thử lại sau {wait:.0f}s (lần {attempt + 2}/4), phần đã dịch được giữ nguyên.')
@@ -2852,6 +2983,7 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
         if unusable and within_deadline():
             from concurrent.futures import ThreadPoolExecutor as _TPE
             def _single(i):
+                _provider_wait_local.callback = report_progress
                 try: return call([i], plain=True), None
                 except Exception as exc: return None, exc
             with _TPE(max_workers=min(3,len(unusable))) as _pool:
@@ -2871,6 +3003,7 @@ def translate(segs, target_code, log, progress=None, partial_cache=None):
         if rescue and within_deadline():
             from concurrent.futures import ThreadPoolExecutor as _TPE2
             def _rescue(i):
+                _provider_wait_local.callback = report_progress
                 src=str(batch[i].get('text') or '')
                 try:
                     stats['calls']+=1

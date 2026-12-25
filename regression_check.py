@@ -237,6 +237,9 @@ def check_provider_errors_are_vietnamese_and_secret_free():
     try:
         for provider in PROVIDERS:
             for status, needle in expected.items():
+                # Error-mapping isolation: a tripped circuit from the
+                # previous status must not mask this provider message.
+                P._reset_provider_circuit()
                 calls = []
                 old_anthropic = None
                 if provider == 'anthropic':
@@ -244,7 +247,8 @@ def check_provider_errors_are_vietnamese_and_secret_free():
                 else:
                     urllib.request.urlopen = _mock_urlopen(calls, status=status)
                 try:
-                    with _Env(**_provider_env(provider), PROVIDER_RETRY_DELAY='0'):
+                    with _Env(**_provider_env(provider), PROVIDER_RETRY_DELAY='0',
+                              VDT_PROVIDER_CIRCUIT_DELAY='0'):
                         try:
                             P.provider_generate('system', 'ok', max_tokens=8)
                         except RuntimeError as exc:
@@ -362,6 +366,79 @@ def check_provider_errors_are_vietnamese_and_secret_free():
             else:
                 raise AssertionError('provider-wide outage must stop')
         assert any('thử lại sau' in m for m in logs), logs
+        # Build #88 screenshot: 6 batches x provider retry 4 x batch
+        # retry 4 hammered an overloaded DeepSeek with synchronised
+        # waits.  Mass-503 then recovery must trip the shared circuit
+        # (concurrency collapses to sequential probing, jittered
+        # cooldown), complete from checkpointed lines, and bound the
+        # total request count instead of storming.
+        import threading as _th, time as _time
+        orig_once = P._provider_generate_once
+        P.provider_generate = orig_generate  # undo outage mock above
+        storm = {'calls': 0, 'in_flight': 0, 'peak_fail': 0, 'peak_ok': 0}
+        storm_lock = _th.Lock()
+        words = ('deal vale lac izvor stâncă peșteră insulă țărm plajă port '
+                 'soare lună stea râu munte mare pădure câmp sat oraș '
+                 'casă drum pod floare copac pasăre cal câine pisică '
+                 'carte masă scaun ușă fereastră grădină').split()
+        def storm_once(system, payload, max_tokens=4096, timeout=45):
+            with storm_lock:
+                storm['calls'] += 1
+                n = storm['calls']
+                storm['in_flight'] += 1
+                key = 'peak_fail' if n <= 8 else 'peak_ok'
+                storm[key] = max(storm[key], storm['in_flight'])
+            try:
+                _time.sleep(0.03)
+                if n <= 8:
+                    raise RuntimeError(
+                        'Nhà cung cấp trả nội dung rỗng (HTTP 503).')
+                try:
+                    lines = json.loads(payload)['lines']
+                except Exception:
+                    return 'Ne întoarcem acasă acum.'
+                return json.dumps(
+                    [{'i': ln['i'],
+                      't': 'Ne întoarcem acasă lângă '
+                           + words[(ord(ln['t'][-1]) - 0x5000) % len(words)]
+                           + '.'} for ln in lines], ensure_ascii=False)
+            finally:
+                with storm_lock:
+                    storm['in_flight'] -= 1
+        segs72 = [{'start': float(i * 2), 'end': float(i * 2 + 1),
+                   'text': '我们回家' + chr(0x5000 + i)} for i in range(72)]
+        try:
+            P._provider_generate_once = storm_once
+            P._reset_provider_circuit()
+            with _tf.TemporaryDirectory() as td, _Env(
+                    VDT_TRANSLATE_RETRY_DELAY='0.01',
+                    VDT_TRANSLATE_WORKERS='6',
+                    PROVIDER_RETRY_DELAY='0.01',
+                    VDT_PROVIDER_CIRCUIT_DELAY='0.02',
+                    VDT_PROVIDER_CONCURRENCY='4'):
+                cache = str(pathlib.Path(td) / 'partial.json')
+                out = P.translate(segs72, 'ro', logs.append,
+                                  partial_cache=cache)
+                assert all(x['text'].strip() for x in out), out
+                assert P._provider_circuit.trips >= 4, storm
+                # After the first failures the gate must collapse
+                # concurrency (sequential probing), not keep 6 batches
+                # retrying in parallel.
+                assert storm['peak_ok'] <= 2, storm
+                # Bounded requests: 8 failures + ~6 batch successes,
+                # nowhere near the old 6 batches x 16 retries.
+                assert storm['calls'] <= 24, storm
+                saved = json.loads(pathlib.Path(cache).read_text('utf-8'))
+                assert len(saved.get('lines') or {}) >= 60, saved
+                # Resume from checkpoint asks the provider nothing.
+                calls_before = storm['calls']
+                out2 = P.translate(segs72, 'ro', logs.append,
+                                   partial_cache=cache)
+                assert all(x['text'].strip() for x in out2), out2
+                assert storm['calls'] == calls_before, storm
+        finally:
+            P._provider_generate_once = orig_once
+            P._reset_provider_circuit()
     finally:
         P.provider_generate = orig_generate
 
