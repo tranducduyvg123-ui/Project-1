@@ -6,6 +6,21 @@ import ast, pathlib, sys
 for _s in (sys.stdout, sys.stderr):
     try: _s.reconfigure(encoding='utf-8', errors='replace')
     except Exception: pass
+# Build #87: the failing step's log needs GitHub sign-in, so the exact
+# traceback was unreadable from outside. Emit it as a workflow annotation
+# (public on the run page) before dying; the gate itself is unchanged.
+def _ci_excepthook(_etype, _exc, _tb):
+    import traceback as _traceback
+    _frames = _traceback.extract_tb(_tb)
+    _where = ' <- '.join(f'{pathlib.Path(_f.filename).name}:{_f.lineno}'
+                          for _f in _frames[-4:])
+    _msg = f'ci_check FAILED {_etype.__name__}: {_exc} [{_where}]'
+    print('::error::' + _msg.replace('%', '%25').replace('\r', ' ')
+          .replace('\n', '%0A'), flush=True)
+    _traceback.print_exception(_etype, _exc, _tb)
+sys.excepthook = _ci_excepthook
+print(f'ci_check on {sys.platform} python {sys.version.split()[0]}',
+      flush=True)
 ROOT=pathlib.Path(__file__).parent
 for name in ('desktop.py','pipeline.py','jobs.py','main.py','paths.py','settings.py','regression_check.py','qa_check.py','VideoDubTool.spec'):
     ast.parse((ROOT/name).read_text(encoding='utf-8'),filename=name,feature_version=(3,11))  # CI runs Python 3.11: catches f-string backslash etc.
@@ -125,6 +140,10 @@ assert 'check_hidden_console_subprocesses' in _reg, 'hidden-console regression a
 assert "subtitles=t.ass:original_size=720x720" in _reg, 'Windows subtitles-filter path guard lost (build #86)'
 assert "subtitles={td" not in _reg, 'absolute path back in subtitles filter (build #86)'
 assert _main.count('**P.hidden_subprocess_kwargs()') >= 2, 'main ffmpeg/ffprobe hidden-console kwargs lost'
+# Build #87: CI failure must be diagnosable without log sign-in.
+_self = (ROOT/'ci_check.py').read_text(encoding='utf-8')
+assert '_ci_excepthook' in _self and '::error::' in _self, 'CI failure annotation hook lost (build #87)'
+assert "encoding='utf-8'" in _pipe and "open(_os.path.join(_td,'sub.srt'),'w',encoding='utf-8')" in _pipe, 'unit-check SRT write lost explicit utf-8 (Windows cp1252)'
 print('ci_check OK')
 
 # ocr-hard-deadline guards (9m01 regression: OCR bg 5m17 + render retry)

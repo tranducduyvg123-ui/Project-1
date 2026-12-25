@@ -1270,12 +1270,15 @@ def check_core_reset_acceptance():
             # Relative name + cwd, like production render: an absolute
             # Windows path (C:\...) inside the subtitles filter breaks
             # ffmpeg option parsing at the drive colon (build #86 CI).
-            subprocess.run(
+            _ff = subprocess.run(
                 ['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi',
                  '-i', 'color=c=0x404040:size=720x720:duration=1:rate=1',
                  '-vf', 'subtitles=t.ass:original_size=720x720',
                  '-frames:v', '1', 'out.png'],
-                check=True, capture_output=True, timeout=60, cwd=td)
+                capture_output=True, timeout=60, cwd=td)
+            assert _ff.returncode == 0, (
+                'subtitle burn failed: '
+                + _ff.stderr.decode('utf-8', 'replace')[-2000:])
             try:
                 import cv2
                 import numpy as np
@@ -2457,7 +2460,7 @@ def run_regression_checks():
     for name, fn in CHECKS:
         fn()
         passed.append(name)
-        print(f'PASS regression: {name}')
+        print(f'PASS regression: {name}', flush=True)
     return f'{len(passed)}/{len(CHECKS)} regression groups passed'
 
 

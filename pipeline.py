@@ -12401,7 +12401,7 @@ def run_unit_checks():
         import tempfile as _tf, os as _os
         with _tf.TemporaryDirectory() as _td:
             open(_os.path.join(_td,'cleaned.mp4'),'wb').write(b'x')
-            open(_os.path.join(_td,'sub.srt'),'w').write('1\n00:00:00,000 --> 00:00:01,000\nXin chào\n')
+            open(_os.path.join(_td,'sub.srt'),'w',encoding='utf-8').write('1\n00:00:00,000 --> 00:00:01,000\nXin chào\n')
             assert render(_td,'in.mp4','voice.wav','sub.srt','out.mp4',{'cover_mode':'ocr_bbox'})=='ok'
         assert _attempts[0][0]=='inpaint' and all(a[1]=='none' for a in _attempts),_attempts
     finally:

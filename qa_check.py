@@ -301,8 +301,11 @@ def check_store_claim():
 
 
 def _ffmpeg(args):
-    subprocess.run(['ffmpeg', '-y', '-v', 'error'] + args, check=True,
-                   capture_output=True, timeout=120)
+    _r = subprocess.run(['ffmpeg', '-y', '-v', 'error'] + args,
+                        capture_output=True, timeout=120)
+    if _r.returncode:
+        raise AssertionError(
+            'ffmpeg failed: ' + _r.stderr.decode('utf-8', 'replace')[-2000:])
 
 
 def check_render_and_output_gate(td):
